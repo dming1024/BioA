@@ -1,0 +1,266 @@
+import asyncio
+import csv
+import io
+import time
+from pathlib import Path
+
+import pytest
+from rich.console import Console
+
+from bioa.core.config import Settings
+from bioa.services import init_runtime, project_view, resolve_project
+from bioa.ui.tui import BioAApp
+from bioa.ui.widgets import (
+    AssistantMessage,
+    ProposalCard,
+    ThinkingIndicator,
+    UserMessage,
+    WelcomeBanner,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _write_fixtures(data_dir: Path) -> None:
+    data_dir.mkdir(parents=True, exist_ok=True)
+    samples = [f"S{i}" for i in range(1, 9)]
+    with (data_dir / "counts.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["gene", *samples])
+        for i in range(1, 61):
+            row = []
+            for s in samples:
+                v = 40 + (i * 13) % 40
+                if s in {"S5", "S6", "S7", "S8"}:
+                    if i == 1:
+                        v *= 8
+                    elif i == 2:
+                        v = max(1, v // 6)
+                row.append(int(v))
+            w.writerow([f"g{i:02d}", *row])
+    with (data_dir / "group.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["sample", "group"])
+        for s in samples:
+            w.writerow([s, "treated" if s in {"S5", "S6", "S7", "S8"} else "control"])
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        env="test",
+        data_dir=str(tmp_path / "bioa_data"),
+        database_url=f"sqlite:///{tmp_path}/bioa.db",
+        skills_dir=str(ROOT / "skills"),
+        allowed_data_roots=str(tmp_path),
+        llm_provider="disabled",
+        llm_base_url="",
+        llm_model="",
+        llm_api_key="",
+    )
+
+
+def _plain(renderable) -> str:
+    stream = io.StringIO()
+    console = Console(
+        file=stream, width=200, force_terminal=False, color_system=None, highlight=False
+    )
+    console.print(renderable)
+    return stream.getvalue()
+
+
+async def _wait_idle(app: BioAApp, pilot, timeout: float = 120.0) -> None:
+    await pilot.pause(0.05)
+    deadline = time.time() + timeout
+    while (app.busy or app._thinking is not None) and time.time() < deadline:
+        await pilot.pause(0.05)
+    await pilot.pause(0.15)
+    assert not app.busy, "turn did not finish in time"
+
+
+async def _submit(app: BioAApp, pilot, text: str) -> None:
+    app.composer.focus()
+    app.composer.load_text(text)
+    await pilot.pause(0.05)
+    await pilot.press("enter")
+    await _wait_idle(app, pilot)
+
+
+@pytest.mark.asyncio
+async def test_tui_welcome_slash_autocomplete_help_and_sidebar(tmp_path):
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = resolve_project("ui_demo")
+
+    app = BioAApp(settings=settings, project=project)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        assert app.query_one(WelcomeBanner)
+        assert app.sidebar.display is True
+        assert "ui_demo" in _plain(app.topbar.query_one("#top-project").content)
+
+        app.composer.focus()
+        await pilot.press(*list("/he"))
+        await pilot.pause(0.1)
+        assert app.slash_menu.display is True
+        assert app._slash_ids == ["/help"]
+
+        await pilot.press("tab")
+        await pilot.pause(0.1)
+        assert app.composer.text == "/help "
+        assert app.slash_menu.display is False
+
+        before = len(app.conversation.children)
+        await pilot.press("enter")
+        await pilot.pause(0.2)
+        assert len(app.conversation.children) == before + 1
+
+        # Slash menu navigation and dismiss
+        app.composer.load_text("/")
+        await pilot.pause(0.1)
+        assert app.slash_menu.display is True
+        assert len(app._slash_ids) == 16
+        await pilot.press("down", "down")
+        await pilot.pause(0.05)
+        assert app._slash_index == 2
+        await pilot.press("escape")
+        await pilot.pause(0.05)
+        assert app.slash_menu.display is False
+
+        # Sidebar toggle
+        await pilot.press("ctrl+b")
+        await pilot.pause(0.05)
+        assert app.sidebar.display is False
+        await pilot.press("ctrl+b")
+        await pilot.pause(0.05)
+        assert app.sidebar.display is True
+
+
+@pytest.mark.asyncio
+async def test_tui_propose_cancel_confirm_execute_and_history_reload(tmp_path):
+    data_dir = tmp_path / "inputs"
+    _write_fixtures(data_dir)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = resolve_project("flow_demo", data_root=str(data_dir))
+
+    app = BioAApp(settings=settings, project=project)
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        app.composer.focus()
+        request = "比较 treated 和 control 做差异分析，用 edger"
+        app.composer.load_text(request)
+        await pilot.press("enter")
+        # Message is accepted -> proposal card appears (rules mode has all inputs).
+        await _wait_idle(app, pilot)
+        assert app.pending_proposal is not None
+        assert app.pending_proposal["skill"] == "differential_expression"
+        assert isinstance(app.active_card, ProposalCard)
+        cards = list(app.query(ProposalCard))
+        assert len(cards) == 1 and cards[0].active
+        assert any(isinstance(c, UserMessage) for c in app.conversation.children)
+
+        # Cancel via card button
+        await pilot.click("#proposal-cancel")
+        await _wait_idle(app, pilot)
+        assert app.pending_proposal is None
+        assert app.active_card is None
+        assert project_view(project.id, settings)["pending"] is None
+        assert not list(app.query(AssistantMessage))  # cancel note suppressed
+
+        # Ask again, confirm via button -> real R execution through service layer.
+        app.composer.load_text(request)
+        await pilot.press("enter")
+        await _wait_idle(app, pilot)
+        assert app.pending_proposal is not None
+        await pilot.click("#proposal-confirm")
+        await _wait_idle(app, pilot, timeout=180)
+        assert app.pending_proposal is None
+        assert app.active_card is None
+        view = project_view(project.id, settings)
+        assert view["pending"] is None
+        names = {a["artifact"] for a in view["artifacts"]}
+        assert "de_result" in names
+        results = list(app.query(AssistantMessage))
+        assert results and results[-1]._kind == "result"
+        assert "就绪" in _plain(app.status_bar.query_one("#status-left").content)
+
+    # A fresh app on the same project restores history + artifacts, with no active card.
+    app2 = BioAApp(settings=settings, project=project)
+    async with app2.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        assert app2.pending_proposal is None
+        assert list(app2.query(AssistantMessage))  # completed result restored
+        assert list(app2.query(ProposalCard))  # historical proposal shown as resolved
+        assert all(not c.active for c in app2.query(ProposalCard))
+        assert "de_result" in {a["artifact"] for a in app2.view["artifacts"]}
+
+
+@pytest.mark.asyncio
+async def test_tui_pending_proposal_restored_on_restart(tmp_path):
+    data_dir = tmp_path / "inputs"
+    _write_fixtures(data_dir)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = resolve_project("resume_demo", data_root=str(data_dir))
+
+    app = BioAApp(settings=settings, project=project)
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        await _submit(app, pilot, "比较 treated 和 control 做差异分析，用 edger")
+        assert app.pending_proposal is not None
+
+    app2 = BioAApp(settings=settings, project=project)
+    async with app2.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        assert app2.pending_proposal is not None
+        active = [c for c in app2.query(ProposalCard) if c.active]
+        assert len(active) == 1
+        assert app2.active_card is active[0]
+        # Confirm naturally by typing 确认 (same as backend natural-language approval).
+        await _submit(app2, pilot, "确认")
+        await _wait_idle(app2, pilot, timeout=180)
+        assert app2.pending_proposal is None
+        assert "de_result" in {a["artifact"] for a in project_view(project.id, settings)["artifacts"]}
+        card = active[0]
+        assert card.active is False
+        assert any("已确认执行" in _plain(static.content) for static in card.query("Static"))
+
+
+@pytest.mark.asyncio
+async def test_tui_new_use_files_attach_and_unknown_command(tmp_path):
+    data_dir = tmp_path / "inputs"
+    _write_fixtures(data_dir)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = resolve_project("default")
+
+    app = BioAApp(settings=settings, project=project)
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        await _submit(app, pilot, f"/new lab1 {data_dir}")
+        assert app.project["name"] == "lab1"
+        assert app.project["data_root"] == str(data_dir.resolve())
+
+        await _submit(app, pilot, "/files")
+        sys_msgs = [c for c in app.conversation.children if c.__class__.__name__ == "SystemMessage"]
+        assert sys_msgs
+        assert "counts.csv" in _plain(sys_msgs[-1].content)
+
+        counts = data_dir / "counts.csv"
+        await _submit(app, pilot, f"/attach counts={counts}")
+        assert app.attachments == {"counts": str(counts.resolve())}
+        assert app.input_area.query_one("#attachment-line").display is True
+        await _submit(app, pilot, "/clear-attach")
+        assert app.attachments == {}
+        assert app.input_area.query_one("#attachment-line").display is False
+
+        await _submit(app, pilot, "/no-such-command")
+        sys_msgs = [c for c in app.conversation.children if c.__class__.__name__ == "SystemMessage"]
+        assert "未知命令" in _plain(sys_msgs[-1].content)
+
+        await _submit(app, pilot, "/use default")
+        assert app.project["name"] == "default"
+
+        await _submit(app, pilot, "/projects")
+        sys_msgs = [c for c in app.conversation.children if c.__class__.__name__ == "SystemMessage"]
+        assert "lab1" in _plain(sys_msgs[-1].content)

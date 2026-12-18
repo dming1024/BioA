@@ -1,0 +1,751 @@
+"""Full-screen terminal UI for BioA, built with Textual.
+
+Interaction model follows Claude Code: a scrolling transcript, a persistent
+composer at the bottom, slash-command autocomplete, a live activity spinner,
+and explicit approval cards before any analysis script is executed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import shlex
+import time
+from pathlib import Path
+from typing import Any
+
+from rich.cells import cell_len
+from rich.console import RenderableType
+from rich.panel import Panel
+from rich.text import Text
+from textual import events, on
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal
+from textual.widget import Widget
+from textual.widgets import OptionList, Static, TextArea
+from textual.widgets.option_list import Option
+
+from bioa import __version__
+from bioa.core.config import Settings, get_settings
+from bioa.services import (
+    HistoryEntry,
+    ProjectInfo,
+    TurnResult,
+    create_project,
+    history,
+    list_projects,
+    project_view,
+    resolve_project,
+    send_message,
+)
+from bioa.ui import render as R
+from bioa.ui.widgets import (
+    AssistantMessage,
+    Composer,
+    Conversation,
+    InputArea,
+    ProposalCard,
+    Sidebar,
+    SlashMenu,
+    StatusBar,
+    SystemMessage,
+    ThinkingIndicator,
+    TopBar,
+    UserMessage,
+    WelcomeBanner,
+)
+
+logger = logging.getLogger("bioa.tui")
+
+# (command, args_hint, description)
+COMMAND_SPECS: list[tuple[str, str, str]] = [
+    ("/help", "", "显示帮助与快捷键"),
+    ("/new", "<名称> [目录]", "新建并切换项目"),
+    ("/use", "<名称|ID>", "切换或恢复已有项目"),
+    ("/projects", "", "列出全部项目"),
+    ("/files", "", "列出当前项目的数据文件"),
+    ("/context", "", "查看已确认的上下文记忆"),
+    ("/artifacts", "", "列出分析产物"),
+    ("/tasks", "", "列出任务记录"),
+    ("/attach", "<key>=<path>", "为下一条消息附加输入文件"),
+    ("/clear-attach", "", "清空待发送附件"),
+    ("/confirm", "", "确认并执行待确认方案"),
+    ("/cancel", "", "取消待确认方案"),
+    ("/status", "", "显示项目、模型与运行状态"),
+    ("/sidebar", "", "展开 / 收起项目侧栏"),
+    ("/clear", "", "清空当前屏幕显示（保留历史）"),
+    ("/exit", "", "退出 BioA"),
+]
+_COMMAND_NAMES = {spec[0] for spec in COMMAND_SPECS}
+_ALIASES = {"/quit": "/exit", "/q": "/exit", "/info": "/status"}
+HISTORY_LIMIT = 60
+
+
+def _usage(cmd: str) -> str:
+    for name, args, desc in COMMAND_SPECS:
+        if name == cmd:
+            return f"{name} {args}".strip() + f" — {desc}"
+    return cmd
+
+
+class BioAApp(App):
+    """Interactive BioA terminal application."""
+
+    CSS_PATH = "theme.tcss"
+    TITLE = "BioA"
+    ENABLE_COMMAND_PALETTE = False
+    BINDINGS = [
+        Binding("ctrl+b", "toggle_sidebar", "侧栏", show=False, priority=True),
+        Binding("ctrl+l", "clear_screen", "清屏", show=False, priority=True),
+        Binding("ctrl+c", "interrupt", "中断", show=False, priority=True),
+        Binding("ctrl+d", "quit_app", "退出", show=False, priority=True),
+        Binding("f1", "show_help", "帮助", show=False, priority=True),
+    ]
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        project: ProjectInfo | None = None,
+        project_key: str | None = None,
+        data_root: str | None = None,
+        llm: Any | None = None,
+    ) -> None:
+        super().__init__()
+        self.settings = settings or get_settings()
+        info = project or resolve_project(project_key, data_root=data_root)
+        self.project: dict[str, Any] = {
+            "id": info.id,
+            "name": info.name,
+            "data_root": info.data_root,
+        }
+        self.llm = llm
+        self.view: dict[str, Any] = project_view(info.id, self.settings)
+        self.pending_proposal: dict[str, Any] | None = self.view.get("pending")
+        self.active_card: ProposalCard | None = None
+        self.attachments: dict[str, str] = {}
+        self.busy = False
+        self._thinking: ThinkingIndicator | None = None
+        self._slash_choices: list[tuple[str, str, str]] = []
+        self._slash_ids: list[str] = []
+        self._slash_index = 0
+        self._last_ctrl_c = 0.0
+        self._sidebar_user_toggled = False
+        self._mounted = False
+
+    # ------------------------------------------------------------------ compose
+    def compose(self) -> ComposeResult:
+        yield TopBar(id="topbar")
+        with Horizontal(id="body"):
+            yield Sidebar(id="sidebar")
+            yield Conversation(id="conversation")
+        yield InputArea(id="input-area")
+        yield StatusBar(id="statusbar")
+
+    async def on_mount(self) -> None:
+        self.topbar = self.query_one("#topbar", TopBar)
+        self.sidebar = self.query_one("#sidebar", Sidebar)
+        self.conversation = self.query_one("#conversation", Conversation)
+        self.input_area = self.query_one("#input-area", InputArea)
+        self.composer = self.query_one("#composer", Composer)
+        self.slash_menu = self.query_one("#slash-menu", SlashMenu)
+        self.status_bar = self.query_one("#statusbar", StatusBar)
+        self._mounted = True
+        self._set_sidebar_visible(self.size.width >= 100)
+        self._refresh_chrome()
+        await self._load_transcript()
+        self.call_after_refresh(self.composer.focus)
+
+    def on_resize(self, event: events.Resize) -> None:
+        if not self._mounted or self._sidebar_user_toggled:
+            return
+        self._set_sidebar_visible(event.size.width >= 100)
+
+    def _set_sidebar_visible(self, visible: bool) -> None:
+        try:
+            self.sidebar.display = visible
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------------- rendering
+    async def _load_transcript(self) -> None:
+        """Render welcome banner + persisted project history."""
+        await self.conversation.remove_children()
+        self.active_card = None
+        widgets: list[Widget] = [
+            WelcomeBanner(self.project, self.view, classes="welcome-banner")
+        ]
+        entries = history(str(self.project["id"]), limit=HISTORY_LIMIT)
+        active_task = (self.pending_proposal or {}).get("task_id")
+        active_idx: int | None = None
+        for idx, entry in enumerate(entries):
+            if (
+                entry.message_type == "approval_request"
+                and entry.task_id == active_task
+            ):
+                active_idx = idx
+        if entries:
+            marker = Text(
+                f"── 最近 {len(entries)} 条项目记录 ──", style=f"italic {R.MUTED}"
+            )
+            widgets.append(SystemMessage(marker, classes="history-marker"))
+        for idx, entry in enumerate(entries):
+            widget = self._history_widget(entry, active=(idx == active_idx))
+            if widget is not None:
+                widgets.append(widget)
+                if isinstance(widget, ProposalCard) and widget.active:
+                    self.active_card = widget
+        if active_task and self.active_card is None and self.pending_proposal:
+            card = ProposalCard(
+                self.pending_proposal["proposal"],
+                active=True,
+                task_id=active_task,
+            )
+            widgets.append(card)
+            self.active_card = card
+        await self.conversation.mount(*widgets)
+        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+
+    def _history_widget(
+        self, entry: HistoryEntry, *, active: bool = False
+    ) -> Widget | None:
+        if entry.role == "user":
+            label = {"(confirm)": "确认执行", "(cancel)": "取消方案"}.get(
+                entry.content.strip(), entry.content
+            )
+            return UserMessage(label, classes="msg-user")
+        payload = entry.payload or {}
+        if entry.message_type == "approval_request":
+            proposal = payload.get("proposal")
+            if isinstance(proposal, dict):
+                return ProposalCard(
+                    proposal, active=active, task_id=entry.task_id
+                )
+            return AssistantMessage(entry.content, kind="text")
+        if entry.message_type == "question":
+            return AssistantMessage(entry.content, kind="question")
+        if entry.message_type == "result":
+            artifacts = payload.get("artifacts") if isinstance(payload, dict) else []
+            meta = {
+                "skill": payload.get("skill"),
+                "task_id": entry.task_id,
+                "state": "completed",
+            }
+            return AssistantMessage(
+                entry.content,
+                kind="result",
+                artifacts=artifacts if isinstance(artifacts, list) else [],
+                meta=meta,
+            )
+        if entry.message_type == "error":
+            meta = {"skill": payload.get("skill"), "task_id": entry.task_id}
+            return AssistantMessage(entry.content, kind="error", meta=meta)
+        return AssistantMessage(entry.content, kind="text")
+
+    def _refresh_view_data(self) -> None:
+        try:
+            self.view = project_view(str(self.project["id"]), self.settings)
+        except Exception:
+            logger.exception("failed to refresh project view")
+            return
+        self.pending_proposal = self.view.get("pending")
+
+    def _refresh_chrome(self) -> None:
+        self._refresh_view_data()
+        self.topbar.update_bar(
+            self.project, self.settings, pending=bool(self.pending_proposal)
+        )
+        self.sidebar.set_view(self.view)
+        self._update_status()
+
+    def _update_status(self, state: str | None = None) -> None:
+        if state is None:
+            state = (
+                "busy"
+                if self.busy
+                else "pending"
+                if self.pending_proposal
+                else "idle"
+            )
+        self.status_bar.set_status(
+            state, project=self.project, settings=self.settings
+        )
+
+    def _flash_status(self, message: str, style: str = R.WARNING) -> None:
+        left = self.query_one("#status-left", Static)
+        left.update(Text(f" ● {message}", style=f"bold {style}"))
+
+        def restore() -> None:
+            if not self.busy:
+                self._update_status()
+            else:
+                self._update_status("busy")
+
+        self.set_timer(2.2, restore)
+
+    def _show_system(
+        self, renderable: RenderableType, *, classes: str = ""
+    ) -> SystemMessage:
+        widget = SystemMessage(renderable, classes=classes)
+        self.conversation.add_widget(widget)
+        return widget
+
+    def _panel(self, title: str, body: RenderableType) -> Panel:
+        return Panel(
+            body,
+            title=f"[bold]{title}[/bold]",
+            border_style=R.BORDER,
+            title_align="left",
+        )
+
+    # -------------------------------------------------------------- slash menu
+    def _hide_slash(self) -> None:
+        self.slash_menu.display = False
+
+    def _option_prompt(self, spec: tuple[str, str, str]) -> Text:
+        cmd, args, desc = spec
+        label = f"{cmd} {args}".strip()
+        pad = max(1, 27 - cell_len(label))
+        t = Text()
+        t.append(label, style=f"bold {R.ACCENT_SOFT}")
+        t.append(" " * pad, style="")
+        t.append(desc, style=R.TEXT)
+        return t
+
+    def _update_slash_menu(self) -> None:
+        text = self.composer.text
+        if not (
+            text.startswith("/") and " " not in text and "\n" not in text
+        ):
+            self._hide_slash()
+            return
+        lowered = text.lower()
+        candidates = [spec for spec in COMMAND_SPECS if spec[0].startswith(lowered)]
+        if not candidates:
+            self._hide_slash()
+            return
+        ids = [spec[0] for spec in candidates]
+        if ids != self._slash_ids:
+            self._slash_choices = candidates
+            self._slash_ids = ids
+            self._slash_index = 0
+            self.slash_menu.clear_options()
+            self.slash_menu.add_options(
+                [Option(self._option_prompt(spec), id=spec[0]) for spec in candidates]
+            )
+            self.slash_menu.highlighted = 0
+        self.slash_menu.display = True
+        try:
+            self.slash_menu.highlighted = self._slash_index
+        except Exception:
+            pass
+
+    def _slash_move(self, direction: str) -> None:
+        if not self.slash_menu.display or not self._slash_choices:
+            return
+        delta = -1 if direction == "up" else 1
+        self._slash_index = (self._slash_index + delta) % len(self._slash_choices)
+        self.slash_menu.highlighted = self._slash_index
+
+    def _slash_complete(self, option_id: str | None = None) -> None:
+        if not self._slash_choices:
+            return
+        spec: tuple[str, str, str] | None = None
+        if option_id is not None:
+            for item in self._slash_choices:
+                if item[0] == option_id:
+                    spec = item
+                    break
+        if spec is None:
+            index = max(0, min(self._slash_index, len(self._slash_choices) - 1))
+            spec = self._slash_choices[index]
+        command = spec[0]
+        self._hide_slash()
+        self.composer.set_text(command + " ")
+
+    @on(OptionList.OptionSelected, "#slash-menu")
+    def _on_slash_selected(self, event: OptionList.OptionSelected) -> None:
+        event.stop()
+        self._slash_complete(event.option.id)
+
+    @on(OptionList.OptionHighlighted, "#slash-menu")
+    def _on_slash_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option is not None and event.option.id in self._slash_ids:
+            self._slash_index = self._slash_ids.index(str(event.option.id))
+
+    @on(Composer.CompleteRequested)
+    def _on_complete_requested(self) -> None:
+        if self.slash_menu.display:
+            self._slash_complete()
+
+    @on(Composer.NavRequested)
+    def _on_nav_requested(self, event: Composer.NavRequested) -> None:
+        self._slash_move(event.direction)
+
+    @on(Composer.DismissRequested)
+    def _on_dismiss_requested(self) -> None:
+        self._hide_slash()
+
+    @on(TextArea.Changed, "#composer")
+    def _on_composer_changed(self, event: TextArea.Changed) -> None:
+        self._update_slash_menu()
+
+    # ------------------------------------------------------------------ sending
+    @on(Composer.SendRequested)
+    async def _on_send(self, event: Composer.SendRequested) -> None:
+        if self.busy:
+            self._flash_status("正在运行，请稍候…")
+            return
+        text = self.composer.text.strip()
+        if not text:
+            return
+        if (
+            self.slash_menu.display
+            and text.startswith("/")
+            and " " not in text
+            and text not in _COMMAND_NAMES
+            and text not in _ALIASES
+        ):
+            self._slash_complete()
+            return
+        self._hide_slash()
+        self.composer.load_text("")
+        if text.startswith("/"):
+            await self._handle_command(text)
+            return
+        attachments = dict(self.attachments)
+        self.attachments.clear()
+        self.input_area.set_attachments(self.attachments)
+        self.conversation.add_widget(UserMessage(text, classes="msg-user"))
+        await self._run_turn(
+            content=text,
+            action="message",
+            attachments=attachments,
+            label="BioA 正在思考",
+        )
+
+    async def _run_turn(
+        self,
+        *,
+        content: str | None = None,
+        action: str = "message",
+        attachments: dict[str, str] | None = None,
+        explicit_skill: str | None = None,
+        label: str = "BioA 正在思考",
+    ) -> None:
+        self.busy = True
+        self.composer.disabled = True
+        self._update_status("busy")
+        thinking = ThinkingIndicator(label)
+        self._thinking = thinking
+        self.conversation.add_widget(thinking)
+        try:
+            turn = await asyncio.to_thread(
+                send_message,
+                str(self.project["id"]),
+                content=content,
+                action=action,
+                attachments=attachments or {},
+                explicit_skill=explicit_skill,
+                settings=self.settings,
+                llm=self.llm,
+            )
+        except Exception as exc:  # keep the UI alive on any backend error
+            logger.exception("turn failed")
+            await self._finish_error(str(exc))
+            return
+        await self._remove_thinking()
+        await self._apply_turn(turn)
+
+    async def _remove_thinking(self) -> None:
+        thinking = self._thinking
+        self._thinking = None
+        if thinking is not None:
+            try:
+                await thinking.remove()
+            except Exception:
+                pass
+
+    async def _finish_error(self, message: str) -> None:
+        await self._remove_thinking()
+        self.busy = False
+        self.composer.disabled = False
+        self.conversation.add_widget(
+            AssistantMessage(f"请求失败：{message}", kind="error")
+        )
+        self._refresh_chrome()
+        self._update_status("error")
+        self.composer.focus()
+
+    async def _apply_turn(self, turn: TurnResult) -> None:
+        self.busy = False
+        if turn.proposal and turn.awaiting_approval:
+            if self.active_card is not None and self.active_card.active:
+                await self.active_card.mark_resolved("superseded")
+            card = ProposalCard(
+                turn.proposal, active=True, task_id=turn.task_id, classes="msg-proposal"
+            )
+            self.active_card = card
+            self.conversation.add_widget(card)
+        else:
+            if self.active_card is not None and self.active_card.active:
+                if turn.state == "cancelled":
+                    status = "cancelled"
+                elif turn.action == "confirm" or turn.execution is not None:
+                    status = "confirmed"
+                else:
+                    status = "superseded"
+                await self.active_card.mark_resolved(status)
+                self.active_card = None
+            if not (turn.state == "cancelled" and turn.assistant.strip() in (
+                "已取消待确认的分析方案。",
+            )):
+                kind = turn.message_type
+                if kind not in ("text", "question", "result", "error"):
+                    kind = "text"
+                meta = {
+                    "skill": turn.skill,
+                    "task_id": turn.task_id,
+                    "state": turn.state,
+                    "execution": turn.execution,
+                    "execution_ok": turn.execution_ok,
+                }
+                widget = AssistantMessage(
+                    turn.assistant,
+                    kind=kind,
+                    artifacts=turn.artifacts if kind == "result" else None,
+                    meta=meta,
+                )
+                self.conversation.add_widget(widget)
+        self.composer.disabled = False
+        self._refresh_chrome()
+        if turn.message_type == "error":
+            self._update_status("error")
+        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+        self.composer.focus()
+
+    # ----------------------------------------------------------------- commands
+    async def _handle_command(self, line: str) -> None:
+        parts = line.split(maxsplit=1)
+        cmd = parts[0].lower()
+        cmd = _ALIASES.get(cmd, cmd)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd not in _COMMAND_NAMES and cmd != "/exit":
+            self._show_system(
+                Text(f"未知命令：{parts[0]}。输入 /help 查看可用命令。", style=R.WARNING)
+            )
+            return
+        if cmd == "/help":
+            self._show_system(R.help_renderable())
+        elif cmd == "/new":
+            await self._cmd_new(arg)
+        elif cmd == "/use":
+            await self._cmd_use(arg)
+        elif cmd == "/projects":
+            projects = list_projects()
+            self._show_system(
+                self._panel("项目列表", R.projects_renderable(projects, str(self.project["id"])))
+            )
+        elif cmd == "/files":
+            self._refresh_view_data()
+            self._show_system(self._panel("数据文件", R.files_renderable(self.view)))
+        elif cmd == "/context":
+            self._refresh_view_data()
+            self._show_system(self._panel("上下文记忆", R.context_renderable(self.view)))
+        elif cmd == "/artifacts":
+            self._refresh_view_data()
+            self._show_system(
+                self._panel("分析产物", R.artifact_table(self.view.get("artifacts", [])))
+            )
+        elif cmd == "/tasks":
+            self._refresh_view_data()
+            self._show_system(self._panel("任务记录", R.tasks_renderable(self.view)))
+        elif cmd == "/attach":
+            self._cmd_attach(arg)
+        elif cmd == "/clear-attach":
+            if self.attachments:
+                self.attachments.clear()
+                self.input_area.set_attachments(self.attachments)
+                self._show_system(Text("已清空待发送附件。", style=R.SUCCESS))
+            else:
+                self._show_system(Text("当前没有待发送附件。", style=R.MUTED))
+        elif cmd == "/confirm":
+            await self._confirm_proposal()
+        elif cmd == "/cancel":
+            await self._cancel_proposal()
+        elif cmd == "/status":
+            self._refresh_view_data()
+            self._show_system(R.status_summary(self.project, self.view, self.settings))
+        elif cmd == "/sidebar":
+            self.action_toggle_sidebar()
+        elif cmd == "/clear":
+            await self._clear_screen()
+        elif cmd == "/exit":
+            if self.busy:
+                self._flash_status("分析运行中，完成后再退出")
+                return
+            self.exit()
+
+    async def _cmd_new(self, arg: str) -> None:
+        if not arg:
+            self._show_system(Text("用法: /new <名称> [数据目录]", style=R.WARNING))
+            return
+        try:
+            tokens = shlex.split(arg)
+        except ValueError as exc:
+            self._show_system(Text(f"参数解析失败：{exc}", style=R.ERROR))
+            return
+        if not tokens:
+            self._show_system(Text("用法: /new <名称> [数据目录]", style=R.WARNING))
+            return
+        name = tokens[0]
+        data_root = " ".join(tokens[1:]) if len(tokens) > 1 else None
+        try:
+            info = await asyncio.to_thread(create_project, name, data_root)
+        except Exception as exc:
+            self._show_system(Text(f"创建项目失败：{exc}", style=R.ERROR))
+            return
+        await self._switch_project(info, notice=f"已创建并切换到项目：{info.name}")
+        if data_root:
+            self._refresh_chrome()
+
+    async def _cmd_use(self, arg: str) -> None:
+        if not arg:
+            self._show_system(Text("用法: /use <名称|ID>", style=R.WARNING))
+            return
+        try:
+            info = await asyncio.to_thread(resolve_project, arg, create_missing=False)
+        except Exception as exc:
+            self._show_system(Text(str(exc), style=R.ERROR))
+            return
+        await self._switch_project(info, notice=f"已切换到项目：{info.name}")
+
+    def _cmd_attach(self, arg: str) -> None:
+        if not arg or "=" not in arg:
+            self._show_system(Text("用法: /attach <key>=<path>", style=R.WARNING))
+            return
+        key, raw_path = arg.split("=", 1)
+        key = key.strip()
+        raw_path = raw_path.strip().strip('"').strip("'")
+        if not key or not raw_path:
+            self._show_system(Text("用法: /attach <key>=<path>", style=R.WARNING))
+            return
+        path = Path(raw_path).expanduser().resolve()
+        if not path.is_file():
+            self._show_system(Text(f"文件不存在：{path}", style=R.ERROR))
+            return
+        self.attachments[key] = str(path)
+        self.input_area.set_attachments(self.attachments)
+        self._show_system(
+            Text(f"已附加：{key} = {path}（仅随下一条消息发送）", style=R.SUCCESS)
+        )
+
+    async def _confirm_proposal(self) -> None:
+        if self.busy:
+            return
+        if not self.pending_proposal:
+            self._show_system(Text("当前没有待确认的方案。", style=R.MUTED))
+            return
+        if self.active_card is not None and self.active_card.active:
+            await self.active_card.mark_resolved("confirmed")
+            self.active_card = None
+        self.pending_proposal = None
+        await self._run_turn(action="confirm", label="正在执行 R 分析")
+
+    async def _cancel_proposal(self) -> None:
+        if self.busy:
+            return
+        if not self.pending_proposal:
+            self._show_system(Text("当前没有待确认的方案。", style=R.MUTED))
+            return
+        if self.active_card is not None and self.active_card.active:
+            await self.active_card.mark_resolved("cancelled")
+            self.active_card = None
+        self.pending_proposal = None
+        await self._run_turn(action="cancel", label="正在取消方案")
+
+    @on(ProposalCard.Confirmed)
+    async def _on_card_confirmed(self, event: ProposalCard.Confirmed) -> None:
+        event.stop()
+        await self._confirm_proposal()
+
+    @on(ProposalCard.Cancelled)
+    async def _on_card_cancelled(self, event: ProposalCard.Cancelled) -> None:
+        event.stop()
+        await self._cancel_proposal()
+
+    async def _switch_project(self, info: ProjectInfo, notice: str | None = None) -> None:
+        self.project = {
+            "id": info.id,
+            "name": info.name,
+            "data_root": info.data_root,
+        }
+        self.pending_proposal = None
+        self.active_card = None
+        self.attachments.clear()
+        self.input_area.set_attachments(self.attachments)
+        self._refresh_view_data()
+        self.topbar.update_bar(
+            self.project, self.settings, pending=bool(self.pending_proposal)
+        )
+        self.sidebar.set_view(self.view)
+        await self._load_transcript()
+        self._update_status()
+        if notice:
+            self._show_system(Text(notice, style=R.SUCCESS))
+        self.composer.focus()
+
+    # ---------------------------------------------------------------- actions
+    def action_toggle_sidebar(self) -> None:
+        self._sidebar_user_toggled = True
+        self._set_sidebar_visible(not self.sidebar.display)
+
+    async def _clear_screen(self) -> None:
+        await self.conversation.remove_children()
+        self.active_card = None
+        await self.conversation.mount(
+            WelcomeBanner(self.project, self.view, classes="welcome-banner")
+        )
+        if self.pending_proposal:
+            self._refresh_view_data()
+            if self.pending_proposal:
+                card = ProposalCard(
+                    self.pending_proposal["proposal"],
+                    active=True,
+                    task_id=self.pending_proposal.get("task_id"),
+                )
+                self.active_card = card
+                await self.conversation.mount(card)
+
+    async def action_clear_screen(self) -> None:
+        if self.busy:
+            self._flash_status("正在运行，请稍候…")
+            return
+        await self._clear_screen()
+        self.composer.focus()
+
+    async def action_show_help(self) -> None:
+        self._show_system(R.help_renderable())
+
+    def action_interrupt(self) -> None:
+        if self.busy:
+            self._flash_status("分析正在运行，请等待完成")
+            return
+        if self.composer.text:
+            self.composer.load_text("")
+            self._hide_slash()
+            self.composer.focus()
+            return
+        now = time.monotonic()
+        if now - self._last_ctrl_c <= 1.5:
+            self.exit()
+        else:
+            self._last_ctrl_c = now
+            self._flash_status("再按一次 Ctrl+C 退出")
+
+    def action_quit_app(self) -> None:
+        if self.busy:
+            self._flash_status("分析正在运行，请等待完成")
+            return
+        self.exit()

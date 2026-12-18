@@ -1,0 +1,285 @@
+# differential_expression :: core analysis library
+#
+# Entry point: run_de(inputs, params, output_dir)
+#   inputs     named list of workspace-relative paths (counts, group)
+#   params     validated scalar parameters (see skill.yaml)
+#   output_dir absolute path to the workspace outputs directory
+#
+# This file is the *only* place the differential-expression statistics live.
+# The executor never re-implements or rewrites it; generated glue only calls it.
+#
+# Logic is ported from the validated project_v1 template
+# (skills/differential_expression/templates/de_analysis.R.tmpl).
+
+# --------------------------------------------------------------------------
+# Internal helpers (deterministic I/O only)
+# --------------------------------------------------------------------------
+
+.rda_workspace <- function() Sys.getenv("BIOA_WORKSPACE")
+
+.rda_resolve <- function(rel) {
+  rel <- as.character(rel)[1]
+  is_abs <- grepl("^(/|[A-Za-z]:[\\\\/])", rel)
+  p <- if (is_abs) rel else file.path(.rda_workspace(), rel)
+  normalizePath(p, winslash = "/", mustWork = FALSE)
+}
+
+.rda_ensure_dir <- function(path) {
+  if (!dir.exists(path)) dir.create(path, recursive = TRUE, showWarnings = FALSE)
+  invisible(path)
+}
+
+.rda_read_table <- function(path) {
+  path <- .rda_resolve(path)
+  if (!file.exists(path)) stop(sprintf("file not found: %s", path))
+  probe <- readLines(path, n = 1L, warn = FALSE)
+  if (!length(probe)) stop(sprintf("empty file: %s", path))
+  sep <- if (grepl("\t", probe[1], fixed = TRUE)) "\t"
+         else if (grepl(",", probe[1], fixed = TRUE)) ","
+         else if (grepl(";", probe[1], fixed = TRUE)) ";"
+         else ""
+  utils::read.table(path, header = TRUE, sep = sep, quote = "\"",
+                    comment.char = "", check.names = FALSE,
+                    stringsAsFactors = FALSE, fill = TRUE,
+                    na.strings = c("NA", "NaN", "null", ""),
+                    fileEncoding = "UTF-8")
+}
+
+.rda_read_counts <- function(path) {
+  df <- .rda_read_table(path)
+  if (ncol(df) < 2L) stop("counts matrix needs a gene-id column plus sample columns")
+  gene <- as.character(df[[1L]])
+  mat <- as.matrix(df[, -1L, drop = FALSE])
+  storage.mode(mat) <- "double"
+  rownames(mat) <- gene
+  mat
+}
+
+.rda_atomic_write <- function(writer, path) {
+  .rda_ensure_dir(dirname(path))
+  tmp <- tempfile(pattern = paste0(".", basename(path), "."), tmpdir = dirname(path))
+  on.exit(unlink(tmp), add = TRUE)
+  writer(tmp)
+  if (!file.rename(tmp, path) && !file.copy(tmp, path, overwrite = TRUE)) {
+    stop(sprintf("failed to write: %s", path))
+  }
+  invisible(path)
+}
+
+.rda_write_csv <- function(df, path) {
+  .rda_atomic_write(function(tmp) {
+    utils::write.csv(df, tmp, row.names = FALSE, na = "", fileEncoding = "UTF-8")
+  }, path)
+}
+
+.rda_write_json <- function(obj, path) {
+  js <- jsonlite::toJSON(obj, auto_unbox = TRUE, null = "null", na = "null",
+                         digits = NA, pretty = TRUE)
+  .rda_atomic_write(function(tmp) {
+    writeLines(as.character(js), tmp, useBytes = TRUE)
+  }, path)
+}
+
+.rda_pkg_version <- function(pkg) {
+  tryCatch(as.character(utils::packageVersion(pkg)), error = function(e) NA_character_)
+}
+
+# --------------------------------------------------------------------------
+# Core entry point
+# --------------------------------------------------------------------------
+
+run_de <- function(inputs, params, output_dir) {
+  counts <- .rda_read_counts(inputs$counts)
+  group_df <- .rda_read_table(inputs$group)
+
+  if (!is.matrix(counts) || !is.numeric(counts)) {
+    stop("counts matrix must be numeric (check the first column is a gene id)")
+  }
+  cn <- tolower(colnames(group_df))
+  need <- c("sample", "group")
+  if (!all(need %in% cn)) {
+    stop(sprintf("group table must have columns sample/group; found: %s",
+                 paste(colnames(group_df), collapse = ", ")))
+  }
+  g_sample <- as.character(group_df[[match("sample", cn)]])
+  g_group <- as.character(group_df[[match("group", cn)]])
+
+  if (anyDuplicated(g_sample)) stop("duplicate sample ids in group table")
+  if (!all(g_sample %in% colnames(counts))) {
+    stop(sprintf("group samples missing from counts columns: %s",
+                 paste(setdiff(g_sample, colnames(counts)), collapse = ", ")))
+  }
+  counts <- counts[, g_sample, drop = FALSE]
+  groups <- factor(g_group)
+  if (nlevels(groups) < 2L) stop("group must have at least two levels")
+
+  contrast <- as.character(params$contrast)[1]
+  parts <- strsplit(contrast, "_vs_", fixed = TRUE)[[1]]
+  if (length(parts) != 2L) stop(sprintf("bad contrast %s (expected A_vs_B)", contrast))
+  treatment <- parts[1]
+  control <- parts[2]
+  if (!all(c(treatment, control) %in% levels(groups))) {
+    stop(sprintf("contrast %s does not match group levels: %s",
+                 contrast, paste(levels(groups), collapse = ", ")))
+  }
+  groups <- stats::relevel(groups, ref = control)
+
+  expression_type <- tolower(as.character(params$expression_type)[1])
+  is_counts <- expression_type %in% c("counts", "")
+  requested_inference <- as.character(params$inference_type)[1]
+  # Science-honesty guard: non-counts inputs can never be confirmatory here.
+  inference_type <- if (is_counts) requested_inference else "exploratory"
+
+  min_count <- as.numeric(params$min_count)[1]
+  min_n <- min(table(groups))
+  if (is_counts) {
+    keep <- rowSums(counts >= min_count, na.rm = TRUE) >= max(1L, min_n)
+  } else {
+    storage.mode(counts) <- "double"
+    keep <- rowSums(counts > 0, na.rm = TRUE) >= max(1L, min_n)
+  }
+  counts_f <- counts[keep, , drop = FALSE]
+  if (nrow(counts_f) < 10L) {
+    stop("fewer than 10 genes remain after filtering; check the expression matrix")
+  }
+
+  method <- tolower(as.character(params$method)[1])
+  if (!is_counts) {
+    method <- "limma"
+  } else if (method %in% c("auto", "", "recommend")) {
+    method <- if (requireNamespace("DESeq2", quietly = TRUE)) "deseq2" else "edger"
+  }
+
+  if (!is_counts) {
+    if (!requireNamespace("limma", quietly = TRUE)) stop("package 'limma' is not installed")
+    x <- log2(counts_f + 1)
+    design <- stats::model.matrix(~ 0 + groups)
+    colnames(design) <- make.names(levels(groups))
+    fit <- limma::lmFit(x, design)
+    con <- limma::makeContrasts(
+      contrasts = paste0(make.names(treatment), " - ", make.names(control)),
+      levels = design)
+    fit2 <- limma::contrasts.fit(fit, con)
+    fit2 <- limma::eBayes(fit2, trend = TRUE)
+    tt <- limma::topTable(fit2, number = Inf, sort.by = "none")
+    res_df <- data.frame(gene = rownames(tt), logFC = tt$logFC,
+                         pvalue = tt$P.Value, padj = tt$adj.P.Val,
+                         stringsAsFactors = FALSE)
+  } else if (method == "deseq2") {
+    if (!requireNamespace("DESeq2", quietly = TRUE)) stop("package 'DESeq2' is not installed")
+    col_data <- data.frame(group = groups, row.names = colnames(counts_f))
+    dds <- DESeq2::DESeqDataSetFromMatrix(countData = round(counts_f),
+                                          colData = col_data, design = ~ group)
+    dds <- DESeq2::DESeq(dds, quiet = TRUE)
+    res <- DESeq2::results(dds, contrast = c("group", treatment, control))
+    res_df <- data.frame(gene = rownames(res), logFC = res$log2FoldChange,
+                         pvalue = res$pvalue, padj = res$padj,
+                         stringsAsFactors = FALSE)
+  } else if (method == "edger") {
+    if (!requireNamespace("edgeR", quietly = TRUE)) stop("package 'edgeR' is not installed")
+    y <- edgeR::DGEList(counts = round(counts_f), group = groups)
+    y <- edgeR::calcNormFactors(y)
+    design <- stats::model.matrix(~ groups)
+    y <- edgeR::estimateDisp(y, design)
+    fit <- edgeR::glmQLFit(y, design)
+    coef_name <- paste0("groups", make.names(treatment))
+    coef_idx <- which(colnames(design) == coef_name)
+    if (!length(coef_idx)) {
+      stop(sprintf("cannot locate contrast coefficient %s; design: %s",
+                   coef_name, paste(colnames(design), collapse = ", ")))
+    }
+    qlf <- edgeR::glmQLFTest(fit, coef = coef_idx)
+    tt <- edgeR::topTags(qlf, n = Inf, sort.by = "none")$table
+    res_df <- data.frame(gene = rownames(tt), logFC = tt$logFC,
+                         pvalue = tt$PValue, padj = tt$FDR,
+                         stringsAsFactors = FALSE)
+  } else if (method %in% c("limma", "limma-voom", "voom")) {
+    if (!requireNamespace("limma", quietly = TRUE)) stop("package 'limma' is not installed")
+    if (!requireNamespace("edgeR", quietly = TRUE)) stop("package 'edgeR' is not installed")
+    y <- edgeR::DGEList(counts = round(counts_f), group = groups)
+    y <- edgeR::calcNormFactors(y)
+    design <- stats::model.matrix(~ 0 + groups)
+    colnames(design) <- make.names(levels(groups))
+    v <- limma::voom(y, design, plot = FALSE)
+    fit <- limma::lmFit(v, design)
+    con <- limma::makeContrasts(
+      contrasts = paste0(make.names(treatment), " - ", make.names(control)),
+      levels = design)
+    fit2 <- limma::contrasts.fit(fit, con)
+    fit2 <- limma::eBayes(fit2)
+    tt <- limma::topTable(fit2, number = Inf, sort.by = "none")
+    res_df <- data.frame(gene = rownames(tt), logFC = tt$logFC,
+                         pvalue = tt$P.Value, padj = tt$adj.P.Val,
+                         stringsAsFactors = FALSE)
+  } else {
+    stop(sprintf("unsupported method %s (use deseq2 / edger / limma)", method))
+  }
+
+  res_df$padj[!is.finite(res_df$padj)] <- NA
+  res_df$pvalue[!is.finite(res_df$pvalue)] <- NA
+  res_df <- res_df[order(res_df$padj, res_df$pvalue, na.last = TRUE), , drop = FALSE]
+  rownames(res_df) <- NULL
+
+  padj_cut <- as.numeric(params$padj_cutoff)[1]
+  lfc_cut <- as.numeric(params$lfc_cutoff)[1]
+  sig <- !is.na(res_df$padj) & res_df$padj < padj_cut & abs(res_df$logFC) > lfc_cut
+  n_up <- sum(sig & res_df$logFC > 0, na.rm = TRUE)
+  n_down <- sum(sig & res_df$logFC < 0, na.rm = TRUE)
+
+  .rda_write_csv(res_df[, c("gene", "logFC", "pvalue", "padj")],
+                 file.path(output_dir, "DE_result.csv"))
+
+  summary_obj <- list(
+    method = method,
+    contrast = contrast,
+    expression_type = expression_type,
+    inference_type = inference_type,
+    requested_inference_type = requested_inference,
+    treatment = treatment,
+    control = control,
+    padj_cutoff = padj_cut,
+    lfc_cutoff = lfc_cut,
+    n_tested = nrow(res_df),
+    n_significant = as.integer(n_up + n_down),
+    n_up = as.integer(n_up),
+    n_down = as.integer(n_down),
+    n_filtered = as.integer(nrow(counts) - nrow(counts_f)),
+    software = list(
+      r_version = paste(R.version$major, R.version$minor, sep = "."),
+      packages = list(
+        edgeR = .rda_pkg_version("edgeR"),
+        limma = .rda_pkg_version("limma"),
+        DESeq2 = .rda_pkg_version("DESeq2")
+      )
+    )
+  )
+  .rda_write_json(summary_obj, file.path(output_dir, "de_summary.json"))
+
+  p <- res_df$pvalue
+  pos <- p[is.finite(p) & p > 0]
+  floor_p <- if (length(pos)) min(pos) else .Machine$double.eps
+  p[!is.finite(p) | p <= 0] <- floor_p
+  y <- -log10(p)
+  col <- ifelse(sig, ifelse(res_df$logFC > 0, "#d62728", "#1f77b4"), "grey70")
+  volcano <- file.path(output_dir, "volcano.png")
+  grDevices::png(volcano, width = 1200, height = 900, res = 150)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  graphics::plot(res_df$logFC, y, pch = 20, cex = 0.5, col = col,
+                 xlab = sprintf("log2 fold change (%s / %s)", treatment, control),
+                 ylab = "-log10(p-value)",
+                 main = sprintf("Volcano: %s (%s)", contrast, method))
+  graphics::abline(v = c(-lfc_cut, lfc_cut), lty = 2, col = "grey40")
+  graphics::abline(h = -log10(padj_cut), lty = 2, col = "grey40")
+  graphics::legend("topleft",
+                   legend = c(sprintf("Up (%d)", n_up), sprintf("Down (%d)", n_down)),
+                   col = c("#d62728", "#1f77b4"), pch = 20, bty = "n")
+  grDevices::dev.off()
+  on.exit()
+
+  cat(sprintf(
+    "[DE] expression_type=%s inference_type=%s method=%s contrast=%s tested=%d significant=%d (up %d / down %d)\n",
+    expression_type, inference_type, method, contrast,
+    nrow(res_df), n_up + n_down, n_up, n_down))
+
+  invisible(summary_obj)
+}

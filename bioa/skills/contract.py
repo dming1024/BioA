@@ -1,0 +1,512 @@
+"""Skill contract: parse/validate ``skill.md`` (or legacy ``skill.yaml``).
+
+A skill is a directory holding ``skill.md`` (YAML frontmatter + Markdown
+instructions) plus a library entrypoint (e.g. ``lib/analysis.R``). The
+frontmatter is the machine contract the executor uses to validate parameters
+and outputs; the Markdown body is the agent-facing instructions loaded into
+LLM planning/interpretation context. Legacy ``skill.yaml`` files are still
+accepted (with empty instructions) for backward compatibility.
+
+Core analysis code lives inside the skill library; the executor only supplies
+thin, deterministic I/O glue around it.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import yaml
+
+SUPPORTED_LANGUAGES = ("r", "python")
+PARAM_TYPES = ("string", "number", "integer", "boolean")
+OUTPUT_KINDS = ("table", "figure", "report", "log", "other")
+_NA_TOKENS = {"", "na", "nan", "null", "none"}
+
+
+class SkillContractError(ValueError):
+    """Raised when a skill contract or a run against it is invalid."""
+
+
+@dataclass(frozen=True)
+class ParamSpec:
+    key: str
+    type: str
+    required: bool
+    default: Any
+    enum: tuple[Any, ...] | None = None
+    pattern: str | None = None
+    description: str | None = None
+
+
+@dataclass(frozen=True)
+class InputSpec:
+    key: str
+    required: bool
+    description: str | None = None
+    format: str | None = None
+    schema: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class OutputSpec:
+    artifact: str
+    kind: str
+    path: str
+    schema: dict[str, Any] = field(default_factory=dict)
+    required: bool = True
+    multiple: bool = False
+
+
+@dataclass(frozen=True)
+class Entrypoint:
+    file: str
+    call: str
+
+
+@dataclass(frozen=True)
+class SkillContract:
+    name: str
+    version: str
+    language: str
+    description: str
+    entrypoint: Entrypoint
+    params: dict[str, ParamSpec]
+    inputs: dict[str, InputSpec]
+    outputs: tuple[OutputSpec, ...]
+    dependencies: dict[str, Any]
+    validation: dict[str, Any]
+    path: Path
+    triggers: tuple[str, ...] = ()
+    instructions: str = ""
+    timeout_hint: int | None = None
+
+    @property
+    def dir(self) -> Path:
+        return self.path.parent
+
+
+@dataclass(frozen=True)
+class ArtifactInfo:
+    artifact: str
+    kind: str
+    path: str
+    size_bytes: int
+    sha256: str
+
+
+def _require_mapping(data: Any, what: str) -> dict:
+    if not isinstance(data, dict):
+        raise SkillContractError(f"{what} must be a mapping")
+    return data
+
+
+SKILL_DOC_NAMES = ("skill.md", "SKILL.md")
+LEGACY_CONTRACT_NAMES = ("skill.yaml", "skill.yml")
+
+
+def find_contract_file(skill_dir: str | Path) -> Path | None:
+    """Return the contract file for a skill directory (``skill.md`` preferred)."""
+    root = Path(skill_dir)
+    for name in (*SKILL_DOC_NAMES, *LEGACY_CONTRACT_NAMES):
+        candidate = root / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_markdown_contract(text: str, path: Path) -> tuple[Any, str]:
+    """Split ``---`` YAML frontmatter from the Markdown instruction body."""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        raise SkillContractError(
+            f"{path.name} must start with YAML frontmatter delimited by '---'"
+        )
+    end = None
+    for idx in range(1, len(lines)):
+        if lines[idx].strip() == "---":
+            end = idx
+            break
+    if end is None:
+        raise SkillContractError(f"{path.name} frontmatter is missing closing '---'")
+    frontmatter = "\n".join(lines[1:end])
+    body = "\n".join(lines[end + 1 :]).strip()
+    try:
+        data = yaml.safe_load(frontmatter)
+    except yaml.YAMLError as exc:  # pragma: no cover - defensive
+        raise SkillContractError(f"invalid YAML frontmatter in {path}: {exc}") from exc
+    return data, body
+
+
+def load_contract(path: str | Path) -> SkillContract:
+    path = Path(path)
+    if path.is_dir():
+        found = find_contract_file(path)
+        if found is None:
+            raise SkillContractError(f"no skill.md found in {path}")
+        path = found
+    if not path.is_file():
+        raise SkillContractError(f"skill contract not found: {path}")
+    what = path.name
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in (".md", ".markdown"):
+        data, instructions = _parse_markdown_contract(text, path)
+    else:
+        instructions = ""
+        try:
+            data = yaml.safe_load(text)
+        except yaml.YAMLError as exc:  # pragma: no cover - defensive
+            raise SkillContractError(f"invalid YAML in {path}: {exc}") from exc
+    data = _require_mapping(data, what)
+
+    for key in ("name", "version", "language", "entrypoint", "params", "inputs", "outputs"):
+        if key not in data:
+            raise SkillContractError(f"{what} missing required key: {key}")
+
+    language = str(data["language"]).lower()
+    if language not in SUPPORTED_LANGUAGES:
+        raise SkillContractError(
+            f"unsupported language {data['language']!r}; expected one of {SUPPORTED_LANGUAGES}"
+        )
+
+    ep_raw = _require_mapping(data["entrypoint"], "entrypoint")
+    if not ep_raw.get("file") or not ep_raw.get("call"):
+        raise SkillContractError("entrypoint requires 'file' and 'call'")
+    entry_file = str(ep_raw["file"])
+    entry_path = (path.parent / entry_file).resolve()
+    if not entry_path.is_file():
+        raise SkillContractError(f"entrypoint file not found: {entry_file}")
+    entrypoint = Entrypoint(file=entry_file, call=str(ep_raw["call"]))
+
+    params = _parse_params(data["params"])
+    inputs = _parse_inputs(data["inputs"])
+    outputs = _parse_outputs(data["outputs"])
+    triggers = _parse_triggers(data.get("triggers"), what)
+
+    timeout_hint = data.get("timeout_hint")
+    if timeout_hint is not None:
+        if isinstance(timeout_hint, bool) or not isinstance(timeout_hint, (int, float)) or timeout_hint <= 0:
+            raise SkillContractError(
+                f"{what} timeout_hint must be a positive number of seconds"
+            )
+        timeout_hint = int(timeout_hint)
+
+    return SkillContract(
+        name=str(data["name"]),
+        version=str(data["version"]),
+        language=language,
+        description=str(data.get("description") or ""),
+        entrypoint=entrypoint,
+        params=params,
+        inputs=inputs,
+        outputs=outputs,
+        dependencies=dict(data.get("dependencies") or {}),
+        validation=dict(data.get("validation") or {}),
+        path=path.resolve(),
+        triggers=triggers,
+        instructions=instructions,
+        timeout_hint=timeout_hint,
+    )
+
+
+def _parse_triggers(raw: Any, what: str = "skill contract") -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise SkillContractError(f"{what} triggers must be a list of non-empty strings")
+    return tuple(x.strip() for x in raw)
+
+
+def _parse_params(raw: Any) -> dict[str, ParamSpec]:
+    raw = _require_mapping(raw, "params")
+    properties = _require_mapping(raw.get("properties") or {}, "params.properties")
+    required = set(raw.get("required") or [])
+    unknown = required - set(properties)
+    if unknown:
+        raise SkillContractError(f"params.required references unknown keys: {sorted(unknown)}")
+
+    specs: dict[str, ParamSpec] = {}
+    for key, spec in properties.items():
+        spec = _require_mapping(spec, f"params.properties.{key}")
+        ptype = str(spec.get("type", ""))
+        if ptype not in PARAM_TYPES:
+            raise SkillContractError(
+                f"param {key!r} has unsupported type {ptype!r}; expected {PARAM_TYPES}"
+            )
+        default = spec.get("default")
+        if default is not None:
+            _check_type(key, ptype, default)
+        enum = spec.get("enum")
+        if enum is not None and not isinstance(enum, list):
+            raise SkillContractError(f"param {key!r} enum must be a list")
+        specs[key] = ParamSpec(
+            key=key,
+            type=ptype,
+            required=key in required,
+            default=default,
+            enum=tuple(enum) if enum else None,
+            pattern=spec.get("pattern"),
+            description=spec.get("description"),
+        )
+    return specs
+
+
+def _parse_inputs(raw: Any) -> dict[str, InputSpec]:
+    raw = _require_mapping(raw, "inputs")
+    properties = _require_mapping(raw.get("properties") or {}, "inputs.properties")
+    required = set(raw.get("required") or [])
+    unknown = required - set(properties)
+    if unknown:
+        raise SkillContractError(f"inputs.required references unknown keys: {sorted(unknown)}")
+    parsed: dict[str, InputSpec] = {}
+    for key, spec in properties.items():
+        if not isinstance(spec, dict):
+            parsed[key] = InputSpec(key=key, required=key in required)
+            continue
+        fmt = spec.get("format")
+        if fmt is not None and not isinstance(fmt, str):
+            raise SkillContractError(f"input {key!r} format must be a string")
+        schema = spec.get("schema") or spec.get("profile") or {}
+        if not isinstance(schema, dict):
+            raise SkillContractError(f"input {key!r} schema must be a mapping")
+        parsed[key] = InputSpec(
+            key=key,
+            required=key in required,
+            description=spec.get("description"),
+            format=fmt.strip() if isinstance(fmt, str) and fmt.strip() else None,
+            schema=dict(schema),
+        )
+    return parsed
+
+
+def _parse_outputs(raw: Any) -> tuple[OutputSpec, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise SkillContractError("outputs must be a non-empty list")
+    specs: list[OutputSpec] = []
+    seen: set[str] = set()
+    for item in raw:
+        item = _require_mapping(item, "outputs[]")
+        for key in ("artifact", "kind", "path"):
+            if not item.get(key):
+                raise SkillContractError(f"output missing required key: {key}")
+        kind = str(item["kind"])
+        if kind not in OUTPUT_KINDS:
+            raise SkillContractError(f"output kind {kind!r} not in {OUTPUT_KINDS}")
+        artifact = str(item["artifact"])
+        if artifact in seen:
+            raise SkillContractError(f"duplicate output artifact: {artifact}")
+        seen.add(artifact)
+        _check_relative_path(str(item["path"]))
+        required = item.get("required", True)
+        if not isinstance(required, bool):
+            raise SkillContractError(
+                f"output {artifact!r} required must be a boolean"
+            )
+        multiple = item.get("multiple", False)
+        if not isinstance(multiple, bool):
+            raise SkillContractError(
+                f"output {artifact!r} multiple must be a boolean"
+            )
+        specs.append(
+            OutputSpec(
+                artifact=artifact,
+                kind=kind,
+                path=str(item["path"]),
+                schema=dict(item.get("schema") or {}),
+                required=required,
+                multiple=multiple,
+            )
+        )
+    return tuple(specs)
+
+
+def _check_relative_path(rel: str) -> None:
+    p = PurePosixPath(rel)
+    if p.is_absolute() or re.match(r"^[A-Za-z]:", rel):
+        raise SkillContractError(f"output path must be relative, got absolute: {rel}")
+    if ".." in p.parts:
+        raise SkillContractError(f"output path must not escape workspace: {rel}")
+
+
+def _check_type(key: str, ptype: str, value: Any) -> None:
+    ok = {
+        "string": isinstance(value, str),
+        "number": isinstance(value, (int, float)) and not isinstance(value, bool),
+        "integer": isinstance(value, int) and not isinstance(value, bool),
+        "boolean": isinstance(value, bool),
+    }[ptype]
+    if not ok:
+        raise SkillContractError(f"param {key!r} expected {ptype}, got {type(value).__name__}")
+
+
+def check_param_value(spec: ParamSpec, value: Any) -> None:
+    """Validate a single value against a param spec (type/enum/pattern)."""
+    _check_type(spec.key, spec.type, value)
+    if spec.enum is not None and value not in spec.enum:
+        raise SkillContractError(
+            f"param {spec.key!r}={value!r} not in allowed values {list(spec.enum)}"
+        )
+    if spec.pattern is not None and not re.fullmatch(spec.pattern, str(value)):
+        raise SkillContractError(
+            f"param {spec.key!r}={value!r} does not match pattern {spec.pattern!r}"
+        )
+
+
+def validate_params(contract: SkillContract, supplied: dict[str, Any]) -> dict[str, Any]:
+    """Merge supplied params with defaults, rejecting unknown/invalid values."""
+    if not isinstance(supplied, dict):
+        raise SkillContractError("params must be a mapping")
+    unknown = set(supplied) - set(contract.params)
+    if unknown:
+        raise SkillContractError(f"unknown param(s): {sorted(unknown)}")
+
+    resolved: dict[str, Any] = {}
+    missing: list[str] = []
+    for key, spec in contract.params.items():
+        if key in supplied:
+            value = supplied[key]
+            check_param_value(spec, value)
+            resolved[key] = value
+        elif spec.default is not None:
+            resolved[key] = spec.default
+        elif spec.required:
+            missing.append(key)
+        else:
+            resolved[key] = None
+    if missing:
+        raise SkillContractError(f"missing required param(s): {missing}")
+    return resolved
+
+
+def validate_outputs(contract: SkillContract, workspace: str | Path) -> list[ArtifactInfo]:
+    """Verify every declared output exists and conforms; return artifact records."""
+    workspace = Path(workspace)
+    errors: list[str] = []
+    infos: list[ArtifactInfo] = []
+    ws_root = workspace.resolve()
+    for out in contract.outputs:
+        path = (ws_root / out.path).resolve()
+        if ws_root not in path.parents and path != ws_root:
+            errors.append(f"{out.artifact}: path escapes workspace: {out.path}")
+            continue
+        if out.multiple:
+            if not path.exists():
+                if out.required:
+                    errors.append(f"{out.artifact}: missing output directory {out.path}")
+                continue
+            if not path.is_dir():
+                errors.append(f"{out.artifact}: expected output directory at {out.path}")
+                continue
+            found = sorted(p for p in path.rglob("*") if p.is_file())
+            if not found:
+                if out.required:
+                    errors.append(f"{out.artifact}: output directory is empty: {out.path}")
+                continue
+            for file_path in found:
+                rel_all = file_path.resolve().relative_to(ws_root).as_posix()
+                rel_in = file_path.relative_to(path).as_posix()
+                size = file_path.stat().st_size
+                if size == 0:
+                    errors.append(f"{out.artifact}: output file is empty: {rel_all}")
+                    continue
+                infos.append(
+                    ArtifactInfo(
+                        artifact=f"{out.artifact}:{rel_in}",
+                        kind=out.kind,
+                        path=rel_all,
+                        size_bytes=size,
+                        sha256=_sha256(file_path),
+                    )
+                )
+            continue
+        if not path.is_file():
+            if not out.required:
+                continue
+            errors.append(f"{out.artifact}: missing output file {out.path}")
+            continue
+        size = path.stat().st_size
+        if size == 0:
+            errors.append(f"{out.artifact}: output file is empty: {out.path}")
+            continue
+        try:
+            if out.kind == "table":
+                _validate_table(out, path)
+            elif out.kind == "report" and path.suffix.lower() == ".json":
+                _validate_json_report(out, path)
+        except SkillContractError as exc:
+            errors.append(str(exc))
+            continue
+        infos.append(
+            ArtifactInfo(
+                artifact=out.artifact,
+                kind=out.kind,
+                path=out.path,
+                size_bytes=size,
+                sha256=_sha256(path),
+            )
+        )
+    if errors:
+        raise SkillContractError("output contract violation:\n  - " + "\n  - ".join(errors))
+    return infos
+
+
+def _validate_table(out: OutputSpec, path: Path) -> None:
+    columns = list(out.schema.get("columns") or [])
+    types = dict(out.schema.get("types") or {})
+    with path.open(newline="", encoding="utf-8") as fh:
+        reader = csv.reader(fh)
+        try:
+            header = next(reader)
+        except StopIteration:
+            raise SkillContractError(f"{out.artifact}: table is empty")
+        missing = [c for c in columns if c not in header]
+        if missing:
+            raise SkillContractError(
+                f"{out.artifact}: missing column(s) {missing}; header={header}"
+            )
+        idx = {name: header.index(name) for name in types}
+        for lineno, row in enumerate(reader, start=2):
+            if not row or all(not cell.strip() for cell in row):
+                continue
+            for name, expected in types.items():
+                pos = idx[name]
+                if pos >= len(row):
+                    raise SkillContractError(
+                        f"{out.artifact}: row {lineno} missing value for column {name!r}"
+                    )
+                value = row[pos].strip()
+                if expected == "number":
+                    if value.lower() in _NA_TOKENS:
+                        continue
+                    try:
+                        float(value)
+                    except ValueError:
+                        raise SkillContractError(
+                            f"{out.artifact}: column {name!r} row {lineno} "
+                            f"is not numeric: {value!r}"
+                        )
+
+
+def _validate_json_report(out: OutputSpec, path: Path) -> None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SkillContractError(f"{out.artifact}: invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SkillContractError(f"{out.artifact}: JSON report must be an object")
+    missing = [k for k in (out.schema.get("required_keys") or []) if k not in data]
+    if missing:
+        raise SkillContractError(f"{out.artifact}: missing key(s) {missing}")
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()

@@ -1,0 +1,380 @@
+# BioA
+
+**终端优先的生物信息学分析 Agent** —— RDA 的命令行 / TUI 迭代版。
+
+BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚本执行、输入体检与适配、
+项目级持续上下文、确认后执行），**移除网页前端与 HTTP 服务层**，把全部体验收敛到终端：
+
+- 任意目录输入 `BioA` 即启动全屏 TUI，自动恢复最近项目（首次自动创建 `default`）；
+- TUI 参考 Claude Code 的交互：滚动对话、Markdown 结果、思考动画、斜杠命令自动补全、
+  待确认方案卡片、可折叠项目侧栏、状态栏与快捷键；
+- 同时提供单次命令、`--json` 脚本模式和 `--classic` 纯文本回退；
+- 核心统计始终由 `skills/<name>/lib/analysis.R` 中的预置脚本完成，LLM 只负责
+  意图规划、参数抽取与结果解读，不生成或修改分析代码。
+
+---
+
+## 1. 与 RDA 的主要变化
+
+| 维度 | RDA | BioA |
+|---|---|---|
+| 交互入口 | Web 工作台 + HTTP API + CLI | 全屏 TUI + 经典 CLI + 单次命令 |
+| 启动方式 | `cd backend && .venv/bin/python -m app.cli --project demo` | 任意目录直接 `BioA` |
+| 项目选择 | 每次必须 `--project` | 自动恢复最近项目；首次自动建 `default` |
+| 网页/HTTP | FastAPI + React/Vite | 已移除，无 Web 依赖 |
+| 配置前缀 | `RDA_` | `BIOA_`（相对路径固定在 BioA 根目录，不依赖启动目录） |
+| 运行依赖 | FastAPI / Uvicorn / SQLAlchemy / React | SQLAlchemy + Textual + Rich（无 FastAPI） |
+| 分析能力 | 7 个内置技能、输入自适配、上下文继承、LLM 工具调用/规则降级 | 保留并新增 `geo_download`（共 8 个） |
+| 终端界面 | 简单 `input()` REPL | Textual 全屏 TUI + 经典 REPL 回退 |
+
+---
+
+## 2. 快速开始
+
+```bash
+# 在任意目录直接启动 TUI
+BioA
+
+# 把数据目录绑定到当前项目并启动 TUI
+BioA /path/to/data
+
+# 指定项目（不存在会自动创建）
+BioA -p demo
+
+# 单次模式：发送需求（项目缺省时自动使用最近项目 / default）
+BioA -m "比较 treated 和 control 做差异分析，用 edger"
+
+# 确认待执行方案 / 取消
+BioA --confirm
+BioA --cancel
+```
+
+> 本机已经安装 `BioA` 命令（`~/.local/bin/BioA -> /root/r_agent/BioA/.venv/bin/BioA`）。
+> 迁移或重装后在本目录执行 `./install.sh` 即可重新建立虚拟环境并注册命令。
+
+首次使用可以直接告诉 Agent 数据目录，也可以把目录作为位置参数：
+
+```text
+❯ 帮我做差异分析
+（Agent 追问数据目录） ❯ /path/to/data
+（或）BioA /path/to/data
+```
+
+---
+
+## 3. TUI 使用说明
+
+### 3.1 界面布局
+
+```text
+✻ BioA  terminal agent        项目 demo · /data/rnaseq · 待确认        ● deepseek-flash
+┌ 侧栏（Ctrl+B 折叠） ─┐ ┌ 对话时间线 ─────────────────────────────────────────┐
+│ 项目 / 数据文件       │ │  欢迎页（首次） / 历史记录 / 用户消息              │
+│ 产物 / 上下文         │ │  ⏺ ✻ BioA 回复（Markdown）                        │
+│                       │ │  ╭─ 待确认分析方案 ──────────────╮                 │
+│                       │ │  │ 技能 / 输入 / 参数 / 默认项  │                 │
+│                       │ │  │ [确认执行]  [取消]           │                 │
+│                       │ │  ╰──────────────────────────────╯                 │
+└───────────────────────┘ └────────────────────────────────────────────────────┘
+┌ 输入框（/ 弹出命令补全） ───────────────────────────────────────────────────┐
+│ Enter 发送 · Ctrl+J 换行 · / 命令 · Ctrl+B 侧栏 · Ctrl+C 退出                │
+└─────────────────────────────────────────────────────────────────────────────┘
+● 就绪                              demo · /data/rnaseq             deepseek-flash
+```
+
+- 宽度 ≥100 列时默认展开侧栏；窄终端自动隐藏，可用 `Ctrl+B` 随时切换。
+- 启动时自动加载当前项目最近 60 条历史记录、已有产物与上下文；若退出时存在待确认方案，
+  会恢复为可确认的卡片。
+- 执行期间显示 `✻ BioA 正在思考… (秒)` 动画，界面保持可滚动。
+
+### 3.2 待确认方案
+
+分析不会自动执行。信息齐全后出现方案卡片，列出技能、输入文件、参数、默认项与
+输入适配计划；以下任一方式确认后才会运行 R 脚本：
+
+- 点击 **确认执行** 按钮；
+- 在输入框回复 `确认` / `y` / `确认无误` 后回车；
+- 输入 `/confirm`。
+
+取消方式：点击 **取消**、回复 `取消`、或输入 `/cancel`。在待确认状态直接回复补充要求
+（如“padj 改成 0.1”）会修改方案并生成新卡片，旧卡片标记为“已被新方案替换”。
+
+### 3.3 斜杠命令
+
+输入 `/` 弹出补全菜单，`↑/↓` 选择、`Tab` 或 `Enter` 补全，`Esc` 关闭。
+
+| 命令 | 说明 |
+|---|---|
+| `/help` | 帮助与快捷键（也可按 `F1`） |
+| `/new <名称> [数据目录]` | 新建并切换项目 |
+| `/use <名称\|ID>` | 切换或恢复已有项目 |
+| `/projects` | 列出全部项目 |
+| `/files` | 列出当前项目发现的数据文件（角色、大小、列名） |
+| `/context` | 查看已确认的上下文记忆 |
+| `/artifacts` | 列出分析产物 |
+| `/tasks` | 列出任务记录 |
+| `/attach <key>=<path>` | 为下一条消息附加输入文件，如 `/attach counts=/data/counts.csv` |
+| `/clear-attach` | 清空待发送附件 |
+| `/confirm` / `/cancel` | 确认执行 / 取消待确认方案 |
+| `/status` | 项目、模型、目录、统计与待确认状态 |
+| `/sidebar` | 展开 / 收起侧栏 |
+| `/clear` | 清空当前屏幕显示（不删除项目历史） |
+| `/exit`（`/quit`） | 退出 |
+
+### 3.4 快捷键
+
+| 按键 | 作用 |
+|---|---|
+| `Enter` | 发送消息；斜杠菜单打开时补全命令 |
+| `Ctrl+J` / `Alt+Enter` | 输入框内换行 |
+| `Tab` | 补全斜杠命令 |
+| `Esc` | 关闭斜杠菜单 |
+| `Ctrl+B` | 展开 / 收起项目侧栏 |
+| `Ctrl+L` | 清空对话显示 |
+| `Ctrl+C` | 清空输入；输入为空时连续两次退出 |
+| `Ctrl+D` | 退出 |
+| `F1` | 帮助面板 |
+
+### 3.5 典型流程
+
+```text
+❯ 比较 treated 和 control 做差异分析，用 edger
+⏺ ✻ BioA · 已生成待确认方案（输入自动发现 counts.csv / group.csv）
+  ╭─ 待确认分析方案 ─ ... [确认执行] [取消]
+❯ 确认
+  ⏺ ✔ BioA · 分析结果（Markdown 解读 + 产物表：de_result / de_summary / volcano）
+❯ 对结果做富集分析
+  （自动继承上游 de_result，生成新方案）
+❯ 结果有哪些显著基因？
+  （直接基于记忆与产物问答，不重跑分析）
+```
+
+---
+
+## 4. 命令行 / 脚本模式
+
+```bash
+# 单次发送，自动使用最近项目（首次创建 default）
+BioA -m "先做数据质控探索"
+
+# 指定项目与数据目录
+BioA -p demo --data-root /path/to/data -m "比较 treated 和 control 做差异分析"
+
+# 附加输入文件（key 对应技能输入名）
+BioA -p demo -m "帮我做差异分析" \
+  --attach counts=/data/counts.csv --attach group=/data/group.csv
+
+# 显式指定技能
+BioA -p demo -m "分析一下" --skill differential_expression
+
+# 确认 / 取消
+BioA --confirm
+BioA --cancel
+
+# JSON 输出（便于脚本解析）
+BioA -p demo -m "先做数据质控探索" --json | jq .state
+BioA --confirm --json | jq '.artifacts[].path'
+
+# 本次强制规则模式（不调用 LLM）
+BioA --no-llm -m "比较 treated 和 control 做差异分析"
+
+# 纯文本交互模式（不进入全屏 TUI），支持管道输入
+BioA --classic
+BioA --classic <<'EOF'
+/files
+先做数据质控探索
+/confirm
+/exit
+EOF
+
+# 项目管理与环境检查
+BioA --new demo --data-root /path/to/data   # 仅创建（再输入 BioA -p demo 进入）
+BioA --list-projects
+BioA --doctor
+BioA --version
+```
+
+说明：
+
+- 位置参数若为**已存在目录**，会绑定为当前项目的数据目录并启动 TUI；否则视为单次消息。
+- 非交互环境（stdin/stdout 非 TTY）自动使用经典模式。
+- `--json` 返回字段：`state / intent / action / skill / task_id / message_type /
+  assistant / proposal / question / artifacts / execution / degraded / note`。
+- 单次模式下 `--confirm` 在没有待确认方案时也会返回精简结果，不会崩溃。
+
+---
+
+## 5. 配置
+
+配置读取顺序：进程环境变量 > `<BioA>/.env`。所有相对路径均相对 BioA 根目录解析，
+因此从任何目录运行 `BioA` 行为一致。
+
+当前 `.env` 已从 RDA 本地配置迁移 LLM 设置（`BIOA_` 前缀）；`.env` 已被 `.gitignore`
+忽略，不会提交密钥。模板见 `.env.example`。
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `BIOA_ENV` | `dev` | 设为 `test` 时跳过日志初始化 |
+| `BIOA_DATA_DIR` | `<BioA>/data` | 数据库、日志、工作区根目录 |
+| `BIOA_DATABASE_URL` | `sqlite:///<BioA>/data/bioa.db` | SQLite 连接串 |
+| `BIOA_SKILLS_DIR` | `<BioA>/skills` | 技能库目录 |
+| `BIOA_ALLOWED_DATA_ROOTS` | 空 | 兼容用的额外允许根目录（冒号分隔）；正常数据目录通过对话确认 |
+| `BIOA_LLM_PROVIDER` | `disabled` | `disabled` / `openai` / `deepseek` / `ollama` |
+| `BIOA_LLM_BASE_URL` | 空 | OpenAI 兼容接口地址 |
+| `BIOA_LLM_MODEL` | 空 | 模型名 |
+| `BIOA_LLM_API_KEY` | 空 | API Key（本地 Ollama 可留空） |
+| `BIOA_LLM_TIMEOUT_SEC` | `60` | LLM 请求超时（秒） |
+| `BIOA_LOG_LEVEL` | `INFO` | 日志级别（写入 `<data_dir>/logs/bioa.log`，不污染 TUI） |
+
+LLM 未配置或调用失败时，所有编排自动降级到确定性规则模式，仍可离线完成常用流程。
+
+### 环境检查
+
+```bash
+BioA --doctor
+```
+
+检查 Python、技能库、数据目录、数据库、R 运行时、技能声明的 R 必需/可选包、LLM 配置，
+不打印 API Key。
+
+---
+
+## 6. 内置技能
+
+技能以 `skill.md` 为唯一权威定义，启动/请求时自动扫描 `skills/`。
+
+| 技能 | 作用 | 主要输入 | 主要产物 |
+|---|---|---|---|
+| `explore_data` | 质控与探索（PCA、样本 QC） | `counts`, `group` | `sample_qc`, `qc_summary`, `pca` |
+| `differential_expression` | 差异表达（edgeR / limma / DESeq2） | `counts`, `group`；参数 `contrast` | `de_result`, `de_summary`, `volcano` |
+| `visualize_de` | 差异结果可视化（top 基因条形图） | `de_result`（可继承上游） | `top_genes`, `viz_summary`, `top_genes_bar` |
+| `enrichment_analysis` | 过表达富集 ORA（GMT / 离线 GO） | `de_result`, 可选 `gene_sets` | `enrichment_result`, `enrichment_summary`, `enrichment_plot` |
+| `gsea_prerank` | 预排序 GSEA（fgsea） | `de_result`, 可选 `gene_sets` | `gsea_result`, `gsea_summary`, `gsea_plot` |
+| `sample_clustering` | 样本聚类与相关性热图 | `counts`, `group` | `sample_correlation`, `sample_clusters`, `clustering_summary`, `correlation_heatmap` |
+| `geo_download` | 按 GSE 编号从 NCBI GEO 下载数据 | 无；参数 `accession`（如 `GSE10072`） | `series_matrix`, 可选 `supplementary`（多文件）, `soft_metadata`, `download_manifest` |
+| `geo_series_matrix_extract` | GEO series matrix 拆分 | `series_matrix`，可选 `annotation` | `counts`, `sample_metadata`, 可选 `group` 等 |
+
+- 输入体检与自适配：`format: profile:*` 声明会在执行前校验方向/转置、分隔符、列名、
+  样本对齐、重复/空值等；可修复时生成规范化副本（原文件只读）并记录来源。
+- 连续分析：同一项目内自动继承已确认输入、参数与最新上游产物（如 `de_result`），
+  支持“把差异结果画图”“对结果做富集”。
+- 文件查看：请求“查看 group_table.csv”会直接返回受限预览，不误触发分析。
+- 结果问答：基于项目记忆与产物摘要回答显著基因、top 通路、离群样本、产物路径等。
+
+### GEO 数据下载（`geo_download`）
+
+```text
+❯ 下载 GSE10072 的 GEO 数据
+  → geo_download：下载 matrix/GSE10072_series_matrix.txt.gz 与 suppl/ 下的 processed 补充文件
+❯ 把下载的 series_matrix 拆分为表达矩阵，按 group 字段分组
+  → geo_series_matrix_extract（自动继承上一步的 series_matrix 产物）
+❯ 比较 treated 和 control 做差异分析，用 edger
+```
+
+- 必填参数只有 `accession`（`GSE` + 数字，大小写不敏感；如 `GSE10072`），规则模式会自动识别。
+- `supplementary`：`processed`（默认，下载 `suppl/` 下除 `*_RAW.tar` 与 `filelist.txt` 外的文件）、
+  `all`（包含 RAW 归档）、`raw`（仅 `*_RAW.tar`）、`none`（只下 series matrix）。
+- `supplementary_pattern`：对补充文件名的可忽略大小写正则过滤（如 `counts|tpm`）。
+- `include_soft=true`：额外下载 `<GSE>_family.soft.gz`。
+- `max_file_mb`：单文件大小上限（默认 500 MiB，`0` 表示不限制）；超限的补充文件跳过并记入
+  `skipped`/`warnings`，主 series matrix 超限则报错并提示调高上限。
+- `base_url`：默认 `https://ftp.ncbi.nlm.nih.gov/geo/series`，可切换镜像或本地测试服务。
+- 多平台 GSE 的全部 series matrix 会保存在 `series_matrix_files/`（逐个登记产物），主矩阵
+  （文件名排序第一个）复制为固定的 `series_matrix` 产物，供下游 `geo_series_matrix_extract` 直接使用。
+- 下载清单 `download_manifest.json` 记录原始文件名、URL、大小、MD5、下载/跳过文件与警告。
+- 真实 NCBI 下载较慢时依赖网络；技能超时为 1800 秒（`timeout_hint`）。
+
+### 添加自定义技能
+
+```text
+skills/my_skill/
+├── skill.md          # YAML frontmatter 契约 + Markdown 指令正文
+├── lib/analysis.R    # 入口函数 run_my_skill(inputs, params, output_dir)
+└── resources/        # 可选资源
+```
+
+`skill.md` frontmatter 需包含 `name / version / language / description / triggers /
+entrypoint / inputs / params / outputs / dependencies / validation`。新增目录后无需改代码，
+下次启动/请求会自动加载（`BioA --doctor` 可确认已识别）。
+
+---
+
+## 7. 数据与目录
+
+```text
+BioA/
+├── bioa/                   # Python 包
+│   ├── cli.py              # 参数解析、单次模式、TUI/经典模式选择、doctor
+│   ├── services.py         # UI 无关的服务层（项目、对话、历史、视图快照）
+│   ├── core/               # 配置与日志
+│   ├── db/                 # SQLAlchemy 模型与引擎
+│   ├── agent/              # 对话编排、LLM、规则、记忆、解读、技能召回
+│   ├── execution/          # 运行器、路径白名单、输入体检、适配器、工作区
+│   ├── skills/             # skill.md 契约解析与注册表
+│   └── ui/
+│       ├── tui.py          # Textual 全屏应用
+│       ├── widgets.py      # 对话气泡、方案卡片、斜杠菜单、状态栏等
+│       ├── theme.tcss      # 主题样式
+│       ├── render.py       # Rich 渲染（欢迎页、表格、帮助、状态）
+│       └── classic.py      # 经典 REPL 与单次输出
+├── skills/                 # 8 个内置技能（含 geo_download）
+├── tests/                  # 单元 / 集成 / TUI Pilot 测试
+├── data/                   # 运行时生成（gitignored）
+│   ├── bioa.db             # 项目、消息、上下文、任务、产物、血缘
+│   ├── logs/bioa.log       # 轮转日志（5 × 10MB）
+│   └── workspaces/<project_id>/
+│       ├── outputs/<skill>/...   # 稳定可读的项目产物
+│       ├── logs/                 # 最近执行日志
+│       └── _runs/<run_id>/       # 每次运行的不可变归档
+├── .env                    # 本地配置（gitignored）
+├── .env.example
+├── install.sh
+└── pyproject.toml
+```
+
+---
+
+## 8. 开发与测试
+
+```bash
+cd /root/r_agent/BioA
+./install.sh                      # 或手动：uv venv .venv && uv pip install -e . pytest pytest-asyncio
+.venv/bin/python -m pytest -q
+```
+
+测试覆盖：
+
+- 原有的技能契约、执行器、输入体检/适配、Agent 规则/访谈/LLM 规划、7 个既有技能 R 端到端；
+- `geo_download` 本地 HTTP 夹具测试（processed/all/raw/none、pattern、大小上限、多平台矩阵、
+  下载→拆分链路、对话服务流），并已用真实 NCBI GSE50 验证；
+- 服务层持续分析全流程（质控 → DE → 富集 → 问答 → 修改参数重跑）；
+- CLI 单次 / JSON / 管道经典模式 / 位置目录绑定 / doctor；
+- TUI Pilot 无头测试：斜杠补全、帮助、侧栏、方案取消与确认、R 执行、重启恢复、
+  历史重建、项目切换、附件与未知命令。
+
+调试 TUI 推荐使用 Textual Pilot 无头测试（见 `tests/test_tui.py`），或直接启动 `BioA`
+后用 `Ctrl+L` 清屏、`F1` 查看帮助。国内网络安装依赖时可指定镜像：
+
+```bash
+UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple ./install.sh
+```
+
+---
+
+## 9. 诚实声明与已知限制
+
+- **核心统计仅来自技能库**：LLM 只做规划、参数抽取与结果解读；规则模式下完全离线可用。
+- **`geo_download` 需要访问 NCBI GEO HTTPS**：下载耗时取决于网络与文件大小；默认不下载
+  `*_RAW.tar`；不提供断点续传，单文件受 `max_file_mb` 限制。
+- **当前宿主缺少 DESeq2**：`method=auto` 自动使用 edgeR；显式 `deseq2` 会执行失败并给出日志路径。
+- **仍是单步提案执行**：一次确认执行一个技能；多步串联通过对话继承上游产物完成，尚无 DAG
+  自动编排。
+- **运行中的 R 任务不可从 TUI 中断**：`Ctrl+C` 在分析执行期间只提示等待，不会终止 R 子进程；
+  R 执行受运行器超时与路径白名单约束。
+- **会话确认不是不可篡改审批**：记录 `Artifact` 与 `ProvenanceRecord`，审批/执行表的
+  append-only 尚未强制化。
+- **可复现性**：R 运行时尚未生成 `renv.lock`；产物记录输入哈希、参数与工作区路径。
+- **TUI 终端要求**：需要 UTF-8 与 256 色以上终端（Linux/macOS 常见终端、Windows Terminal 等）；
+  非 TTY 或 `--classic` 自动回退纯文本模式。
+- **无网页/HTTP 接口**：这是 BioA 的有意取舍；需要自动化时使用 `BioA -m ... --json`。
+- **脚本中使用 .env 密钥**：`.env` 仅保存在本机且被忽略，请勿提交或分享。

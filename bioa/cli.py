@@ -1,0 +1,428 @@
+"""BioA command-line entry point.
+
+    BioA                          launch the full-screen TUI
+    BioA /path/to/data            bind data dir to current project + TUI
+    BioA -p demo                  open (or create) project "demo"
+    BioA -m "比较 treated 和 control 做差异分析"   one-shot
+    BioA --confirm / --cancel     confirm or cancel the pending proposal
+    BioA --classic                plain-text REPL instead of the TUI
+    BioA --list-projects | --doctor | --version
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Sequence
+
+from rich.console import Console
+from rich.table import Table
+from rich.text import Text
+
+from bioa import __version__
+from bioa.core.config import PROJECT_ROOT, Settings, get_settings
+from bioa.execution.paths import PathNotAllowedError
+from bioa.services import (
+    ProjectInfo,
+    TurnResult,
+    create_project,
+    init_runtime,
+    list_projects,
+    resolve_project,
+    send_message,
+    set_data_root,
+)
+from bioa.skills.contract import SkillContractError
+from bioa.skills.registry import discover
+from bioa.ui import render as R
+from bioa.ui.classic import ClassicCLI, print_turn
+
+
+def _configure_stdio() -> None:
+    """Make terminal I/O resilient to malformed bytes and legacy locales."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def _parse_attachments(items: Sequence[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError(f"附件格式应为 key=path，收到: {item!r}")
+        key, path = item.split("=", 1)
+        key = key.strip()
+        path = path.strip()
+        if not key or not path:
+            raise ValueError(f"附件格式应为 key=path，收到: {item!r}")
+        out[key] = path
+    return out
+
+
+def _print_projects(console: Console) -> None:
+    projects = list_projects()
+    if not projects:
+        console.print(Text("（尚无项目）", style=R.MUTED))
+        return
+    table = Table(show_header=True, box=None, padding=(0, 2))
+    table.add_column("项目", style=f"bold {R.ACCENT_SOFT}")
+    table.add_column("ID", style=R.MUTED)
+    table.add_column("数据目录", style=R.SUBTLE, overflow="fold")
+    table.add_column("最近更新", style=R.MUTED)
+    for p in projects:
+        table.add_row(
+            p.name,
+            p.id[:8],
+            p.data_root or "（未设置）",
+            p.updated_at[:19].replace("T", " "),
+        )
+    console.print(table)
+
+
+def _r_package_status(packages: list[str]) -> dict[str, bool]:
+    if not packages:
+        return {}
+    rscript = shutil.which("Rscript")
+    if not rscript:
+        return {p: False for p in packages}
+    safe = [p for p in packages if p.replace(".", "").isalnum()]
+    pkg_literal = ", ".join(f'"{p}"' for p in safe)
+    expr = (
+        f"pkgs <- c({pkg_literal}); "
+        'for (p in pkgs) cat(p, if (requireNamespace(p, quietly=TRUE)) "1" else "0", "\\n")'
+    )
+    try:
+        proc = subprocess.run(
+            [rscript, "-e", expr],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env={**os.environ, "LC_CTYPE": "C.UTF-8"},
+        )
+    except Exception:
+        return {p: False for p in packages}
+    installed: dict[str, bool] = {p: False for p in packages}
+    for line in proc.stdout.splitlines():
+        bits = line.split()
+        if len(bits) == 2 and bits[0] in installed:
+            installed[bits[0]] = bits[1] == "1"
+    return installed
+
+
+def _run_doctor(settings: Settings, console: Console) -> int:
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    console.print(Text(f"✻ BioA {__version__} 环境检查", style=f"bold {R.ACCENT}"))
+    console.print(Text(f"项目根目录: {PROJECT_ROOT}", style=R.MUTED))
+    console.print()
+
+    table = Table(show_header=True, box=None, padding=(0, 2))
+    table.add_column("检查项", style=f"bold {R.SUBTLE}", no_wrap=True)
+    table.add_column("状态", no_wrap=True)
+    table.add_column("详情", style=R.TEXT, overflow="fold")
+
+    def add(name: str, status: str, detail: str) -> None:
+        icons = {"ok": ("✔", R.SUCCESS), "warn": ("⚠", R.WARNING), "fail": ("✖", R.ERROR)}
+        icon, color = icons[status]
+        table.add_row(name, f"[{color}]{icon} {status}[/{color}]", detail)
+
+    add(
+        "Python",
+        "ok" if sys.version_info >= (3, 11) else "fail",
+        f"{platform.python_version()}  ({sys.executable})",
+    )
+    if sys.version_info < (3, 11):
+        problems.append("需要 Python >= 3.11")
+
+    try:
+        registry = discover(settings.skills_dir)
+        add("技能库", "ok" if len(registry) else "warn", f"{settings.skills_dir} · {len(registry)} 个技能")
+        add("技能列表", "ok", ", ".join(registry.names()) or "（空）")
+        if not len(registry):
+            warnings.append("技能库为空")
+    except SkillContractError as exc:
+        registry = None
+        add("技能库", "fail", str(exc))
+        problems.append(f"技能库不可用: {exc}")
+
+    data_dir = Path(settings.data_dir)
+    if data_dir.is_dir() and os.access(data_dir, os.W_OK):
+        add("数据目录", "ok", str(data_dir))
+    else:
+        add("数据目录", "warn", f"{data_dir} 尚不存在或不可写（首次运行时会创建）")
+    db_file = ""
+    if settings.database_url.startswith("sqlite:///"):
+        db_file = settings.database_url[len("sqlite:///") :]
+        exists = Path(db_file).is_file()
+        add("数据库", "ok" if exists else "warn", f"{db_file}{'' if exists else '（尚未创建）'}")
+    else:
+        add("数据库", "ok", settings.database_url)
+
+    rscript = shutil.which("Rscript")
+    if not rscript:
+        add("R 运行时", "fail", "未找到 Rscript（分析技能无法执行）")
+        problems.append("未找到 Rscript")
+    else:
+        version = ""
+        try:
+            proc = subprocess.run(
+                [rscript, "--version"], capture_output=True, text=True, timeout=10
+            )
+            version = (proc.stdout or proc.stderr).splitlines()[0] if (proc.stdout or proc.stderr) else ""
+        except Exception:
+            pass
+        add("R 运行时", "ok", f"{rscript} · {version}")
+
+    required: list[str] = []
+    optional: list[str] = []
+    if registry is not None:
+        for name in registry.names():
+            contract = registry.get(name)
+            deps = contract.dependencies or {}
+            for pkg in deps.get("r_packages", []) or []:
+                if pkg not in required:
+                    required.append(str(pkg))
+            for pkg in deps.get("r_optional", []) or []:
+                if pkg not in optional and pkg not in required:
+                    optional.append(str(pkg))
+    status = _r_package_status(required + optional)
+    missing_required = [p for p in required if not status.get(p)]
+    missing_optional = [p for p in optional if not status.get(p)]
+    if rscript:
+        if missing_required:
+            add("R 必需包", "fail", "缺少: " + ", ".join(missing_required))
+            problems.append("缺少 R 必需包: " + ", ".join(missing_required))
+        else:
+            add("R 必需包", "ok", ", ".join(required) or "（无）")
+        opt_detail = (
+            "缺少可选: " + ", ".join(missing_optional)
+            if missing_optional
+            else ("已安装: " + ", ".join(optional) if optional else "（无）")
+        )
+        add("R 可选包", "warn" if missing_optional else "ok", opt_detail)
+        if missing_optional:
+            warnings.append("缺少 R 可选包: " + ", ".join(missing_optional))
+
+    llm_status = "ok" if settings.llm_enabled else "warn"
+    llm_detail = (
+        f"{settings.llm_provider} · {settings.llm_model} · {settings.llm_base_url} · "
+        f"API Key {'已配置' if settings.llm_api_key else '未配置'}"
+        if settings.llm_enabled
+        else f"provider={settings.llm_provider}; 未启用 LLM，将使用确定性规则模式"
+    )
+    add("LLM", llm_status, llm_detail)
+    if not settings.llm_enabled:
+        warnings.append("未启用 LLM（规则模式仍可完成常用流程）")
+    env_file = PROJECT_ROOT / ".env"
+    add("配置文件", "ok" if env_file.is_file() else "warn", str(env_file) + ("" if env_file.is_file() else "（未创建，使用默认值）"))
+
+    console.print(table)
+    console.print()
+    if problems:
+        console.print(Text("存在问题：", style=f"bold {R.ERROR}"))
+        for item in problems:
+            console.print(Text(f"  ✖ {item}", style=R.ERROR))
+    elif warnings:
+        console.print(Text("基本可用，但有以下提示：", style=f"bold {R.WARNING}"))
+        for item in warnings:
+            console.print(Text(f"  ⚠ {item}", style=R.WARNING))
+    else:
+        console.print(Text("环境检查通过。", style=f"bold {R.SUCCESS}"))
+    return 1 if problems else 0
+
+
+def _select_project(args: argparse.Namespace) -> ProjectInfo:
+    if args.new:
+        return create_project(args.new, args.data_root)
+    if args.project:
+        return resolve_project(args.project, data_root=args.data_root)
+    if args.data_root:
+        current = resolve_project(None)
+        return set_data_root(current.id, args.data_root)
+    return resolve_project(None)
+
+
+def _launch_tui(settings: Settings, project: ProjectInfo) -> int:
+    try:
+        from bioa.ui.tui import BioAApp
+    except Exception as exc:
+        print(f"无法加载 TUI（{exc}），回退到经典模式。", file=sys.stderr)
+        return ClassicCLI(settings=settings, project=project).run_repl()
+    try:
+        app = BioAApp(settings=settings, project=project)
+        app.run()
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        print(f"TUI 启动失败：{exc}", file=sys.stderr)
+        print("已回退到经典命令行模式。", file=sys.stderr)
+        return ClassicCLI(settings=settings, project=project).run_repl()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="BioA",
+        description="BioA — 终端优先的生物信息学分析 Agent（输入 BioA 直接启动）",
+        epilog=(
+            "示例:\n"
+            "  BioA                                  启动 TUI（自动恢复最近项目）\n"
+            "  BioA /path/to/data                    绑定数据目录并启动 TUI\n"
+            '  BioA -m "比较 treated 和 control 做差异分析"   单次执行\n'
+            "  BioA --confirm                        确认待执行方案\n"
+            "  BioA --classic                        纯文本交互模式\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "prompt",
+        nargs="*",
+        help="单次消息；若只给一个已存在目录则绑定为当前项目的数据目录",
+    )
+    parser.add_argument("-p", "--project", help="项目名或 ID（不存在时自动创建）")
+    parser.add_argument("-m", "--message", help="单次发送的消息（非交互模式）")
+    parser.add_argument(
+        "--action",
+        choices=("message", "confirm", "cancel"),
+        default=None,
+        help="单次动作：message（默认）/ confirm / cancel",
+    )
+    parser.add_argument("--confirm", action="store_true", help="确认并执行待确认方案")
+    parser.add_argument("--cancel", action="store_true", help="取消待确认方案")
+    parser.add_argument(
+        "-a",
+        "--attach",
+        action="append",
+        default=[],
+        metavar="KEY=PATH",
+        help="附加输入文件（可重复），随单次消息发送",
+    )
+    parser.add_argument("--skill", help="显式指定技能名（单次模式）")
+    parser.add_argument("--new", metavar="NAME", help="新建项目（可配合 --data-root）")
+    parser.add_argument("--data-root", metavar="DIR", help="为项目绑定数据目录")
+    parser.add_argument("--list-projects", action="store_true", help="列出项目后退出")
+    parser.add_argument("--classic", action="store_true", help="使用纯文本交互模式（不启动全屏 TUI）")
+    parser.add_argument("--tui", action="store_true", help="强制启动全屏 TUI（需要终端）")
+    parser.add_argument("--json", action="store_true", help="单次模式以 JSON 输出结果")
+    parser.add_argument("--no-llm", action="store_true", help="本次运行强制使用规则模式")
+    parser.add_argument("--doctor", action="store_true", help="检查 Python / R / 技能 / LLM 环境")
+    parser.add_argument("--version", action="store_true", help="显示版本号")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    _configure_stdio()
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if args.version:
+        print(f"BioA {__version__}")
+        return 0
+
+    settings = get_settings()
+    if args.no_llm:
+        settings = settings.model_copy(update={"llm_provider": "disabled"})
+
+    console = Console(no_color=bool(args.json))
+
+    if args.doctor:
+        return _run_doctor(settings, console)
+
+    if args.list_projects:
+        init_runtime(settings)
+        _print_projects(console)
+        return 0
+
+    # ---- normalize one-shot message / positional args --------------------
+    message: str | None = args.message
+    data_root: str | None = args.data_root
+    if args.prompt:
+        if message is not None:
+            parser.error("不能同时使用 -m/--message 和位置参数")
+        if len(args.prompt) == 1 and data_root is None and args.new is None:
+            candidate = Path(args.prompt[0]).expanduser()
+            if candidate.is_dir():
+                data_root = str(candidate)
+            else:
+                message = args.prompt[0]
+        else:
+            message = " ".join(args.prompt).strip()
+
+    args.data_root = data_root
+    action = args.action or "message"
+    if args.confirm and args.cancel:
+        parser.error("--confirm 与 --cancel 不能同时使用")
+    if args.confirm:
+        if action != "message":
+            parser.error("--confirm 与 --action 冲突")
+        action = "confirm"
+    if args.cancel:
+        if action != "message":
+            parser.error("--cancel 与 --action 冲突")
+        action = "cancel"
+    one_shot = message is not None or action != "message"
+    if args.action and action == "message" and message is None:
+        parser.error("--action message 需要配合 -m/--message 或位置参数")
+    if one_shot and message is not None and action != "message":
+        parser.error("确认/取消动作不能再附带消息")
+    if args.json and not one_shot:
+        parser.error("--json 仅适用于单次模式（-m 或 --confirm/--cancel）")
+    if args.new and one_shot and action != "message":
+        parser.error("--new 不能与确认/取消动作一起使用")
+
+    try:
+        attachments = _parse_attachments(args.attach)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    init_runtime(settings)
+
+    try:
+        project = _select_project(args)
+    except (ValueError, LookupError) as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 2
+
+    if one_shot:
+        try:
+            result: TurnResult = send_message(
+                project.id,
+                content=message if action == "message" else None,
+                action=action,
+                attachments=attachments,
+                explicit_skill=args.skill,
+                settings=settings,
+            )
+        except (PathNotAllowedError, SkillContractError, ValueError, LookupError) as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"错误：{exc}", file=sys.stderr)
+            return 2
+        print_turn(result, console, json_mode=args.json)
+        return 0
+
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if args.tui and not interactive:
+        print("错误：--tui 需要交互式终端（stdin/stdout 均为 TTY）。", file=sys.stderr)
+        return 2
+    if args.classic or not interactive:
+        cli = ClassicCLI(settings=settings, project=project, console=Console())
+        return cli.run_repl()
+    return _launch_tui(settings, project)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

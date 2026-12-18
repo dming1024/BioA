@@ -1,0 +1,92 @@
+---
+name: visualize_de
+version: 0.1.0
+language: r
+description: >-
+  Visualize and rank genes from a differential-expression result table
+  (DE_result.csv): selects top genes by significance and produces a logFC bar
+  chart plus a summary. Use when the user asks to plot/show/visualize DE genes.
+triggers:
+  - 可视化
+  - 画图
+  - 画个图
+  - 绘图
+  - plot
+  - visualize
+  - visualise
+  - 条形图
+  - top基因
+  - top 基因
+  - 排名图
+  - 画一下
+  - 展示
+entrypoint:
+  file: lib/analysis.R
+  call: run_visualize_de
+inputs:
+  required: [de_result]
+  properties:
+    de_result:
+      type: file
+      format: profile:de_result_table
+      description: "DE result table with columns gene, logFC, pvalue, padj (e.g. differential_expression artifact de_result)."
+params:
+  properties:
+    top_n:
+      type: integer
+      default: 20
+      description: "Number of top genes to plot."
+    lfc_cutoff:
+      type: number
+      default: 1.0
+      description: "Absolute log2 fold-change threshold for significance."
+    padj_cutoff:
+      type: number
+      default: 0.05
+      description: "Adjusted p-value threshold for significance."
+outputs:
+  - artifact: top_genes
+    kind: table
+    path: outputs/top_genes.csv
+    schema:
+      columns: [gene, logFC, pvalue, padj, direction]
+      types: {gene: string, logFC: number, pvalue: number, padj: number, direction: string}
+  - artifact: viz_summary
+    kind: report
+    path: outputs/viz_summary.json
+    schema:
+      required_keys: [n_genes, n_significant, n_up, n_down, n_plotted]
+  - artifact: top_genes_bar
+    kind: figure
+    path: outputs/top_genes.png
+---
+
+# visualize_de
+
+从差异表达结果表（DE_result.csv）挑选显著基因并生成 logFC 条形图和摘要。
+
+## 何时使用
+
+- 用户已有差异分析结果，要求画图、可视化、展示 top 基因。
+- 若用户还没做差异分析，应先引导运行 `differential_expression`；若提供了现成 DE 表则直接使用。
+
+## 必须澄清的问题
+
+- `de_result`：优先引用项目内最新 `de_result` artifact；用户提供自有文件时确认路径。
+- `top_n`：绘制基因数，默认 20；用户说“top 10”等时按指定值。
+- `lfc_cutoff` / `padj_cutoff`：显著性阈值，默认 1.0 / 0.05。
+
+## 产出
+
+- `top_genes`：`outputs/top_genes.csv`
+- `viz_summary`：`outputs/viz_summary.json`
+- `top_genes_bar`：`outputs/top_genes.png`
+
+## 结果解读
+
+- 报告绘制基因数、显著基因数及上下调计数。
+- 可建议进一步对 `de_result` 做富集分析或询问具体基因含义。
+
+## 注意事项
+
+- 本技能仅做可视化与排序，不重新计算差异统计量。

@@ -1,0 +1,314 @@
+Screen {
+    background: #141413;
+    color: #e8e6e3;
+    layers: base overlay;
+}
+
+TopBar {
+    height: 1;
+    background: #1c1b1a;
+    color: #e8e6e3;
+    padding: 0 1;
+}
+
+#top-brand {
+    width: auto;
+    height: 1;
+}
+
+#top-project {
+    width: 1fr;
+    height: 1;
+    content-align: center middle;
+    text-overflow: ellipsis;
+}
+
+#top-model {
+    width: auto;
+    height: 1;
+    content-align: right middle;
+}
+
+#body {
+    height: 1fr;
+    background: #141413;
+}
+
+Sidebar {
+    width: 37;
+    height: 1fr;
+    background: #181716;
+    border-right: solid #2f2d2b;
+    padding: 1 1 0 1;
+    scrollbar-size-vertical: 1;
+}
+
+#sidebar-content {
+    height: auto;
+    width: 100%;
+}
+
+Conversation {
+    width: 1fr;
+    height: 1fr;
+    background: #141413;
+    padding: 1 2 1 2;
+    scrollbar-size-vertical: 1;
+}
+
+Conversation > * {
+    width: 100%;
+}
+
+WelcomeBanner {
+    height: auto;
+    margin-bottom: 1;
+}
+
+.msg-user {
+    height: auto;
+    margin: 1 0 1 0;
+    padding: 1 2;
+    background: #232120;
+    border-left: thick #d97757;
+    color: #e8e6e3;
+}
+
+.msg-label {
+    height: 1;
+    margin-top: 1;
+}
+
+AssistantMessage {
+    height: auto;
+    margin: 0 0 1 0;
+    padding: 0 1;
+}
+
+.msg-markdown {
+    height: auto;
+    margin: 0 0 0 1;
+    padding: 0;
+    background: transparent;
+}
+
+Markdown {
+    background: transparent;
+}
+
+Markdown H1, Markdown H2, Markdown H3 {
+    color: #f0b49e;
+    margin: 0 0 0 0;
+}
+
+Markdown P {
+    margin: 0 0 0 0;
+}
+
+.msg-error {
+    height: auto;
+    margin: 0 0 0 1;
+    padding: 0;
+    color: #e06c75;
+}
+
+.artifact-table {
+    height: auto;
+    margin: 1 0 0 1;
+}
+
+.meta-line {
+    height: 1;
+    margin: 0 0 0 1;
+    color: #8f8d88;
+}
+
+.ThinkingIndicator {
+    height: 1;
+    margin: 0 0 0 1;
+}
+
+.proposal-card {
+    height: auto;
+    margin: 1 0 1 0;
+    padding: 0 2 1 2;
+    border: round #5a4a43;
+    background: #1c1917;
+}
+
+.proposal-card.proposal-active {
+    border: round #d97757;
+    background: #211c19;
+}
+
+.proposal-title {
+    height: 1;
+    margin: 0 0 1 0;
+}
+
+.proposal-body {
+    height: auto;
+}
+
+.proposal-actions {
+    height: 3;
+    margin-top: 1;
+}
+
+.proposal-actions Button {
+    margin-right: 2;
+    min-width: 14;
+}
+
+.proposal-hint {
+    height: auto;
+    margin-top: 0;
+    color: #8f8d88;
+}
+
+.proposal-resolved {
+    height: 1;
+    margin-top: 1;
+}
+
+.sys-message {
+    height: auto;
+    margin: 1 0 1 0;
+    padding: 0 1;
+    color: #d8d5d0;
+}
+
+.history-marker {
+    height: auto;
+    margin: 1 0 1 0;
+    padding: 0 1;
+}
+
+InputArea {
+    height: auto;
+    background: #141413;
+    padding: 0 2 0 2;
+}
+
+#slash-menu {
+    height: auto;
+    max-height: 11;
+    margin-bottom: 1;
+    background: #1f1e1d;
+    border: round #3a3937;
+    scrollbar-size-vertical: 1;
+}
+
+#slash-menu > .option-list--option {
+    padding: 0 1;
+}
+
+#slash-menu > .option-list--option-highlighted {
+    background: #3a2c26;
+    color: #e8e6e3;
+}
+
+Composer {
+    height: 3;
+    border: round #3f3d3a;
+    background: #1c1b1a;
+    color: #e8e6e3;
+    padding: 0 1;
+}
+
+Composer:focus {
+    border: round #d97757;
+}
+
+Composer > .text-area--cursor-line {
+    background: #1c1b1a;
+}
+
+Composer > .text-area--selection {
+    background: #5a4036;
+}
+
+Composer:disabled {
+    opacity: 0.65;
+}
+
+#attachment-line {
+    height: auto;
+    margin: 0 0 0 0;
+    padding: 0 1;
+}
+
+#input-hint {
+    height: 1;
+    padding: 0 1;
+}
+
+StatusBar {
+    height: 1;
+    background: #1c1b1a;
+    color: #e8e6e3;
+}
+
+#status-left {
+    width: auto;
+    height: 1;
+}
+
+#status-project {
+    width: 1fr;
+    height: 1;
+    content-align: center middle;
+    text-overflow: ellipsis;
+}
+
+#status-right {
+    width: auto;
+    height: 1;
+    padding: 0 1;
+}
+
+#proposal-confirm {
+    background: #d97757;
+    color: #141413;
+    border: none;
+    text-style: bold;
+}
+
+#proposal-confirm:hover {
+    background: #e78f71;
+}
+
+#proposal-confirm:focus {
+    border: tall #f0b49e;
+}
+
+#proposal-cancel {
+    background: #2a2826;
+    color: #d8d5d0;
+    border: tall #4a4744;
+}
+
+#proposal-cancel:hover {
+    background: #363330;
+}
+
+#proposal-cancel:focus {
+    border: tall #d97757;
+}
+
+Composer .text-area--placeholder {
+    color: #6f6c67;
+}
+
+Composer .text-area--cursor-line {
+    background: #1c1b1a;
+}
+
+Composer .text-area--selection {
+    background: #5a4036;
+    color: #e8e6e3;
+}
+
+Composer .text-area--cursor {
+    color: #d97757;
+}

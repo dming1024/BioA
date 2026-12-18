@@ -1,0 +1,1228 @@
+"""Deterministic pre-flight inspection of skill inputs.
+
+Every skill input may declare a machine-readable ``format`` (for example
+``format: profile:counts_matrix``) in ``skill.md``.  Before a skill is
+executed, declared file inputs are profiled against that target schema.  The
+profiler is deterministic and never calls an LLM: it reports observed structure
+and either ``ok``, an actionable ``adaptable`` plan (see ``adapters.py``), or a
+``blocked`` diagnosis for the user.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from bioa.execution.adapters import (
+    AdapterError,
+    execute_adaptation,
+    read_first_column_values,
+    read_table,
+    read_table_sample,
+)
+from bioa.skills.contract import InputSpec, SkillContract
+
+_NA_TOKENS = {"", "na", "nan", "null", "none", "n/a", "nat", "inf", "-inf", "+inf"}
+
+_GENE_HEADER_NAMES = {
+    "gene", "genes", "geneid", "genesymbol", "symbol", "feature", "featureid",
+    "id", "ensembl", "ensemblid", "probe", "probeid", "transcript",
+}
+_SAMPLE_HEADER_NAMES = {"", "sample", "samples", "sampleid", "samplename", "sample_name"}
+_SAMPLE_COL_ALIASES = {
+    "sample", "sampleid", "samplename", "samplenumber", "id", "name", "gsm",
+    "run", "runaccession", "样本", "样本id", "样本名", "样本编号",
+}
+_GROUP_COL_ALIASES = {
+    "group", "condition", "treatment", "class", "status", "type", "label",
+    "phenotype", "groupname", "分组", "组别", "处理", "类别", "条件",
+}
+_DE_ALIASES: dict[str, set[str]] = {
+    "gene": {
+        "gene", "genes", "geneid", "genesymbol", "symbol", "feature",
+        "featureid", "id", "ensembl", "ensemblid", "probe",
+    },
+    "logFC": {
+        "logfc", "log2fc", "log2foldchange", "log2fold", "logfoldchange",
+        "logfold", "logfcchange", "lfc", "log2foldchangeaverage",
+    },
+    "pvalue": {"pvalue", "pval", "pvalues", "p", "praw", "pvalue_raw", "rawp"},
+    "padj": {
+        "padj", "padjust", "pvalueadj", "pvalueadjusted", "adjp", "adjpval",
+        "adjpvalue", "adjustedpvalue", "fdr", "qvalue", "qval", "q", "bh",
+        "padjbh", "fdrbh",
+    },
+}
+_DE_CANONICAL_ORDER = ("gene", "logFC", "pvalue", "padj")
+_TRUTHY = {"1", "true", "yes", "y", "x", "t", "+", "present", "pos", "case"}
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[^0-9a-z一-鿿]+", "", (text or "").strip().lower())
+
+
+def _is_number(text: str) -> bool:
+    text = (text or "").strip()
+    if text.lower() in _NA_TOKENS:
+        return True
+    try:
+        value = float(text)
+        return value == value  # not NaN
+    except ValueError:
+        return False
+
+
+def _is_blank(text: str) -> bool:
+    return (text or "").strip().lower() in _NA_TOKENS
+
+
+def resolve_profile(spec: InputSpec) -> str | None:
+    fmt = spec.format
+    if not fmt:
+        return None
+    fmt = fmt.strip()
+    if fmt.startswith("profile:"):
+        return fmt.split(":", 1)[1].strip() or None
+    return fmt
+
+
+def _issue(code: str, severity: str, message: str, **extra: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {"code": code, "severity": severity, "message": message}
+    item.update(extra)
+    return item
+
+
+def _result(
+    *,
+    profile: str,
+    path: str | Path,
+    observed: dict[str, Any],
+    issues: list[dict[str, Any]],
+    plan: list[dict[str, Any]] | None = None,
+    sample_names: list[str] | None = None,
+) -> dict[str, Any]:
+    plan = plan or []
+    has_block = any(i["severity"] == "block" for i in issues)
+    has_adapt = any(i["severity"] == "adapt" for i in issues) or bool(plan)
+    status = "blocked" if has_block else ("adaptable" if has_adapt else "ok")
+    return {
+        "profile": profile,
+        "path": str(path),
+        "status": status,
+        "observed": observed,
+        "sample_names": sample_names,
+        "issues": issues,
+        "plan": plan,
+    }
+
+
+def _sample_names_from_counts_observed(observed: dict[str, Any]) -> list[str]:
+    return list(observed.get("sample_names") or [])
+
+
+def _numeric_scan(rows: list[list[str]], start_col: int) -> tuple[int, list[str]]:
+    bad: list[str] = []
+    missing = 0
+    total = 0
+    for row in rows:
+        for cell in row[start_col:]:
+            total += 1
+            if _is_blank(cell):
+                missing += 1
+                continue
+            if not _is_number(cell):
+                if len(bad) < 5:
+                    bad.append(cell)
+    return missing, bad
+
+
+# --- profile: counts_matrix --------------------------------------------------
+
+
+def _looks_transposed(header: list[str], rows: list[list[str]]) -> bool:
+    first = _norm(header[0]) if header else ""
+    if first in {"", "sample", "samples", "sampleid", "samplename"}:
+        return True
+    if first in {_norm(x) for x in _GENE_HEADER_NAMES}:
+        return False
+    if len(header) - 1 > 50 and len(rows) <= 50:
+        return True
+    return False
+
+
+def _overlap(a: list[str], b: list[str]) -> int:
+    return len({_norm(x) for x in a if x and x.strip()} & {_norm(x) for x in b if x and x.strip()})
+
+
+def profile_counts_matrix(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    try:
+        header, rows, _sampled = read_table_sample(path, max_rows=200)
+    except OSError as exc:
+        return _result(
+            profile="counts_matrix", path=path, observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not header or len(header) < 2:
+        return _result(
+            profile="counts_matrix", path=path,
+            observed={"columns": header[:20], "n_rows": len(rows)},
+            issues=[_issue(
+                "too_few_columns", "block",
+                "counts 矩阵至少需要 gene 列和 1 个样本列。",
+            )],
+        )
+
+    first = _norm(header[0])
+    header_samples = [c.strip() for c in header[1:]]
+    col_ids = [r[0].strip() if r else "" for r in rows]
+    transposed = False
+    if sample_hints:
+        hs = _overlap(header_samples, sample_hints)
+        cs = _overlap(col_ids, sample_hints)
+        if cs >= 2 and cs > hs:
+            transposed = True
+        elif hs >= 2:
+            transposed = False
+        else:
+            transposed = _looks_transposed(header, rows)
+    else:
+        transposed = _looks_transposed(header, rows)
+
+    if not rows:
+        return _result(
+            profile="counts_matrix", path=path,
+            observed={"columns": header[:20], "n_rows": 0},
+            issues=[_issue("no_rows", "block", "counts 矩阵没有数据行。")],
+        )
+
+    missing, bad = _numeric_scan(rows, start_col=1)
+    issues: list[dict[str, Any]] = []
+    plan: list[dict[str, Any]] = []
+
+    if bad:
+        issues.append(_issue(
+            "non_numeric_values", "block",
+            f"counts 矩阵包含非数值内容（示例：{bad}），无法自动换算。",
+            examples=bad,
+        ))
+
+    if transposed:
+        sample_raw = [r[0] if r else "" for r in rows]
+        if _sampled:
+            # Rows are samples in a transposed matrix; make sure the full
+            # sample list is known even when profiling sampled only a prefix.
+            full_first_col = read_first_column_values(path)
+            if full_first_col:
+                sample_raw = full_first_col
+        gene_ids = [c.strip() for c in header[1:]]
+        observed = {
+            "kind": "table",
+            "orientation": "transposed",
+            "gene_column": "gene",
+            "columns": header[:20],
+            "n_rows": len(rows),
+            "n_cols": len(header),
+            "sample_names": sample_raw,
+            "missing_cells": missing,
+            "truncated": False,
+        }
+        plan.append({"op": "transpose_table", "params": {"gene_column_name": "gene"}})
+        issues.append(_issue(
+            "transposed_matrix", "adapt",
+            "检测到矩阵为转置方向（行为样本、列为基因），可自动转置为 gene × sample。",
+        ))
+        # After transpose: rows = genes, first column "gene", sample columns = sample_raw.
+        if any(not g for g in gene_ids):
+            issues.append(_issue(
+                "empty_gene_id", "block",
+                "转置后存在空的基因列名，无法自动命名。",
+            ))
+        dup_genes = [g for g, c in Counter(gene_ids).items() if c > 1 and g]
+        if dup_genes:
+            issues.append(_issue(
+                "duplicate_gene_ids", "adapt",
+                f"存在重复基因 ID（示例：{dup_genes[:5]}），可按行求和聚合。",
+            ))
+            plan.append({"op": "dedupe_first_column_sum", "params": {}})
+        bad_samples = [s for s in sample_raw if not s]
+        if bad_samples:
+            issues.append(_issue(
+                "empty_sample_id", "block", "存在空的样本名（转置后的第一列）。",
+            ))
+        dup_samples = [s for s, c in Counter(sample_raw).items() if c > 1 and s]
+        if dup_samples:
+            issues.append(_issue(
+                "duplicate_sample_ids", "block",
+                f"样本名重复：{dup_samples[:5]}，无法唯一对应分组。",
+            ))
+        return _result(
+            profile="counts_matrix", path=path, observed=observed,
+            issues=issues, plan=plan, sample_names=sample_raw,
+        )
+
+    sample_raw = [c for c in header[1:]]
+    gene_ids = col_ids
+    observed = {
+        "kind": "table",
+        "orientation": "standard",
+        "gene_column": header[0],
+        "columns": header[:20],
+        "n_rows": len(rows),
+        "n_cols": len(header),
+        "sample_names": sample_raw,
+        "missing_cells": missing,
+        "truncated": False,
+    }
+    missing_gene_rows = [idx for idx, r in enumerate(rows) if not (r and r[0].strip())]
+    if missing_gene_rows:
+        issues.append(_issue(
+            "missing_gene_ids", "adapt",
+            f"有 {len(missing_gene_rows)} 行缺少基因 ID，可自动丢弃这些空行。",
+        ))
+        plan.append({"op": "drop_blank_rows", "params": {"first_column": True}})
+    if any(not s for s in sample_raw):
+        issues.append(_issue(
+            "empty_sample_name", "block", "存在空的样本列名（表头）。",
+        ))
+    dup_genes = [g for g, c in Counter(gene_ids).items() if c > 1 and g]
+    if dup_genes:
+        issues.append(_issue(
+            "duplicate_gene_ids", "adapt",
+            f"存在重复基因 ID（示例：{dup_genes[:5]}），可按行求和聚合。",
+        ))
+        plan.append({"op": "dedupe_first_column_sum", "params": {}})
+    dup_samples = [s for s, c in Counter(sample_raw).items() if c > 1 and s]
+    if dup_samples:
+        issues.append(_issue(
+            "duplicate_sample_ids", "block",
+            f"样本列名重复：{dup_samples[:5]}，无法唯一对应分组。",
+        ))
+    # Non-integer / negative values are not blocking: DE supports expression_type=other.
+    return _result(
+        profile="counts_matrix", path=path, observed=observed,
+        issues=issues, plan=plan, sample_names=sample_raw,
+    )
+
+
+# --- profile: sample_group_table --------------------------------------------
+
+
+def _find_alias_col(header: list[str], aliases: set[str]) -> int | None:
+    normalized = [_norm(c) for c in header]
+    normalized_aliases = {_norm(a) for a in aliases}
+    for idx, name in enumerate(normalized):
+        if name in normalized_aliases:
+            return idx
+    return None
+
+
+def _parse_indicator(cell: str) -> bool:
+    text = (cell or "").strip().lower()
+    if not text or text in {"0", "false", "no", "n", "f", "-", "none", "na"}:
+        return False
+    if text in _TRUTHY:
+        return True
+    try:
+        return float(text) != 0
+    except ValueError:
+        return False
+
+
+def _profile_group_wide(
+    header: list[str],
+    rows: list[list[str]],
+    path: str | Path,
+    *,
+    sample_hints: list[str] | None,
+    sample_col_idx: int | None = None,
+    group_col_idx: int | None = None,
+) -> dict[str, Any] | None:
+    """Detect a group-as-rows / samples-as-columns indicator matrix."""
+    if (
+        (sample_col_idx is not None and group_col_idx is not None)
+        or len(header) < 3
+    ):
+        return None
+    first_norm = _norm(header[0])
+    sample_cols = header[1:]
+    first_is_group = first_norm in {_norm(a) for a in _GROUP_COL_ALIASES}
+    hinted = bool(sample_hints) and _overlap(sample_cols, sample_hints) >= 2
+    binary_like = all(
+        (not cell.strip()) or _parse_indicator(cell) or (cell.strip().lower() in {"0", "false", "no", "n", "-"})
+        for row in rows[:50]
+        for cell in row[1:]
+    )
+    if not ((first_is_group or hinted) and (binary_like or hinted)):
+        return None
+    # Validate at most one truthy group per sample column.
+    ambiguous: list[str] = []
+    for j, col in enumerate(sample_cols, start=1):
+        hits = [row[0].strip() for row in rows if j < len(row) and _parse_indicator(row[j])]
+        if len(hits) > 1:
+            ambiguous.append(col)
+    if ambiguous:
+        return _result(
+            profile="sample_group_table", path=path,
+            observed={"kind": "table", "orientation": "wide_indicator", "columns": header[:20]},
+            issues=[_issue(
+                "ambiguous_group_assignment", "block",
+                f"宽表分组矩阵中样本 {ambiguous[:5]} 对应多个分组，无法自动确定唯一分组。",
+            )],
+        )
+    plan = [{
+        "op": "melt_group_indicator",
+        "params": {
+            "sample_columns": sample_cols,
+            "sample_column_name": "sample",
+            "group_column_name": "group",
+        },
+    }]
+    observed = {
+        "kind": "table",
+        "orientation": "wide_indicator",
+        "columns": header[:20],
+        "n_rows": len(rows),
+        "n_cols": len(header),
+        "sample_names": sample_cols,
+        "sample_raw": sample_cols,
+    }
+    return _result(
+        profile="sample_group_table", path=path, observed=observed,
+        issues=[_issue(
+            "wide_group_table", "adapt",
+            "检测到宽表分组矩阵（行为分组、列为样本），可自动展开为 sample/group 长表。",
+        )],
+        plan=plan, sample_names=sample_cols,
+    )
+
+
+def profile_sample_group_table(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    try:
+        header, rows, _sampled = read_table_sample(path, max_rows=5000)
+    except OSError as exc:
+        return _result(
+            profile="sample_group_table", path=path, observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not header:
+        return _result(
+            profile="sample_group_table", path=path, observed={},
+            issues=[_issue("empty_file", "block", "分组文件为空。")],
+        )
+
+    sample_idx = _find_alias_col(header, _SAMPLE_COL_ALIASES)
+    group_idx = _find_alias_col(header, _GROUP_COL_ALIASES)
+    if sample_idx is not None and group_idx is not None and sample_idx != group_idx:
+        sample_col = header[sample_idx]
+        group_col = header[group_idx]
+        issues: list[dict[str, Any]] = []
+        plan: list[dict[str, Any]] = []
+        rename: dict[str, str] = {}
+        if sample_col != "sample":
+            rename[sample_col] = "sample"
+        if group_col != "group":
+            rename[group_col] = "group"
+        # Keep only the two canonical columns (drops unrelated metadata columns).
+        if set(header) != {"sample", "group"}:
+            plan.append({
+                "op": "select_columns",
+                "params": {"columns": [sample_col, group_col]},
+            })
+        if rename:
+            plan.append({"op": "rename_columns", "params": {"mapping": rename}})
+        if any(
+            (i < len(r) and r[i] != r[i].strip())
+            for r in rows
+            for i in (sample_idx, group_idx)
+        ):
+            plan.append({"op": "trim_values", "params": {"columns": [sample_col, group_col]}})
+        if plan:
+            issues.append(_issue(
+                "group_column_layout", "adapt",
+                f"分组表将整理为标准 sample/group 两列（当前列：{sample_col!r}, {group_col!r}）。",
+            ))
+        sample_values = [
+            (r[sample_idx].strip() if sample_idx < len(r) else "") for r in rows
+        ]
+        group_values = [
+            (r[group_idx].strip() if group_idx < len(r) else "") for r in rows
+        ]
+        cols = [sample_col, group_col]
+        if rename:
+            cols = [rename.get(c, c) for c in cols]
+        # Validate on canonical columns.
+        blank_rows = [
+            i for i, (s, g) in enumerate(zip(sample_values, group_values))
+            if not s or not g
+        ]
+        if blank_rows:
+            issues.append(_issue(
+                "blank_group_rows", "adapt",
+                f"有 {len(blank_rows)} 行缺少 sample 或 group 值，可自动丢弃。",
+            ))
+            # Applied after renaming columns to sample/group.
+            plan.append({
+                "op": "filter_rows",
+                "params": {"column": "sample", "allowed": sorted({s for s in sample_values if s})},
+            })
+            # filter_rows only filters sample; drop rows with empty group separately.
+            plan.append({
+                "op": "drop_blank_rows",
+                "params": {"column": "group"},
+            })
+        dup_samples = [
+            s for s, c in Counter(s for s in sample_values if s).items() if c > 1
+        ]
+        if dup_samples:
+            issues.append(_issue(
+                "duplicate_sample_ids", "block",
+                f"分组表中样本重复：{dup_samples[:5]}，无法确定唯一分组。",
+            ))
+        observed = {
+            "kind": "table",
+            "orientation": "long",
+            "columns": cols,
+            "n_rows": len(rows),
+            "n_cols": len(header),
+            "sample_names": [s for s in sample_values if s],
+            "sample_raw": sample_values,
+            "group_names": sorted({g for g in group_values if g}),
+            "original_columns": header[:20],
+        }
+        return _result(
+            profile="sample_group_table", path=path, observed=observed,
+            issues=issues, plan=plan,
+            sample_names=[s for s in sample_values if s],
+        )
+
+    if len(header) == 2:
+        first_col, second_col = header
+        issues = [_issue(
+            "group_column_layout", "adapt",
+            f"分组表为两列表格但列名不是标准的 sample/group（实际：{first_col!r}, {second_col!r}），"
+            "将按第一列=sample、第二列=group 整理。",
+        )]
+        plan = [{
+            "op": "rename_columns",
+            "params": {"mapping": {first_col: "sample", second_col: "group"}},
+        }]
+        if any(
+            (i < len(r) and r[i] != r[i].strip())
+            for r in rows
+            for i in (0, 1)
+        ):
+            plan.append({"op": "trim_values", "params": {"columns": ["sample", "group"]}})
+        sample_values = [(r[0].strip() if r else "") for r in rows]
+        group_values = [(r[1].strip() if len(r) > 1 else "") for r in rows]
+        if any(not s or not g for s, g in zip(sample_values, group_values)):
+            issues.append(_issue(
+                "blank_group_rows", "adapt",
+                "存在缺少 sample 或 group 值的行，可自动丢弃。",
+            ))
+            plan.append({
+                "op": "drop_blank_rows", "params": {"column": "sample"},
+            })
+            plan.append({
+                "op": "drop_blank_rows", "params": {"column": "group"},
+            })
+        dup_samples = [
+            s for s, c in Counter(s for s in sample_values if s).items() if c > 1
+        ]
+        if dup_samples:
+            issues.append(_issue(
+                "duplicate_sample_ids", "block",
+                f"分组表中样本重复：{dup_samples[:5]}，无法确定唯一分组。",
+            ))
+        observed = {
+            "kind": "table",
+            "orientation": "long",
+            "columns": ["sample", "group"],
+            "n_rows": len(rows),
+            "n_cols": len(header),
+            "sample_names": [s for s in sample_values if s],
+            "sample_raw": sample_values,
+            "group_names": sorted({g for g in group_values if g}),
+            "original_columns": header[:20],
+        }
+        return _result(
+            profile="sample_group_table", path=path, observed=observed,
+            issues=issues, plan=plan,
+            sample_names=[s for s in sample_values if s],
+        )
+
+    wide = _profile_group_wide(
+        header, rows, path, sample_hints=sample_hints,
+        sample_col_idx=sample_idx, group_col_idx=group_idx,
+    )
+    if wide is not None:
+        return wide
+
+    return _result(
+        profile="sample_group_table", path=path,
+        observed={"kind": "table", "columns": header[:20], "n_rows": len(rows)},
+        issues=[_issue(
+            "missing_sample_group_columns", "block",
+            "分组表缺少可识别的 sample 列或 group 列（实际列名："
+            f"{header[:20]}；需要 sample, group，或两列表格）。",
+        )],
+    )
+
+
+# --- profile: de_result_table -----------------------------------------------
+
+
+def profile_de_result_table(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    try:
+        header, rows, _sampled = read_table_sample(path, max_rows=500)
+    except OSError as exc:
+        return _result(
+            profile="de_result_table", path=path, observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not header:
+        return _result(
+            profile="de_result_table", path=path, observed={},
+            issues=[_issue("empty_file", "block", "差异结果文件为空。")],
+        )
+    alias_map: dict[str, str] = {}
+    for canonical, aliases in _DE_ALIASES.items():
+        for alias in aliases:
+            alias_map[_norm(alias)] = canonical
+    found: dict[str, str] = {}
+    mapping: dict[str, str] = {}
+    duplicate_canonical: set[str] = set()
+    for col in header:
+        canonical = alias_map.get(_norm(col))
+        if canonical is None:
+            continue
+        if canonical in found:
+            duplicate_canonical.add(canonical)
+            continue
+        found[canonical] = col
+        if col != canonical:
+            mapping[col] = canonical
+    missing = [c for c in _DE_CANONICAL_ORDER if c not in found]
+    issues: list[dict[str, Any]] = []
+    plan: list[dict[str, Any]] = []
+    if missing:
+        issues.append(_issue(
+            "missing_de_columns", "block",
+            f"差异结果缺少必需列 {missing}（实际列名：{header[:20]}）。",
+        ))
+    if duplicate_canonical:
+        issues.append(_issue(
+            "ambiguous_de_columns", "block",
+            f"多个列映射到同一必需字段：{sorted(duplicate_canonical)}。",
+        ))
+    if not missing and not duplicate_canonical:
+        # Numeric check on required numeric fields.
+        for canonical in ("logFC", "pvalue", "padj"):
+            idx = header.index(found[canonical])
+            bad = []
+            for row in rows:
+                cell = row[idx] if idx < len(row) else ""
+                if _is_blank(cell):
+                    continue
+                if not _is_number(cell):
+                    if len(bad) < 5:
+                        bad.append(cell)
+            if bad:
+                issues.append(_issue(
+                    "non_numeric_de_values", "block",
+                    f"列 {found[canonical]!r} 包含非数值（示例：{bad}）。",
+                ))
+        if mapping:
+            issues.append(_issue(
+                "de_column_names", "adapt",
+                f"差异结果列名将标准化为 {list(_DE_CANONICAL_ORDER)}（映射：{mapping}）。",
+            ))
+            plan.append({"op": "rename_columns", "params": {"mapping": mapping}})
+        canonical_header = [mapping.get(c, c) for c in header]
+        if canonical_header[:4] != list(_DE_CANONICAL_ORDER):
+            plan.append({
+                "op": "reorder_columns",
+                "params": {"first_columns": list(_DE_CANONICAL_ORDER)},
+            })
+            issues.append(_issue(
+                "de_column_order", "adapt",
+                f"差异结果列顺序将调整为 {list(_DE_CANONICAL_ORDER)} 在前。",
+            ))
+    observed = {
+        "kind": "table",
+        "columns": header[:20],
+        "n_rows": len(rows),
+        "n_cols": len(header),
+        "mapped_columns": {**found},
+    }
+    return _result(
+        profile="de_result_table", path=path, observed=observed,
+        issues=issues, plan=plan,
+    )
+
+
+# --- profile: gmt / series_matrix -------------------------------------------
+
+
+def _open_lines(path: str | Path):
+    path = Path(path)
+    if path.name.lower().endswith(".gz"):
+        return gzip.open(path, "rt", encoding="utf-8-sig", errors="replace")
+    return path.open("r", encoding="utf-8-sig", errors="replace")
+
+
+def profile_gmt(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    try:
+        with _open_lines(path) as fh:
+            lines = [line.rstrip("\r\n") for line in fh if line.strip()]
+    except OSError as exc:
+        return _result(
+            profile="gmt", path=path, observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    issues: list[dict[str, Any]] = []
+    names: list[str] = []
+    for lineno, line in enumerate(lines, start=1):
+        parts = line.split("\t")
+        if len(parts) < 2 or not parts[0].strip():
+            issues.append(_issue(
+                "bad_gmt_line", "block",
+                f"GMT 第 {lineno} 行不是制表符分隔的基因集（至少需要 set 名、描述和基因）。",
+            ))
+            continue
+        if len(parts) < 3:
+            issues.append(_issue(
+                "gmt_short_line", "warn",
+                f"GMT 第 {lineno} 行只有 2 列（描述列可能缺失）。",
+            ))
+        names.append(parts[0].strip())
+    dup = [n for n, c in Counter(names).items() if c > 1]
+    if dup:
+        issues.append(_issue(
+            "duplicate_gene_sets", "block",
+            f"GMT 中基因集名称重复：{dup[:5]}。",
+        ))
+    observed = {"kind": "gmt", "n_sets": len(names), "sets": names[:10]}
+    return _result(profile="gmt", path=path, observed=observed, issues=issues)
+
+
+def profile_series_matrix(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    try:
+        with _open_lines(path) as fh:
+            head = []
+            for _ in range(20000):
+                line = fh.readline()
+                if not line:
+                    break
+                head.append(line)
+    except OSError as exc:
+        return _result(
+            profile="series_matrix", path=path, observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    has_begin = any("!series_matrix_table_begin" in line for line in head)
+    has_end = any("!series_matrix_table_end" in line for line in head)
+    issues = []
+    if not (has_begin and has_end):
+        issues.append(_issue(
+            "not_series_matrix", "block",
+            "文件缺少 GEO series_matrix 的 !series_matrix_table_begin/end 区块标记。",
+        ))
+    return _result(
+        profile="series_matrix", path=path,
+        observed={"kind": "series_matrix", "has_table": has_begin and has_end},
+        issues=issues,
+    )
+
+
+def profile_generic_table(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    try:
+        header, rows, _sampled = read_table_sample(path, max_rows=200)
+    except (OSError, AdapterError) as exc:
+        return _result(
+            profile="generic_table", path=path, observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    issues = []
+    if not header:
+        issues.append(_issue("empty_file", "block", "文件为空或无法解析表头。"))
+    return _result(
+        profile="generic_table", path=path,
+        observed={
+            "kind": "table",
+            "columns": header[:20],
+            "n_rows": len(rows),
+            "n_cols": len(header),
+        },
+        issues=issues,
+    )
+
+
+_PROFILES = {
+    "counts_matrix": profile_counts_matrix,
+    "sample_group_table": profile_sample_group_table,
+    "de_result_table": profile_de_result_table,
+    "gmt": profile_gmt,
+    "series_matrix": profile_series_matrix,
+    "generic_table": profile_generic_table,
+    "table": profile_generic_table,
+}
+
+
+def profile_input(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    profile = resolve_profile(spec) or "generic_table"
+    fn = _PROFILES.get(profile, profile_generic_table)
+    return fn(path, spec, sample_hints=sample_hints)
+
+
+# --- cross-input validation / plan assembly ---------------------------------
+
+
+def _blocked_question(contract: SkillContract, report_inputs: dict[str, dict]) -> str:
+    lines = [f"输入数据与技能 {contract.name} 的要求不匹配，无法自动修复："]
+    for key, item in report_inputs.items():
+        for issue in item.get("issues") or []:
+            if issue.get("severity") == "block":
+                lines.append(f"- {key}（{Path(str(item.get('path', ''))).name}）：{issue['message']}")
+    lines.append("请修正数据后重新发送需求，或说明希望如何映射（例如分组列名 / 样本对应关系）。")
+    return "\n".join(lines)
+
+
+def _align_counts_group(
+    contract: SkillContract,
+    results: dict[str, dict],
+    inputs: dict[str, Path],
+) -> None:
+    counts_key = next(
+        (k for k, r in results.items() if r["profile"] == "counts_matrix"), None
+    )
+    group_key = next(
+        (k for k, r in results.items() if r["profile"] == "sample_group_table"
+         and contract.inputs[k].required),
+        None,
+    )
+    if counts_key is None or group_key is None:
+        return
+    c_res = results[counts_key]
+    g_res = results[group_key]
+    if c_res["status"] == "blocked" or g_res["status"] == "blocked":
+        return
+    c_obs = c_res["observed"]
+    g_obs = g_res["observed"]
+    c_raw = list(_sample_names_from_counts_observed(c_obs))
+    g_raw = list(g_obs.get("sample_raw") or [])
+    if not c_raw or not g_raw:
+        return
+    c_trim = [s.strip() for s in c_raw]
+    if len(set(c_trim)) != len(set(c_raw)):
+        c_res["issues"].append(_issue(
+            "ambiguous_sample_ids", "block",
+            "counts 样本名去除空白后出现重复，无法唯一匹配。",
+        ))
+        c_res["status"] = "blocked"
+        return
+    c_by_norm = {_norm(s): s for s in c_trim}
+    if len(c_by_norm) != len(c_trim):
+        c_res["issues"].append(_issue(
+            "ambiguous_sample_ids", "block",
+            "counts 样本名在忽略大小写/空白后出现重复，无法唯一匹配分组。",
+        ))
+        c_res["status"] = "blocked"
+        return
+    c_rename = {raw: trim for raw, trim in zip(c_raw, c_trim) if raw != trim}
+    g_canonical: list[str | None] = []
+    g_rename: dict[str, str] = {}
+    for raw in g_raw:
+        trimmed = raw.strip()
+        if trimmed in set(c_trim):
+            canonical = trimmed
+        else:
+            canonical = c_by_norm.get(_norm(trimmed))
+        g_canonical.append(canonical)
+        if canonical is not None and raw != canonical:
+            g_rename[raw] = canonical
+
+    c_set = set(c_trim)
+    matched_group = {c for c in g_canonical if c is not None}
+    unmatched_group = [
+        raw for raw, canon in zip(g_raw, g_canonical) if canon is None and raw.strip()
+    ]
+    common = [s for s in c_trim if s in matched_group]
+
+    def add_counts_op(op: dict[str, Any]) -> None:
+        c_res["plan"].append(op)
+
+    def add_group_op(op: dict[str, Any]) -> None:
+        g_res["plan"].append(op)
+
+    if c_rename:
+        # rename counts header sample columns (after any transpose op).
+        add_counts_op({"op": "rename_columns", "params": {"mapping": c_rename}})
+        c_res["issues"].append(_issue(
+            "sample_name_whitespace", "adapt",
+            f"counts 样本列名含多余空白，将标准化：{c_rename}。",
+        ))
+    if g_rename:
+        add_group_op({
+            "op": "rename_column_values",
+            "params": {"column": "sample", "mapping": g_rename},
+        })
+        g_res["issues"].append(_issue(
+            "sample_name_normalized", "adapt",
+            f"分组表样本名将与 counts 对齐：{g_rename}。",
+        ))
+
+    if common and len(common) == len(c_trim) and len(matched_group) == len(
+        [r for r in g_raw if r.strip()]
+    ) and not unmatched_group:
+        # Everything aligns (possibly after renaming). Nothing more to do.
+        for res in (c_res, g_res):
+            plan = res["plan"]
+            res["status"] = "blocked" if any(
+                i["severity"] == "block" for i in res["issues"]
+            ) else ("adaptable" if any(
+                i["severity"] == "adapt" for i in res["issues"]
+            ) or plan else "ok")
+        return
+
+    if len(common) < 2:
+        msg = (
+            f"counts 与分组表的样本无法对齐（counts: {c_raw[:8]}；group: {g_raw[:8]}）。"
+        )
+        c_res["issues"].append(_issue("no_matching_samples", "block", msg))
+        g_res["issues"].append(_issue("no_matching_samples", "block", msg))
+        c_res["status"] = "blocked"
+        g_res["status"] = "blocked"
+        return
+
+    # Keep only common samples in both files (order follows counts columns).
+    dropping_counts = [s for s in c_trim if s not in set(common)]
+    dropping_group = [
+        raw for raw, canon in zip(g_raw, g_canonical)
+        if raw.strip() and canon not in set(common)
+    ]
+    gene_col = str(c_obs.get("gene_column") or "gene")
+    # If counts was transposed, its plan starts with transpose -> first column is "gene".
+    if any(op.get("op") == "transpose_table" for op in c_res["plan"]):
+        gene_col = "gene"
+    # If a gene-id drop/rename happens, header name remains as observed.
+    add_counts_op({
+        "op": "select_columns",
+        "params": {"columns": [gene_col] + common},
+    })
+    add_group_op({
+        "op": "filter_rows",
+        "params": {"column": "sample", "allowed": common},
+    })
+    message = (
+        f"counts 与分组表的样本不完全一致，将只保留共同样本（{len(common)} 个）"
+        f"{'；从 counts 移除：' + str(dropping_counts[:5]) if dropping_counts else ''}"
+        f"{'；从 group 移除：' + str(dropping_group[:5]) if dropping_group else ''}。"
+    )
+    c_res["issues"].append(_issue("unaligned_samples", "adapt", message))
+    g_res["issues"].append(_issue("unaligned_samples", "adapt", message))
+    for res in (c_res, g_res):
+        res["status"] = "adaptable"
+
+    # After select/filter, observed sample names must reflect the aligned set
+    # so a re-profile of normalized outputs passes.
+    c_res["sample_names"] = list(common)
+    c_res["observed"]["sample_names"] = list(common)
+    c_res["observed"]["sample_raw"] = list(common)
+    g_res["sample_names"] = list(common)
+    g_res["observed"]["sample_names"] = list(common)
+    g_res["observed"]["sample_raw"] = list(common)
+
+
+def profile_contract_inputs(
+    contract: SkillContract,
+    inputs: dict[str, str | Path],
+) -> dict[str, Any]:
+    """Profile all declared-profile inputs and build an adaptation plan."""
+    results: dict[str, dict] = {}
+    paths = {
+        key: Path(value)
+        for key, value in inputs.items()
+        if resolve_profile(contract.inputs[key]) is not None
+    }
+    if not paths:
+        return {"status": "ok", "inputs": {}, "question": None}
+    # Group-ish tables first: their sample list disambiguates counts orientation.
+    group_keys = [
+        k for k in paths
+        if resolve_profile(contract.inputs[k]) == "sample_group_table"
+    ]
+    for key in group_keys:
+        results[key] = profile_input(paths[key], contract.inputs[key], sample_hints=None)
+    group_hints: list[str] = []
+    for key in group_keys:
+        group_hints.extend(results[key].get("sample_names") or [])
+
+    counts_key = next(
+        (k for k in paths if resolve_profile(contract.inputs[k]) == "counts_matrix"),
+        None,
+    )
+    counts_hints: list[str] = []
+    if counts_key is not None:
+        results[counts_key] = profile_input(
+            paths[counts_key], contract.inputs[counts_key],
+            sample_hints=group_hints or None,
+        )
+        counts_hints = results[counts_key].get("sample_names") or []
+
+    for key, path in paths.items():
+        if key in results:
+            if key in group_keys and counts_hints:
+                # Re-profile with counts hints to resolve wide indicator tables.
+                results[key] = profile_input(
+                    path, contract.inputs[key], sample_hints=counts_hints
+                )
+            continue
+        results[key] = profile_input(path, contract.inputs[key], sample_hints=None)
+
+    _align_counts_group(contract, results, paths)
+
+    has_block = any(r["status"] == "blocked" for r in results.values())
+    has_plan = any(r.get("plan") for r in results.values())
+    if has_block:
+        status = "blocked"
+    elif has_plan:
+        status = "adaptable"
+    else:
+        status = "ok"
+    return {
+        "status": status,
+        "inputs": results,
+        "question": _blocked_question(contract, results) if has_block else None,
+    }
+
+
+_ADAPTER_CATALOG = [
+    {"op": "transpose_table", "params": {"gene_column_name": "optional string"}},
+    {"op": "rename_columns", "params": {"mapping": {"old_name": "new_name"}}},
+    {"op": "rename_first_column", "params": {"name": "new first column name"}},
+    {"op": "select_columns", "params": {"columns": ["col1", "col2"]}},
+    {"op": "reorder_columns", "params": {"first_columns": ["col1", "col2"]}},
+    {"op": "drop_blank_rows", "params": {"column": "optional column", "first_column": "optional bool"}},
+    {"op": "trim_values", "params": {"columns": ["optional list of columns"]}},
+    {"op": "rename_column_values", "params": {"column": "col", "mapping": {"old": "new"}}},
+    {"op": "filter_rows", "params": {"column": "col", "allowed": ["value"]}},
+    {"op": "dedupe_first_column_sum", "params": {}},
+    {"op": "melt_group_indicator", "params": {
+        "sample_columns": ["sample1", "sample2"],
+        "sample_column_name": "sample",
+        "group_column_name": "group",
+    }},
+]
+
+_LLM_ADAPT_SYSTEM = (
+    "You diagnose why a user's data file does not match a skill input schema and "
+    "propose a deterministic transformation plan using ONLY the listed operations. "
+    "Return strict JSON: {\"plans\": {\"<input_key>\": [{\"op\": ..., \"params\": {...}}]}}, "
+    "{\"explanation\": \"...\"}. Use the exact observed column names. Do not invent "
+    "data values or write code. Prefer the minimal sequence of operations."
+)
+
+
+def _strip_json_fence(text: str) -> str:
+    stripped = (text or "").strip()
+    if stripped.startswith("```"):
+        newline = stripped.find("\n")
+        if newline != -1:
+            stripped = stripped[newline + 1 :]
+        if stripped.rstrip().endswith("```"):
+            stripped = stripped.rstrip()[:-3]
+    return stripped.strip()
+
+
+def _preview_rows(path: str | Path, limit: int = 5, max_cols: int = 12) -> dict[str, Any]:
+    try:
+        header, rows = read_table(path)
+    except Exception:
+        return {}
+    return {
+        "header": header[:max_cols],
+        "rows": [row[:max_cols] for row in rows[:limit]],
+        "n_rows_observed": len(rows),
+    }
+
+
+def _llm_propose_plan(
+    contract: SkillContract,
+    inputs: dict[str, str | Path],
+    report: dict[str, Any],
+    provider: Any,
+) -> dict[str, list[dict[str, Any]]] | None:
+    if provider is None or not hasattr(provider, "complete_json"):
+        return None
+    payload_inputs: dict[str, Any] = {}
+    for key, item in report.get("inputs", {}).items():
+        if key not in inputs:
+            continue
+        payload_inputs[key] = {
+            "profile": item.get("profile"),
+            "observed": item.get("observed"),
+            "issues": item.get("issues"),
+            "suggested_plan": item.get("plan") or [],
+            "preview": _preview_rows(inputs[key]),
+        }
+    user = json.dumps(
+        {
+            "skill": contract.name,
+            "input_schemas": {
+                key: {
+                    "description": spec.description,
+                    "format": spec.format,
+                    "schema": spec.schema,
+                }
+                for key, spec in contract.inputs.items()
+                if key in inputs
+            },
+            "inputs": payload_inputs,
+            "adapter_operations": _ADAPTER_CATALOG,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        raw = provider.complete_json(_LLM_ADAPT_SYSTEM, user)
+    except Exception:
+        return None
+    try:
+        data = json.loads(_strip_json_fence(raw))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    plans_raw = data.get("plans")
+    if isinstance(plans_raw, dict):
+        plans: dict[str, list[dict[str, Any]]] = {}
+        for key, plan in plans_raw.items():
+            if key in inputs and isinstance(plan, list):
+                ops = [op for op in plan if isinstance(op, dict) and op.get("op")]
+                if ops:
+                    plans[key] = ops
+        return plans or None
+    # Also accept a single top-level plan when only one input is blocked.
+    if isinstance(data.get("plan"), list) or isinstance(data.get("steps"), list):
+        ops_raw = data.get("plan") if isinstance(data.get("plan"), list) else data.get("steps")
+        ops = [op for op in ops_raw if isinstance(op, dict) and op.get("op")]
+        if len(inputs) == 1 and ops:
+            return {str(next(iter(inputs))): ops}
+    return None
+
+
+def prepare_input_adaptation(
+    contract: SkillContract,
+    inputs: dict[str, str | Path],
+    out_dir: str | Path,
+    *,
+    provider: Any = None,
+) -> dict[str, Any]:
+    """Run pre-flight; if needed apply plans and re-validate normalized copies.
+
+    Deterministic plans are tried first.  When a file is blocked and an LLM
+    provider is available, the LLM may compose a declarative plan from the
+    fixed adapter catalogue; the plan is only accepted after the adapted output
+    passes the same deterministic input profile validation.
+    """
+    report = profile_contract_inputs(contract, inputs)
+    if report["status"] == "ok":
+        return {
+            "status": "ok",
+            "report": report,
+            "records": [],
+            "paths": {},
+            "question": None,
+        }
+    if report["status"] == "blocked":
+        original_report = report
+        original_question = report["question"]
+        llm_plan = _llm_propose_plan(contract, inputs, report, provider)
+        if llm_plan:
+            try:
+                llm_records = execute_adaptation(llm_plan, inputs, out_dir)
+                mapping = {str(key): str(value) for key, value in inputs.items()}
+                for record in llm_records:
+                    mapping[record["input"]] = record["output"]
+                recheck = profile_contract_inputs(contract, mapping)
+                if recheck["status"] == "ok":
+                    return {
+                        "status": "adapted",
+                        "report": original_report,
+                        "recheck": recheck,
+                        "records": llm_records,
+                        "paths": {
+                            record["input"]: record["output"] for record in llm_records
+                        },
+                        "question": None,
+                        "llm_planned": True,
+                    }
+            except (AdapterError, OSError, ValueError):
+                pass
+        return {
+            "status": "blocked",
+            "report": original_report,
+            "records": [],
+            "paths": {},
+            "question": original_question,
+        }
+    plans = {
+        key: item.get("plan") or []
+        for key, item in report["inputs"].items()
+    }
+    try:
+        records = execute_adaptation(plans, inputs, out_dir)
+    except (AdapterError, OSError, ValueError) as exc:
+        return {
+            "status": "blocked",
+            "report": report,
+            "records": [],
+            "paths": {},
+            "question": f"输入自动适配失败：{exc}",
+        }
+    mapping = {str(key): str(value) for key, value in inputs.items()}
+    for record in records:
+        mapping[record["input"]] = record["output"]
+    recheck = profile_contract_inputs(contract, mapping)
+    if recheck["status"] != "ok":
+        question = recheck.get("question") or (
+            "输入适配后的文件仍未通过技能输入校验，请检查原始数据格式。"
+        )
+        return {
+            "status": "blocked",
+            "report": recheck,
+            "records": records,
+            "paths": {},
+            "question": question,
+        }
+    return {
+        "status": "adapted",
+        "report": report,
+        "recheck": recheck,
+        "records": records,
+        "paths": {
+            record["input"]: record["output"]
+            for record in records
+        },
+        "question": None,
+    }

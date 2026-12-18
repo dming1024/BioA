@@ -1,0 +1,328 @@
+"""Plain-text interactive mode and one-shot rendering (no Textual needed)."""
+
+from __future__ import annotations
+
+import json
+import shlex
+from pathlib import Path
+from typing import Any
+
+from rich.console import Console
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.text import Text
+
+from bioa.services import (
+    ProjectInfo,
+    TurnResult,
+    create_project,
+    list_projects,
+    project_view,
+    resolve_project,
+    send_message,
+)
+from bioa.ui import render as R
+
+CLASSIC_HELP = """可用命令：
+  /help                         显示帮助
+  /new <名称> [数据目录]        新建并切换项目
+  /use <名称或ID>               切换项目
+  /projects                     列出项目
+  /files                        列出项目数据文件
+  /context                      显示项目上下文记忆
+  /artifacts                    列出项目产物
+  /tasks                        列出项目任务
+  /attach <key>=<path>          为下一条消息附加输入文件
+  /clear-attach                 清空待发送附件
+  /confirm                      确认待确认方案
+  /cancel                       取消待确认方案
+  /status                       显示运行状态
+  /clear                        清屏
+  /exit, /quit, Ctrl-D          退出
+  其他任意文本                  作为需求发送给 Agent
+"""
+
+
+def turn_json_payload(turn: TurnResult) -> dict[str, Any]:
+    execution = None
+    if isinstance(turn.execution, dict):
+        execution = {
+            k: turn.execution.get(k)
+            for k in (
+                "task_id",
+                "run_id",
+                "skill",
+                "ok",
+                "exit_code",
+                "params",
+                "inputs",
+                "summary",
+                "workspace",
+                "artifacts",
+            )
+            if k in turn.execution
+        }
+    return {
+        "project_id": turn.project_id,
+        "state": turn.state,
+        "intent": turn.intent,
+        "action": turn.action,
+        "skill": turn.skill,
+        "task_id": turn.task_id,
+        "message_type": turn.message_type,
+        "assistant": turn.assistant,
+        "question": turn.question,
+        "missing_fields": turn.missing_fields,
+        "proposal": turn.proposal,
+        "artifacts": turn.artifacts,
+        "execution": execution,
+        "degraded": turn.degraded,
+        "note": turn.note,
+    }
+
+
+def print_turn(
+    turn: TurnResult,
+    console: Console,
+    *,
+    json_mode: bool = False,
+    show_meta: bool = True,
+) -> None:
+    if json_mode:
+        console.print_json(json.dumps(turn_json_payload(turn), ensure_ascii=False, default=str))
+        return
+    if turn.message_type == "approval_request" and turn.proposal:
+        console.print(
+            Panel(
+                R.proposal_renderable(turn.proposal),
+                title="[bold #F0B49E]待确认分析方案[/bold #F0B49E]",
+                border_style=R.ACCENT,
+                title_align="left",
+            )
+        )
+        console.print(
+            Text(
+                "输入 确认 / y 或 /confirm 执行；输入 取消 / /cancel 放弃；"
+                "也可以继续回复修改要求。",
+                style=R.MUTED,
+            )
+        )
+    else:
+        labels = {
+            "text": ("✻ BioA", R.ACCENT),
+            "question": ("? BioA · 需要补充信息", R.WARNING),
+            "result": ("✔ BioA · 分析结果", R.SUCCESS),
+            "error": ("✖ BioA · 出错了", R.ERROR),
+        }
+        label, color = labels.get(turn.message_type, labels["text"])
+        console.print(Text(f"⏺ {label}", style=f"bold {color}"))
+        if turn.assistant.strip():
+            if turn.message_type == "error":
+                console.print(Text(turn.assistant, style=R.ERROR))
+            else:
+                console.print(Markdown(turn.assistant))
+        if turn.message_type == "result" and turn.artifacts:
+            console.print(R.artifact_table(turn.artifacts))
+    if show_meta:
+        bits = []
+        if turn.skill:
+            bits.append(f"技能 {turn.skill}")
+        if turn.task_id:
+            bits.append(f"任务 {turn.task_id[:8]}")
+        if turn.state:
+            bits.append(turn.state)
+        if turn.execution_ok is not None:
+            bits.append("执行成功" if turn.execution_ok else "执行失败")
+        if bits:
+            console.print(Text("  ·  ".join(bits), style=R.MUTED))
+    if turn.note:
+        console.print(Text(f"说明：{turn.note}", style=R.MUTED))
+
+
+class ClassicCLI:
+    """Line-based REPL sharing the exact service layer used by the TUI."""
+
+    def __init__(
+        self,
+        *,
+        settings,
+        project: ProjectInfo,
+        llm: Any | None = None,
+        console: Console | None = None,
+    ) -> None:
+        self.settings = settings
+        self.project = project
+        self.llm = llm
+        self.console = console or Console()
+        self.attachments: dict[str, str] = {}
+        self.view = project_view(project.id, settings)
+
+    def _project_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.project.id,
+            "name": self.project.name,
+            "data_root": self.project.data_root,
+        }
+
+    def _refresh(self) -> None:
+        self.view = project_view(self.project.id, self.settings)
+
+    def _prompt(self) -> str:
+        p = self.console.input("[bold #D97757]❯[/] ")
+        return p.strip()
+
+    def _banner(self) -> None:
+        self._refresh()
+        self.console.print(
+            R.welcome_panel(self._project_dict(), self.view)
+        )
+        self.console.print(
+            Text("提示：输入 /help 查看命令；Ctrl+D 退出。", style=R.MUTED)
+        )
+
+    def run_repl(self, initial_content: str | None = None) -> int:
+        self.console.print(
+            Text("BioA · 经典命令行模式（输入 /help 查看命令，/exit 退出）", style=f"bold {R.ACCENT}")
+        )
+        self._banner()
+        first = initial_content is not None
+        while True:
+            try:
+                if first:
+                    line = initial_content or ""
+                    first = False
+                    self.console.print(Text(f"❯ {line}", style=f"bold {R.ACCENT}"))
+                else:
+                    line = self._prompt()
+            except (EOFError, KeyboardInterrupt):
+                self.console.print()
+                return 0
+            if not line:
+                continue
+            if line in ("/exit", "/quit", "exit", "quit"):
+                return 0
+            if line == "/help":
+                self.console.print(CLASSIC_HELP)
+                continue
+            if line.startswith("/"):
+                try:
+                    self._handle_command(line)
+                except SystemExit:
+                    return 0
+                continue
+            attachments = dict(self.attachments)
+            self.attachments.clear()
+            try:
+                turn = send_message(
+                    self.project.id,
+                    content=line,
+                    action="message",
+                    attachments=attachments,
+                    settings=self.settings,
+                    llm=self.llm,
+                )
+            except Exception as exc:
+                self.console.print(Text(f"请求失败：{exc}", style=R.ERROR))
+                continue
+            print_turn(turn, self.console)
+            self._refresh()
+
+    def _handle_command(self, line: str) -> None:
+        parts = line.split(maxsplit=1)
+        cmd = parts[0].lower()
+        cmd = {"/q": "/exit", "/info": "/status"}.get(cmd, cmd)
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        try:
+            if cmd == "/new":
+                if not arg:
+                    self.console.print("用法: /new <名称> [数据目录]")
+                    return
+                tokens = shlex.split(arg)
+                name = tokens[0]
+                data_root = " ".join(tokens[1:]) if len(tokens) > 1 else None
+                self.project = create_project(name, data_root)
+                self.attachments.clear()
+                self.console.print(
+                    Text(f"已创建并切换到项目: {self.project.name} ({self.project.id})", style=R.SUCCESS)
+                )
+                self._banner()
+            elif cmd == "/use":
+                if not arg:
+                    self.console.print("用法: /use <名称或ID>")
+                    return
+                self.project = resolve_project(arg, create_missing=False)
+                self.attachments.clear()
+                self.console.print(
+                    Text(f"已切换到项目: {self.project.name} ({self.project.id})", style=R.SUCCESS)
+                )
+                self._refresh()
+            elif cmd == "/projects":
+                self.console.print(R.projects_renderable(list_projects(), self.project.id))
+            elif cmd == "/files":
+                self._refresh()
+                self.console.print(R.files_renderable(self.view))
+            elif cmd == "/context":
+                self._refresh()
+                self.console.print(R.context_renderable(self.view))
+            elif cmd == "/artifacts":
+                self._refresh()
+                self.console.print(R.artifact_table(self.view.get("artifacts", [])))
+            elif cmd == "/tasks":
+                self._refresh()
+                self.console.print(R.tasks_renderable(self.view))
+            elif cmd == "/attach":
+                if "=" not in arg:
+                    self.console.print("用法: /attach <key>=<path>")
+                    return
+                key, raw = arg.split("=", 1)
+                path = Path(raw.strip().strip('"').strip("'")).expanduser().resolve()
+                if not path.is_file():
+                    self.console.print(Text(f"文件不存在: {path}", style=R.ERROR))
+                    return
+                self.attachments[key.strip()] = str(path)
+                self.console.print(f"已附加: {key.strip()} = {path}")
+            elif cmd == "/clear-attach":
+                self.attachments.clear()
+                self.console.print("已清空待发送附件")
+            elif cmd == "/confirm":
+                self._act("confirm")
+            elif cmd == "/cancel":
+                self._act("cancel")
+            elif cmd == "/status":
+                self._refresh()
+                self.console.print(R.status_summary(self._project_dict(), self.view, self.settings))
+            elif cmd == "/clear":
+                self.console.clear()
+                self._banner()
+            elif cmd in ("/exit", "/quit"):
+                raise SystemExit(0)
+            else:
+                self.console.print(Text(f"未知命令: {parts[0]}（/help 查看帮助）", style=R.WARNING))
+        except SystemExit:
+            raise
+        except Exception as exc:
+            self.console.print(Text(f"命令失败：{exc}", style=R.ERROR))
+
+    def _act(self, action: str) -> None:
+        if action in ("confirm", "cancel"):
+            self._refresh()
+            pending = self.view.get("pending")
+            if action == "cancel" and not pending:
+                # Allow cancelling an interview-stage pending task too.
+                ctx_keys = {row["key"] for row in self.view.get("context", [])}
+                if "pending_task_id" not in ctx_keys:
+                    self.console.print(Text("当前没有待确认的方案。", style=R.MUTED))
+                    return
+            elif action == "confirm" and not pending:
+                self.console.print(Text("当前没有待确认的方案。", style=R.MUTED))
+                return
+        turn = send_message(
+            self.project.id,
+            content=None,
+            action=action,
+            attachments={},
+            settings=self.settings,
+            llm=self.llm,
+        )
+        print_turn(turn, self.console)
+        self._refresh()
