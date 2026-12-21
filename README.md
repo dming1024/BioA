@@ -24,7 +24,7 @@ BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚�
 | 网页/HTTP | FastAPI + React/Vite | 已移除，无 Web 依赖 |
 | 配置前缀 | `RDA_` | `BIOA_`（相对路径固定在 BioA 根目录，不依赖启动目录） |
 | 运行依赖 | FastAPI / Uvicorn / SQLAlchemy / React | SQLAlchemy + Textual + Rich（无 FastAPI） |
-| 分析能力 | 7 个内置技能、输入自适配、上下文继承、LLM 工具调用/规则降级 | 保留并新增 `geo_download`（共 8 个） |
+| 分析能力 | 7 个内置技能、输入自适配、上下文继承、LLM 工具调用/规则降级 | 保留并新增 `geo_download`、`metadata_group_table`（共 9 个） |
 | 终端界面 | 简单 `input()` REPL | Textual 全屏 TUI + 经典 REPL 回退 |
 
 ---
@@ -252,12 +252,16 @@ BioA --doctor
 | `gsea_prerank` | 预排序 GSEA（fgsea） | `de_result`, 可选 `gene_sets` | `gsea_result`, `gsea_summary`, `gsea_plot` |
 | `sample_clustering` | 样本聚类与相关性热图 | `counts`, `group` | `sample_correlation`, `sample_clusters`, `clustering_summary`, `correlation_heatmap` |
 | `geo_download` | 按 GSE 编号从 NCBI GEO 下载数据 | 无；参数 `accession`（如 `GSE10072`） | `series_matrix`, 可选 `supplementary`（多文件）, `soft_metadata`, `download_manifest` |
-| `geo_series_matrix_extract` | GEO series matrix 拆分 | `series_matrix`，可选 `annotation` | `counts`, `sample_metadata`, 可选 `group` 等 |
+| `geo_series_matrix_extract` | GEO 数据预处理（元数据/表达矩阵/分组表） | `series_matrix`，可选 `counts`、`annotation`；参数 `group_field`、`sample_id_source`、`expression_source`、`duplicate_gene_policy` | `counts`（可选）, `sample_metadata`, `characteristics_fields`, 可选 `group`, `extract_summary` |
+| `metadata_group_table` | 任意样本元数据表 → 对齐 counts 的 `sample,group` 表 | `metadata`，可选 `counts`；参数 `group_field`、`sample_column` | `group`, `group_summary` |
 
 - 输入体检与自适配：`format: profile:*` 声明会在执行前校验方向/转置、分隔符、列名、
   样本对齐、重复/空值等；可修复时生成规范化副本（原文件只读）并记录来源。
 - 连续分析：同一项目内自动继承已确认输入、参数与最新上游产物（如 `de_result`），
   支持“把差异结果画图”“对结果做富集”。
+- 通用 handoff：`skill.md` 可声明 `handoff`（目标技能、所需产物与输入映射），上游执行成功后
+  自动创建下游任务、绑定产物并追问缺失参数；缺失的输入会按目标输入 profile 从项目 artifacts
+  中自动解析（不依赖硬编码技能名）。
 - 文件查看：请求“查看 group_table.csv”会直接返回受限预览，不误触发分析。
 - 结果问答：基于项目记忆与产物摘要回答显著基因、top 通路、离群样本、产物路径等。
 
@@ -282,6 +286,12 @@ BioA --doctor
 - 多平台 GSE 的全部 series matrix 会保存在 `series_matrix_files/`（逐个登记产物），主矩阵
   （文件名排序第一个）复制为固定的 `series_matrix` 产物，供下游 `geo_series_matrix_extract` 直接使用。
 - 下载清单 `download_manifest.json` 记录原始文件名、URL、大小、MD5、下载/跳过文件与警告。
+- 仅提供补充 counts 的 GSE（series matrix 只有样本元数据、表达表为 0 行）：
+  `geo_series_matrix_extract` 可把补充 counts 作为 `counts` 输入（或 `expression_source=counts`），
+  自动按 `!Sample_title`/GSM 对齐样本、丢弃空/NA 基因 ID、聚合重复基因、推断表达值类型，
+  并按 `group_field` 生成与 counts 列名一致的分组表；执行后通过 handoff 自动续接差异分析。
+- 输入适配会自动丢弃基因 ID 为空/NA 的行、按行求和合并重复基因名、对齐 counts/group 样本名
+  （忽略空白/大小写差异）；对比参数 `contrast` 支持含空格的组名（空格与下划线等价）。
 - 真实 NCBI 下载较慢时依赖网络；技能超时为 1800 秒（`timeout_hint`）。
 
 ### 添加自定义技能
@@ -317,7 +327,7 @@ BioA/
 │       ├── theme.tcss      # 主题样式
 │       ├── render.py       # Rich 渲染（欢迎页、表格、帮助、状态）
 │       └── classic.py      # 经典 REPL 与单次输出
-├── skills/                 # 8 个内置技能（含 geo_download）
+├── skills/                 # 9 个内置技能
 ├── tests/                  # 单元 / 集成 / TUI Pilot 测试
 ├── data/                   # 运行时生成（gitignored）
 │   ├── bioa.db             # 项目、消息、上下文、任务、产物、血缘

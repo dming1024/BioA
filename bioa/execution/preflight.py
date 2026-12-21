@@ -124,6 +124,30 @@ def _sample_names_from_counts_observed(observed: dict[str, Any]) -> list[str]:
     return list(observed.get("sample_names") or [])
 
 
+def _looks_like_series_matrix(path: str | Path) -> bool:
+    """Detect GEO series_matrix text (metadata lines starting with !Series_/!Sample_)."""
+    p = Path(path)
+    try:
+        if p.name.lower().endswith(".gz"):
+            fh = gzip.open(p, "rt", encoding="utf-8-sig", errors="replace")
+        else:
+            fh = p.open("r", encoding="utf-8-sig", errors="replace")
+        with fh:
+            for _ in range(5):
+                line = fh.readline()
+                if not line:
+                    break
+                if line.startswith(("!Series_", "!Sample_")):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _is_missing_gene_id(value: str) -> bool:
+    return (value or "").strip().lower() in _NA_TOKENS
+
+
 def _numeric_scan(rows: list[list[str]], start_col: int) -> tuple[int, list[str]]:
     bad: list[str] = []
     missing = 0
@@ -161,6 +185,15 @@ def _overlap(a: list[str], b: list[str]) -> int:
 def profile_counts_matrix(
     path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
 ) -> dict[str, Any]:
+    if _looks_like_series_matrix(path):
+        return _result(
+            profile="counts_matrix", path=path, observed={},
+            issues=[_issue(
+                "series_matrix_not_counts", "block",
+                "这是 GEO series_matrix 文件（包含 !Sample_* 元数据），不是 gene × sample "
+                "表达矩阵；请先用 geo_series_matrix_extract 拆分，或改用补充 counts 文件。",
+            )],
+        )
     try:
         header, rows, _sampled = read_table_sample(path, max_rows=200)
     except OSError as exc:
@@ -268,30 +301,39 @@ def profile_counts_matrix(
         )
 
     sample_raw = [c for c in header[1:]]
-    gene_ids = col_ids
+    # Scan the full first column (not just the 200-row sample) so duplicate /
+    # missing gene IDs later in the file are detected and adapted too.
+    full_ids = read_first_column_values(path, max_rows=1_000_000)
+    gene_ids = full_ids if full_ids else col_ids
     observed = {
         "kind": "table",
         "orientation": "standard",
         "gene_column": header[0],
         "columns": header[:20],
-        "n_rows": len(rows),
+        "n_rows": len(gene_ids),
         "n_cols": len(header),
         "sample_names": sample_raw,
         "missing_cells": missing,
         "truncated": False,
     }
-    missing_gene_rows = [idx for idx, r in enumerate(rows) if not (r and r[0].strip())]
+    missing_gene_rows = [
+        idx for idx, gene in enumerate(gene_ids) if _is_missing_gene_id(gene)
+    ]
     if missing_gene_rows:
         issues.append(_issue(
             "missing_gene_ids", "adapt",
-            f"有 {len(missing_gene_rows)} 行缺少基因 ID，可自动丢弃这些空行。",
+            f"有 {len(missing_gene_rows)} 行基因 ID 为空或为 NA，可自动丢弃这些行。",
         ))
         plan.append({"op": "drop_blank_rows", "params": {"first_column": True}})
     if any(not s for s in sample_raw):
         issues.append(_issue(
             "empty_sample_name", "block", "存在空的样本列名（表头）。",
         ))
-    dup_genes = [g for g, c in Counter(gene_ids).items() if c > 1 and g]
+    dup_genes = [
+        g for g, c in Counter(
+            g for g in gene_ids if not _is_missing_gene_id(g)
+        ).items() if c > 1
+    ]
     if dup_genes:
         issues.append(_issue(
             "duplicate_gene_ids", "adapt",
@@ -406,6 +448,16 @@ def _profile_group_wide(
 def profile_sample_group_table(
     path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
 ) -> dict[str, Any]:
+    if _looks_like_series_matrix(path):
+        return _result(
+            profile="sample_group_table", path=path, observed={},
+            issues=[_issue(
+                "series_matrix_not_group_table", "block",
+                "这是 GEO series_matrix 文件（包含 !Sample_* 元数据和表达矩阵），"
+                "不是 sample/group 两列分组表。请先用 geo_series_matrix_extract "
+                "提取样本元数据并按组字段生成分组表，或提供 sample,group 两列表格。",
+            )],
+        )
     try:
         header, rows, _sampled = read_table_sample(path, max_rows=5000)
     except OSError as exc:
@@ -1034,6 +1086,57 @@ _ADAPTER_CATALOG = [
         "group_column_name": "group",
     }},
 ]
+
+def validate_contrast_against_group(
+    contract: SkillContract,
+    inputs: dict[str, str | Path],
+    params: dict[str, Any],
+) -> str | None:
+    """Return an actionable message when contrast tokens do not match group labels.
+
+    ``contrast`` is ``A_vs_B``.  Group labels may contain spaces (e.g.
+    ``DCIS fibroblast``); matching ignores case and whitespace/underscore/hyphen
+    differences, mirroring the tolerant lookup in the DE R script.
+    """
+    if "contrast" not in contract.params:
+        return None
+    contrast = params.get("contrast")
+    group_path = inputs.get("group")
+    if not isinstance(contrast, str) or not group_path:
+        return None
+    if "_vs_" not in contrast:
+        return None
+    try:
+        header, rows, _ = read_table_sample(group_path, max_rows=100000)
+    except (OSError, AdapterError):
+        return None
+    if not header:
+        return None
+    group_idx = _find_alias_col(header, _GROUP_COL_ALIASES)
+    if group_idx is None:
+        return None
+    groups = sorted(
+        {
+            (row[group_idx].strip() if group_idx < len(row) else "")
+            for row in rows
+            if group_idx < len(row) and row[group_idx].strip()
+        }
+    )
+    if not groups:
+        return None
+    norm = lambda s: re.sub(r"[\s_./-]+", "", (s or "").strip().lower())
+    by_norm = {norm(g): g for g in groups}
+    treatment, control = contrast.split("_vs_", 1)
+    unknown = [
+        token for token in (treatment, control) if norm(token) not in by_norm
+    ]
+    if not unknown:
+        return None
+    return (
+        f"参数 contrast={contrast!r} 与分组表的组名不匹配：分组表包含 "
+        f"{groups}。请确认对比的两个组（格式 A_vs_B；组名中的空格可写成空格或下划线）。"
+    )
+
 
 _LLM_ADAPT_SYSTEM = (
     "You diagnose why a user's data file does not match a skill input schema and "

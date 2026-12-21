@@ -229,7 +229,13 @@ def _apply_op(
     if name == "drop_blank_rows":
         column = params.get("column")
         if params.get("first_column"):
-            kept = [row for row in rows if row and row[0].strip()]
+            # Treat NA-like gene IDs (e.g. exported "NA" symbols) as missing too;
+            # they cannot be valid gene identifiers and would break R row names.
+            blank_tokens = {"", "na", "nan", "null", "none", "n/a", "nat"}
+            kept = [
+                row for row in rows
+                if row and row[0].strip().lower() not in blank_tokens
+            ]
         elif column is not None:
             idx = _find_col(header, str(column))
             kept = [row for row in rows if idx < len(row) and row[idx].strip()]

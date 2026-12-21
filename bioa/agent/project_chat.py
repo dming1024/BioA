@@ -64,18 +64,29 @@ from bioa.agent.rules import (
 from bioa.core.config import Settings
 from bioa.db.models import Artifact, Project, ProjectMessage, ProvenanceRecord, Task
 from bioa.execution.discovery import (
+    describe_file,
     discover_project_files,
     find_mentioned_file,
     match_inputs_from_files,
+    scan_project_files,
 )
+from bioa.execution.adapters import sha256_file
 from bioa.execution.file_preview import format_file_preview, preview_file
+from bioa.execution.geo_metadata import (
+    derive_group_table,
+    parse_series_matrix,
+)
 from bioa.execution.paths import (
     PathNotAllowedError,
     combined_roots,
     ensure_allowed_files,
     path_is_allowed,
 )
-from bioa.execution.preflight import prepare_input_adaptation
+from bioa.execution.preflight import (
+    prepare_input_adaptation,
+    profile_input,
+    validate_contrast_against_group,
+)
 from bioa.execution.runner import ExecutionError
 from bioa.execution.service import ExecutionOutcome, execute_and_record
 from bioa.skills.contract import (
@@ -245,6 +256,159 @@ def _trusted_artifact_map(db: Session, project_id: str) -> tuple[set[str], dict[
         paths.add(artifact.path)
         by_path[artifact.path] = artifact.id
     return paths, by_path
+
+
+def _augment_files_with_artifacts(
+    files: list[dict[str, Any]],
+    artifacts: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Expose tabular project artifacts (e.g. downloaded GEO files) to matching."""
+    seen = {str(Path(f["path"]).resolve()) for f in files if f.get("path")}
+    out = list(files)
+    for artifact_name, entry in artifacts.items():
+        raw_path = entry.get("path")
+        if not raw_path:
+            continue
+        path = Path(str(raw_path))
+        resolved = str(path.resolve())
+        if resolved in seen:
+            continue
+        desc = describe_file(path, rel_path=artifact_name, name=path.name)
+        if desc is None:
+            continue
+        desc["artifact"] = artifact_name
+        out.append(desc)
+        seen.add(resolved)
+    return out
+
+
+def _derive_group_from_series_matrix(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    files: list[dict[str, Any]],
+    user_content: str | None,
+    settings: Settings,
+    notes: list[str],
+) -> None:
+    """Derive a sample/group table when a GEO series matrix provides metadata.
+
+    Only triggers when ``group`` is a contract input and there is a series
+    matrix candidate plus an existing counts input.  The grouping field is
+    chosen from an explicit field name in the user's message or from the
+    contrast group labels; otherwise the skill interview asks the user.
+    """
+    group_spec = contract.inputs.get("group")
+    if group_spec is None:
+        return
+    ctx_map = get_context_map(db, task.id)
+    counts_row = ctx_map.get("counts")
+    counts_path = (
+        (counts_row.value_json or {}).get("value") if counts_row is not None else None
+    )
+    if not isinstance(counts_path, str) or not Path(counts_path).is_file():
+        return
+
+    group_row = ctx_map.get("group")
+    group_path = (
+        (group_row.value_json or {}).get("value") if group_row is not None else None
+    )
+    if isinstance(group_path, str) and Path(group_path).is_file():
+        prof = profile_input(group_path, group_spec)
+        if prof.get("status") != "blocked":
+            return
+        notes.append(
+            f"discarded incompatible group input {Path(group_path).name}: "
+            + "; ".join(
+                str(i.get("message")) for i in prof.get("issues", [])[:2]
+                if i.get("severity") == "block"
+            )
+        )
+
+    series_candidates = [
+        f for f in files
+        if f.get("path")
+        and (
+            f.get("role") == "series_matrix"
+            or "series_matrix" in str(f.get("name", "")).lower()
+        )
+    ]
+    if not series_candidates:
+        return
+    contrast_row = ctx_map.get("contrast")
+    contrast = (
+        (contrast_row.value_json or {}).get("value")
+        if contrast_row is not None else None
+    )
+    if not isinstance(contrast, str):
+        contrast = None
+
+    out_path = (
+        Path(settings.data_dir) / "workspaces" / project.id
+        / "normalized" / contract.name / task.id
+        / "group_from_series_matrix.csv"
+    )
+    for candidate in series_candidates:
+        info, error = derive_group_table(
+            candidate["path"],
+            counts_path,
+            out_path,
+            contrast=contrast,
+            user_text=user_content,
+        )
+        if info is None:
+            if error:
+                notes.append(f"group derivation from series_matrix skipped: {error}")
+            continue
+        required = set(required_keys(contract))
+        upsert_field(
+            db,
+            task_id=task.id,
+            key="group",
+            value=info["path"],
+            status="file_verified",
+            source="derived",
+            evidence=(
+                f"derived from {candidate.get('rel_path') or candidate['name']} "
+                f"field {info['group_field']!r} ({info['sample_id_source']})"
+            ),
+            is_required="group" in required,
+        )
+        sha = sha256_file(info["path"])
+        db.add(
+            Artifact(
+                task_id=task.id,
+                kind="table",
+                path=str(Path(info["path"]).resolve()),
+                sha256=sha,
+                size_bytes=Path(info["path"]).stat().st_size,
+                meta_json={
+                    "artifact": "derived:group",
+                    "source": "series_matrix_metadata",
+                    "group_field": info["group_field"],
+                    "sample_id_source": info["sample_id_source"],
+                    "series_matrix": candidate["path"],
+                },
+            )
+        )
+        db.flush()
+        groups = ", ".join(
+            f"{k}({v})" for k, v in sorted(info["groups"].items())
+        )
+        notes.append(
+            f"derived group table from series_matrix field {info['group_field']!r} "
+            f"({info['n_samples']} samples: {groups})"
+        )
+        return
+
+
+def _series_matrix_has_expression(path: str | Path) -> bool | None:
+    meta = parse_series_matrix(path)
+    if not meta:
+        return None
+    return bool(meta.get("has_expression"))
 
 
 def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> str:
@@ -433,7 +597,15 @@ def _proposal_from_context(
             notes=notes,
             provider=provider,
         )
-    proposal = build_proposal(contract, readiness) if readiness.ready else None
+    if (
+        readiness.ready
+        and blocked_question is None
+        and readiness.params.get("contrast")
+    ):
+        blocked_question = validate_contrast_against_group(
+            contract, readiness.inputs, readiness.params
+        )
+    proposal = build_proposal(contract, readiness) if (readiness.ready and blocked_question is None) else None
     if proposal is not None and adaptation:
         proposal["adaptation"] = adaptation
     return readiness, proposal, blocked_question
@@ -793,7 +965,13 @@ def _record_expression_suggestion(
 def _matrix_looks_non_count(path: Path, max_rows: int = 50, max_samples: int = 30) -> bool:
     """Sample a few expression-matrix rows and report non-integer values."""
     try:
-        with path.open(newline="", encoding="utf-8", errors="replace") as fh:
+        if path.name.lower().endswith(".gz"):
+            import gzip
+
+            fh = gzip.open(path, "rt", newline="", encoding="utf-8-sig", errors="replace")
+        else:
+            fh = path.open(newline="", encoding="utf-8-sig", errors="replace")
+        with fh:
             reader = csv.reader(fh)
             header = next(reader, None)
             if not header or len(header) < 2:
@@ -870,112 +1048,246 @@ def _maybe_infer_expression_type(
         notes.append(note_text)
 
 
-def _prepare_geo_followup(
+def _resolve_handoff_input_path(
+    db: Session,
+    *,
+    project: Project,
+    target_contract: SkillContract,
+    target_key: str,
+    source_artifact: str,
+    artifact_map: dict[str, Any],
+    outcome_workspace: Path,
+    exclude_paths: set[str],
+    roots: list[str],
+) -> tuple[str | None, str]:
+    """Resolve one downstream input from upstream outputs, artifacts or data_root."""
+    upstream = artifact_map.get(source_artifact)
+    if upstream is not None:
+        path = (outcome_workspace / upstream.path).resolve()
+        if path.is_file():
+            return str(path), f"upstream output {source_artifact}"
+        upstream = None
+
+    # Fall back to compatible project artifacts or discovered files (e.g. a
+    # downloaded GEO supplementary counts file or a data_root counts matrix).
+    catalog = artifact_catalog(db, project.id)
+    discovered = scan_project_files(project, roots) if project.data_root else []
+    entries = _augment_files_with_artifacts(discovered, catalog)
+    entries = [
+        entry for entry in entries
+        if str(Path(entry["path"]).resolve()) not in exclude_paths
+    ]
+    matched = match_inputs_from_files(target_contract, entries, key=target_key)
+    candidate = matched.get(target_key)
+    if candidate and Path(candidate).is_file():
+        resolved = str(Path(candidate).resolve())
+        label = next(
+            (
+                str(entry.get("artifact") or entry.get("name"))
+                for entry in entries
+                if str(Path(entry["path"]).resolve()) == resolved
+            ),
+            Path(resolved).name,
+        )
+        return resolved, f"project artifact {label}"
+    return None, ""
+
+
+def _infer_handoff_params(
+    db: Session,
+    *,
+    target_task: Task,
+    target_contract: SkillContract,
+    source_contract: SkillContract,
+    outcome_summary: dict[str, Any] | None,
+    resolved_inputs: dict[str, str],
+    required: set[str],
+) -> dict[str, Any]:
+    """Carry forward safe optional parameter suggestions from upstream results."""
+    suggested: dict[str, Any] = {}
+    if "expression_type" not in target_contract.params:
+        return suggested
+    summary = outcome_summary or {}
+    expr = summary.get("expression") if isinstance(summary.get("expression"), dict) else {}
+    non_count = False
+    evidence = ""
+    if isinstance(expr.get("all_integer"), bool):
+        non_count = not (expr.get("all_integer") and expr.get("all_nonnegative"))
+        evidence = f"non-count expression values in upstream {source_contract.name} summary"
+    elif "counts" in resolved_inputs:
+        counts_path = Path(resolved_inputs["counts"])
+        if counts_path.is_file() and _matrix_looks_non_count(counts_path):
+            non_count = True
+            evidence = (
+                f"non-integer expression values in {counts_path.name} "
+                "(inferred by sampling; confirm in proposal)"
+            )
+    if non_count:
+        upsert_field(
+            db,
+            task_id=target_task.id,
+            key="expression_type",
+            value="other",
+            status="agent_inferred",
+            source="upstream_summary",
+            evidence=evidence,
+            is_required="expression_type" in required,
+        )
+        suggested["expression_type"] = "other"
+    return suggested
+
+
+def _prepare_skill_handoffs(
     db: Session,
     *,
     project: Project,
     outcome: ExecutionOutcome,
     settings: Settings,
 ) -> tuple[str, dict[str, Any]] | None:
-    """After a successful GEO split with a group table, prepare the DE step.
-
-    Creates a follow-up differential_expression task in ``interview`` state
-    with counts/group artifacts already attached and an upstream-inferred
-    expression_type when the matrix is not count-like. The user still has to
-    supply/confirm the contrast and explicitly confirm the proposal.
-    """
-    summary = outcome.summary or {}
-    group_info = summary.get("group") if isinstance(summary.get("group"), dict) else {}
-    if not group_info.get("present"):
-        return None
-    artifact_map = {a.artifact: a for a in outcome.result.artifacts}
-    if not {"counts", "group"} <= set(artifact_map):
-        return None
+    """Generic follow-up skill wiring declared via ``handoff`` in skill.md."""
     try:
         registry = discover(settings.skills_dir)
     except SkillContractError:
         return None
-    if "differential_expression" not in registry:
+    source_name = outcome.result.skill
+    if source_name not in registry:
         return None
-    de_contract = registry.get("differential_expression")
-    de_task = Task(
-        project_id=project.id,
-        title="差异分析（续接 GEO 拆分）",
-        analysis_type="differential_expression",
-        state="interview",
-    )
-    db.add(de_task)
-    db.flush()
-    db.refresh(de_task)
-    required = set(required_keys(de_contract))
-    for key in ("counts", "group"):
-        path = str((outcome.workspace / artifact_map[key].path).resolve())
-        upsert_field(
-            db,
-            task_id=de_task.id,
-            key=key,
-            value=path,
-            status="file_verified",
-            source="artifact",
-            evidence=f"latest:{key}",
-            is_required=key in required,
+    source_contract = registry.get(source_name)
+    if not source_contract.handoff:
+        return None
+
+    artifact_map = {a.artifact: a for a in outcome.result.artifacts}
+    exclude_paths = {
+        str((outcome.workspace / artifact.path).resolve())
+        for artifact in outcome.result.artifacts
+    }
+    roots = combined_roots(project.data_root, settings.allowed_root_list())
+    summary = outcome.summary or {}
+
+    for handoff in source_contract.handoff:
+        if handoff.when_outputs and not all(
+            name in artifact_map for name in handoff.when_outputs
+        ):
+            continue
+        if handoff.skill not in registry:
+            continue
+        target_contract = registry.get(handoff.skill)
+        resolved: dict[str, str] = {}
+        provenance: dict[str, str] = {}
+        for target_key, source_artifact in handoff.inputs.items():
+            if target_key not in target_contract.inputs:
+                continue
+            path, label = _resolve_handoff_input_path(
+                db,
+                project=project,
+                target_contract=target_contract,
+                target_key=target_key,
+                source_artifact=source_artifact,
+                artifact_map=artifact_map,
+                outcome_workspace=outcome.workspace,
+                exclude_paths=exclude_paths,
+                roots=roots,
+            )
+            if path is not None:
+                resolved[target_key] = path
+                provenance[target_key] = label
+        missing_required = [
+            key
+            for key, spec in target_contract.inputs.items()
+            if spec.required and key not in resolved
+        ]
+        if missing_required:
+            continue
+
+        target_task = Task(
+            project_id=project.id,
+            title=f"续接 {handoff.skill}（来自 {source_name}）",
+            analysis_type=handoff.skill,
+            state="interview",
         )
-    suggested: dict[str, Any] = {}
-    expr = summary.get("expression") if isinstance(summary.get("expression"), dict) else {}
-    if "expression_type" in de_contract.params and isinstance(
-        expr.get("all_integer"), bool
-    ):
-        if not (expr.get("all_integer") and expr.get("all_nonnegative")):
+        db.add(target_task)
+        db.flush()
+        db.refresh(target_task)
+        required = set(required_keys(target_contract))
+        for key, path in resolved.items():
             upsert_field(
                 db,
-                task_id=de_task.id,
-                key="expression_type",
-                value="other",
-                status="agent_inferred",
-                source="upstream_summary",
-                evidence=(
-                    "non-count expression values in upstream "
-                    "geo_series_matrix_extract summary"
-                ),
-                is_required="expression_type" in required,
+                task_id=target_task.id,
+                key=key,
+                value=path,
+                status="file_verified",
+                source="artifact",
+                evidence=f"handoff {provenance.get(key, key)}",
+                is_required=key in required,
             )
-            suggested["expression_type"] = "other"
-    upsert_project_field(
-        db,
-        project_id=project.id,
-        key="pending_task_id",
-        value=de_task.id,
-        status="user_confirmed",
-        source="agent",
-    )
-    upsert_project_field(
-        db,
-        project_id=project.id,
-        key="pending_skill",
-        value="differential_expression",
-        status="user_confirmed",
-        source="agent",
-    )
-    groups = group_info.get("groups") if isinstance(group_info.get("groups"), dict) else {}
-    group_text = "、".join(f"{k} ({v})" for k, v in groups.items()) or "（无）"
-    lines = [
-        "下一步可以直接续接差异分析：表达矩阵和分组表已作为上游产物准备好。",
-        f"检测到分组：{group_text}。",
-        "请告诉我对比方向（格式 A_vs_B，例如“比较 groupA 和 groupB”；logFC > 0 表示 A 相对 B 上调）。",
-    ]
-    if suggested.get("expression_type"):
-        lines.append(
-            "已根据表达值分布推断 expression_type=other（非 counts，结果将标记为 exploratory），"
-            "会在提案参数中列出，确认前请留意。"
+        suggested = _infer_handoff_params(
+            db,
+            target_task=target_task,
+            target_contract=target_contract,
+            source_contract=source_contract,
+            outcome_summary=summary,
+            resolved_inputs=resolved,
+            required=required,
         )
-    followup = "\n".join(lines)
-    info = {
-        "skill": "differential_expression",
-        "task_id": de_task.id,
-        "inputs": {key: str((outcome.workspace / artifact_map[key].path).resolve()) for key in ("counts", "group")},
-        "suggested_params": suggested,
-    }
-    return followup, info
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="pending_task_id",
+            value=target_task.id,
+            status="user_confirmed",
+            source="agent",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="pending_skill",
+            value=handoff.skill,
+            status="user_confirmed",
+            source="agent",
+        )
+
+        lines = [f"下一步可以直接续接 {handoff.skill}：上游产物已准备好。"]
+        for key, path in resolved.items():
+            label = provenance.get(key)
+            suffix = f"（{label}）" if label else ""
+            lines.append(f"- {key}: {Path(path).name}{suffix}")
+        group_info = summary.get("group") if isinstance(summary.get("group"), dict) else {}
+        groups = group_info.get("groups") if isinstance(group_info.get("groups"), dict) else {}
+        if group_info.get("present") and groups:
+            group_text = "、".join(f"{k} ({v})" for k, v in groups.items())
+            field = group_info.get("field")
+            lines.append(
+                f"检测到分组（字段 {field}）：{group_text}。"
+                if field
+                else f"检测到分组：{group_text}。"
+            )
+        if suggested.get("expression_type"):
+            lines.append(
+                "已根据表达值分布推断 expression_type=other（非 counts，将走 limma-trend "
+                "并标记为 exploratory），会在提案参数中列出，确认前请留意。"
+            )
+        try:
+            roots = combined_roots(project.data_root, settings.allowed_root_list())
+            trusted, _ = _trusted_artifact_map(db, project.id)
+            ctx_map = get_context_map(db, target_task.id)
+            readiness = compute_readiness(
+                target_contract, ctx_map, roots, trusted_paths=trusted
+            )
+            if readiness.ready:
+                lines.append("请确认是否执行，或继续补充参数。")
+            else:
+                lines.append(next_question(target_contract, readiness))
+        except Exception:  # pragma: no cover - defensive
+            pass
+        info = {
+            "skill": handoff.skill,
+            "task_id": target_task.id,
+            "inputs": resolved,
+            "suggested_params": suggested,
+            "from_skill": source_name,
+        }
+        return "\n".join(lines), info
+    return None
 
 
 def _execute_task(
@@ -1171,13 +1483,35 @@ def _execute_task(
     )
     followup_question: str | None = None
     followup_info: dict[str, Any] | None = None
-    if contract.name == "geo_series_matrix_extract":
-        prepared = _prepare_geo_followup(
+    if contract.handoff:
+        prepared = _prepare_skill_handoffs(
             db, project=project, outcome=outcome, settings=settings
         )
         if prepared is not None:
             followup_question, followup_info = prepared
             text = text + "\n\n" + followup_question
+    if contract.name == "geo_download":
+        sm_path = next(
+            (a["path"] for a in artifacts if a.get("artifact") == "series_matrix"),
+            None,
+        )
+        has_expr = _series_matrix_has_expression(sm_path) if sm_path else None
+        supp_names = [
+            str(a.get("artifact", "")).split(":", 1)[-1]
+            for a in artifacts
+            if str(a.get("artifact", "")).startswith("supplementary:")
+        ]
+        if has_expr is False:
+            guidance = "注意：主 series matrix 只有样本元数据（不含表达矩阵）。"
+            if supp_names:
+                guidance += (
+                    f"补充文件 {', '.join(supp_names[:3])} 可作为下游 counts 矩阵。"
+                )
+            guidance += (
+                "下一步可以先拆分 series matrix 提取样本元数据并按分组字段生成分组表，"
+                "再结合补充 counts 做差异分析。"
+            )
+            text = text + "\n\n" + guidance
     payload: dict[str, Any] = {
         "task_id": task.id,
         "skill": contract.name,
@@ -1384,6 +1718,17 @@ def _resume_task_after_data_root(
         user_message=None,
         notes=notes,
     )
+    if settings is not None:
+        _derive_group_from_series_matrix(
+            db,
+            project=project,
+            task=task,
+            contract=contract,
+            files=files,
+            user_content=None,
+            settings=settings,
+            notes=notes,
+        )
 
     trusted, _ = _trusted_artifact_map(db, project.id)
     _maybe_infer_expression_type(
@@ -1636,6 +1981,7 @@ def handle_project_chat(
     roots = combined_roots(project.data_root, settings.allowed_root_list())
     files = discover_project_files(db, project, roots)
     artifacts = artifact_catalog(db, project.id)
+    files = _augment_files_with_artifacts(files, artifacts)
     memory = memory_snapshot(db, project.id)
     pending = pending_proposal(db, project.id)
     memory_ctx = {
@@ -1698,6 +2044,7 @@ def handle_project_chat(
             )
             roots = combined_roots(project.data_root, settings.allowed_root_list())
             files = discover_project_files(db, project, roots)
+            files = _augment_files_with_artifacts(files, artifacts)
             memory = memory_snapshot(db, project.id)
             memory_ctx = {
                 row.field_key: row for row in list_project_context(db, project.id)
@@ -2346,6 +2693,28 @@ def handle_project_chat(
         notes=notes,
     )
 
+    _fill_missing_inputs_with_llm(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        files=files,
+        roots=roots,
+        provider=provider,
+        user_message=content,
+        notes=notes,
+    )
+    _derive_group_from_series_matrix(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        files=files,
+        user_content=content,
+        settings=settings,
+        notes=notes,
+    )
+
     # Skills without declared file inputs (e.g. geo_download), or whose required
     # inputs are already satisfied by inherited artifacts, do not need a data_root.
     ctx_after_inherit = get_context_map(db, task.id)
@@ -2396,18 +2765,6 @@ def handle_project_chat(
             degraded=extraction.degraded,
             note=_join_notes(*notes, "waiting for data directory confirmation"),
         )
-
-    _fill_missing_inputs_with_llm(
-        db,
-        project=project,
-        task=task,
-        contract=contract,
-        files=files,
-        roots=roots,
-        provider=provider,
-        user_message=content,
-        notes=notes,
-    )
 
     trusted, _ = _trusted_artifact_map(db, project.id)
     _maybe_infer_expression_type(

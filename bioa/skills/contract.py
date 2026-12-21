@@ -70,6 +70,21 @@ class Entrypoint:
 
 
 @dataclass(frozen=True)
+class HandoffSpec:
+    """Declarative follow-up skill wiring declared in ``skill.md``.
+
+    ``when_outputs`` lists upstream artifacts that must exist; ``inputs`` maps
+    the downstream skill's input keys to upstream artifact names.  Missing
+    upstream artifacts may be resolved from existing project artifacts by the
+    orchestrator using the downstream input profile.
+    """
+
+    skill: str
+    when_outputs: tuple[str, ...] = ()
+    inputs: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class SkillContract:
     name: str
     version: str
@@ -85,6 +100,7 @@ class SkillContract:
     triggers: tuple[str, ...] = ()
     instructions: str = ""
     timeout_hint: int | None = None
+    handoff: tuple[HandoffSpec, ...] = ()
 
     @property
     def dir(self) -> Path:
@@ -187,6 +203,7 @@ def load_contract(path: str | Path) -> SkillContract:
     inputs = _parse_inputs(data["inputs"])
     outputs = _parse_outputs(data["outputs"])
     triggers = _parse_triggers(data.get("triggers"), what)
+    handoff = _parse_handoff(data.get("handoff"), what)
 
     timeout_hint = data.get("timeout_hint")
     if timeout_hint is not None:
@@ -211,7 +228,51 @@ def load_contract(path: str | Path) -> SkillContract:
         triggers=triggers,
         instructions=instructions,
         timeout_hint=timeout_hint,
+        handoff=handoff,
     )
+
+
+def _parse_handoff(raw: Any, what: str = "skill contract") -> tuple[HandoffSpec, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise SkillContractError(f"{what} handoff must be a list")
+    specs: list[HandoffSpec] = []
+    for item in raw:
+        item = _require_mapping(item, f"{what} handoff[]")
+        skill = item.get("skill")
+        if not isinstance(skill, str) or not skill.strip():
+            raise SkillContractError(f"{what} handoff entry requires a non-empty 'skill'")
+        when = item.get("when_outputs") or []
+        if isinstance(when, str):
+            when = [when]
+        if not isinstance(when, list) or not all(
+            isinstance(x, str) and x.strip() for x in when
+        ):
+            raise SkillContractError(
+                f"{what} handoff.when_outputs must be a list of artifact names"
+            )
+        inputs_raw = item.get("inputs") or {}
+        if not isinstance(inputs_raw, dict) or not all(
+            isinstance(k, str) and isinstance(v, str)
+            for k, v in inputs_raw.items()
+        ):
+            raise SkillContractError(
+                f"{what} handoff.inputs must map input keys to artifact names"
+            )
+        inputs = {
+            k.strip(): v.strip() for k, v in inputs_raw.items() if k.strip() and v.strip()
+        }
+        if not inputs:
+            inputs = {name: name for name in when}
+        specs.append(
+            HandoffSpec(
+                skill=skill.strip(),
+                when_outputs=tuple(x.strip() for x in when),
+                inputs=inputs,
+            )
+        )
+    return tuple(specs)
 
 
 def _parse_triggers(raw: Any, what: str = "skill contract") -> tuple[str, ...]:

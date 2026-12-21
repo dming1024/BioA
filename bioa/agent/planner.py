@@ -38,6 +38,7 @@ from bioa.agent.tooling import (
 )
 from bioa.execution.discovery import find_mentioned_file
 from bioa.execution.file_preview import preview_file
+from bioa.execution.preflight import profile_input, resolve_profile
 from bioa.skills.contract import SkillContract, SkillContractError, check_param_value
 from bioa.skills.registry import SkillRegistry
 
@@ -95,6 +96,33 @@ SYSTEM_PROMPT = (
     "and do not rerun an analysis skill unless parameters/method should change.\n"
     "- Answer in the same language as the user's message."
 )
+
+
+def _incompatible_input_reason(
+    contract: SkillContract, key: str, path: str | Path
+) -> str | None:
+    """Return why ``path`` cannot serve as ``key`` for this skill, or None.
+
+    Only *blocked* profile results are rejected here; adaptable files are left
+    for the pre-flight adaptation pipeline.
+    """
+    spec = contract.inputs.get(key)
+    if spec is None or resolve_profile(spec) is None:
+        return None
+    if not Path(path).is_file():
+        return None
+    try:
+        profile = profile_input(path, spec)
+    except Exception:
+        return None
+    if profile.get("status") != "blocked":
+        return None
+    messages = [
+        str(issue.get("message"))
+        for issue in profile.get("issues") or []
+        if issue.get("severity") == "block"
+    ]
+    return "; ".join(messages[:2]) or "file format is incompatible"
 
 
 def skill_catalog(
@@ -585,8 +613,9 @@ def _plan_with_tools(
             if status == "user_confirmed"
             else "inferred from LLM tool call"
         )
-        if status == "agent_inferred" and files:
-            token = raw.strip()
+        token = raw.strip()
+        found = None
+        if files and not value.startswith(("latest:", "artifact:")):
             found = next(
                 (
                     item
@@ -597,11 +626,22 @@ def _plan_with_tools(
             )
             if found is None:
                 found = find_mentioned_file(files, token)
-            if found is not None:
-                # The user already confirmed the project data directory; an
-                # LLM mapping to one of its discovered files is grounded.
-                status = "user_confirmed"
-                evidence = f"matched discovered project file: {found['rel_path']}"
+        candidate_path = found["path"] if found is not None else (
+            None if value.startswith(("latest:", "artifact:")) else value
+        )
+        if candidate_path:
+            reason = _incompatible_input_reason(contract, key, candidate_path)
+            if reason:
+                notes.append(
+                    f"dropped input {key!r}: file {Path(str(candidate_path)).name} "
+                    f"is incompatible ({reason})"
+                )
+                continue
+        if status == "agent_inferred" and found is not None:
+            # The user already confirmed the project data directory; an
+            # LLM mapping to one of its discovered files is grounded.
+            status = "user_confirmed"
+            evidence = f"matched discovered project file: {found['rel_path']}"
         if status == "agent_inferred":
             artifact_label = _artifact_grounds_input(value, key, artifacts)
             if artifact_label is not None:
@@ -868,6 +908,12 @@ def match_inputs_with_llm(
             found = find_mentioned_file(files, token)
         if found is None:
             notes.append(f"LLM mapped {key} to unknown file {token!r}")
+            continue
+        reason = _incompatible_input_reason(contract, key, found["path"])
+        if reason:
+            notes.append(
+                f"LLM mapped {key} to incompatible file {found['name']} ({reason})"
+            )
             continue
         matched[key] = found["path"]
     note = "; ".join(notes) if notes else None

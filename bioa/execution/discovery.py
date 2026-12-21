@@ -75,15 +75,17 @@ def _read_header(path: Path) -> list[str]:
         if path.name.lower().endswith(".gz"):
             import gzip
 
-            with gzip.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+            with gzip.open(path, "rt", encoding="utf-8-sig", errors="replace") as fh:
                 line = fh.readline().strip()
         else:
-            with path.open("r", encoding="utf-8", errors="replace") as fh:
+            with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
                 line = fh.readline().strip()
     except OSError:
         return []
     if not line:
         return []
+    # Strip any remaining BOM byte (e.g. for unusual encodings).
+    line = line.lstrip("\ufeff")
     if "\t" in line:
         sep = "\t"
     elif ";" in line and "," not in line:
@@ -92,6 +94,45 @@ def _read_header(path: Path) -> list[str]:
         sep = ","
     parts = line.split(sep)
     return [p.strip().strip('"') for p in parts[:50] if p.strip()]
+
+
+def describe_file(
+    path: str | Path,
+    *,
+    rel_path: str | None = None,
+    name: str | None = None,
+) -> dict[str, Any] | None:
+    """Describe a single tabular data file as a discovery entry.
+
+    Returns ``None`` for unsupported/binary files.  Used to make project
+    artifacts (e.g. downloaded GEO supplementary counts and series matrices)
+    visible to input matching without requiring a data directory.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return None
+    suffix = _effective_suffix(p.name)
+    allowed = _TABULAR_SUFFIXES | _COMPRESSED_TABULAR_SUFFIXES | {".gmt", ".rds", ".h5ad", ".xlsx"}
+    if suffix not in allowed or suffix not in (
+        _TABULAR_SUFFIXES | _COMPRESSED_TABULAR_SUFFIXES
+    ):
+        return None
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return None
+    header = _read_header(p)
+    display_name = name or p.name
+    return {
+        "path": str(p.resolve()),
+        "rel_path": rel_path or display_name,
+        "name": p.name,
+        "suffix": suffix,
+        "size_bytes": size,
+        "role": _guess_role(p.name, suffix, header),
+        "columns": header,
+        "file_format": suffix.lstrip("."),
+    }
 
 
 def _hash_file(path: Path) -> str | None:

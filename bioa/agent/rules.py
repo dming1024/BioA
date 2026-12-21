@@ -78,8 +78,8 @@ _CONTRAST_RE = re.compile(
     re.IGNORECASE,
 )
 _CN_CONTRAST_RE = re.compile(
-    r"(?:比较|对比)\s*([^\s，。、；;和与跟]+)\s*(?:和|与|跟)\s*"
-    r"([^\s，。、；;和与跟]+?)(?=\s|做|进行|分析|的|，|。|；|;|$)"
+    r"(?:比较|对比)\s*(.+?)\s*(?:和|与|跟)\s*"
+    r"(.+?)(?=\s*(?:做|进行|分析|的|，|。|；|;|$))"
 )
 _ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.])/(?:[^\s,;'\"()，。、；：！？\u4e00-\u9fff]+)")
 _REL_FILE_RE = re.compile(
@@ -439,7 +439,9 @@ def rule_extract_project(
         else:
             cn_match = _CN_CONTRAST_RE.search(text)
             if cn_match:
-                value = f"{cn_match.group(1)}_vs_{cn_match.group(2)}"
+                left = cn_match.group(1).strip()
+                right = cn_match.group(2).strip()
+                value = f"{left}_vs_{right}"
                 _add_param(contract, params, notes, "contrast", value, cn_match.group(0))
 
     lowered = text.lower()
@@ -456,6 +458,35 @@ def rule_extract_project(
             if re.search(rf"(?<![A-Za-z0-9_]){etype}(?![A-Za-z0-9_])", lowered):
                 _add_param(contract, params, notes, "expression_type", etype, etype)
                 break
+    if "expression_source" in contract.params:
+        m = re.search(
+            r"expression_source\s*(?:=|为|是|：|:)\s*(counts|series_matrix)",
+            lowered,
+        )
+        if m:
+            _add_param(contract, params, notes, "expression_source", m.group(1), m.group(0))
+        elif re.search(
+            r"(?:用|使用|改用|基于|采用).{0,16}(?:补充|suppl|supplementary).{0,16}"
+            r"(?:counts|表达矩阵|矩阵)",
+            lowered,
+        ):
+            _add_param(contract, params, notes, "expression_source", "counts", "supplementary counts")
+    if "sample_id_source" in contract.params:
+        m = re.search(
+            r"sample_id_source\s*(?:=|为|是|：|:)\s*(auto|title|gsm)", lowered
+        )
+        if m:
+            _add_param(contract, params, notes, "sample_id_source", m.group(1), m.group(0))
+        elif re.search(r"(?:用|按|以|使用)\s*(?:gsm|geo\s*accession).{0,8}(?:对齐|匹配|对应)", lowered):
+            _add_param(contract, params, notes, "sample_id_source", "gsm", "gsm alignment")
+        elif re.search(r"(?:用|按|以|使用)\s*(?:title|样本名|标题).{0,8}(?:对齐|匹配|对应)", lowered):
+            _add_param(contract, params, notes, "sample_id_source", "title", "title alignment")
+    if "duplicate_gene_policy" in contract.params:
+        m = re.search(
+            r"duplicate_gene_policy\s*(?:=|为|是|：|:)\s*(sum|first)", lowered
+        )
+        if m:
+            _add_param(contract, params, notes, "duplicate_gene_policy", m.group(1), m.group(0))
     if "inference_type" in contract.params:
         for itype in ("confirmatory", "exploratory"):
             if re.search(rf"(?<![A-Za-z0-9_]){itype}(?![A-Za-z0-9_])", lowered):
@@ -484,12 +515,13 @@ def rule_extract_project(
 
     if "group_field" in contract.params:
         for pattern in (
-            r"(?:group_field|分组字段)\s*(?:=|为|是|用|：|:)?\s*([A-Za-z][A-Za-z0-9_.-]*)",
-            r"(?:按|用|以)\s*([A-Za-z][A-Za-z0-9_.-]*)\s*(?:字段|分组|组)",
+            r"(?:group_field|分组字段)\s*(?:=|为|是|用|：|:)?\s*([A-Za-z][A-Za-z0-9_. -]*)",
+            r"(?:按|用|以)\s*(?:.{0,40}?的)?\s*([A-Za-z][A-Za-z0-9_. -]*?)\s*(?:字段|分组|组)",
         ):
             m = re.search(pattern, text, re.IGNORECASE)
             if m:
-                _add_param(contract, params, notes, "group_field", m.group(1), m.group(0))
+                field = m.group(1).strip()
+                _add_param(contract, params, notes, "group_field", field, m.group(0))
                 break
 
     # --- GEO download params --------------------------------------------

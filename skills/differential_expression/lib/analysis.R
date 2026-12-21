@@ -51,8 +51,40 @@
   gene <- as.character(df[[1L]])
   mat <- as.matrix(df[, -1L, drop = FALSE])
   storage.mode(mat) <- "double"
-  rownames(mat) <- gene
+  if (anyNA(mat)) {
+    stop("counts matrix contains non-numeric or missing values (check sample columns)")
+  }
+  # Literal "NA" gene symbols are read as missing by read.table; they are not
+  # valid feature IDs and would break data.frame row names downstream.
+  bad <- is.na(gene) | !nzchar(trimws(gene))
+  if (any(bad)) {
+    message(sprintf("[DE] dropped %d row(s) with missing/NA gene IDs", sum(bad)))
+    gene <- gene[!bad]
+    mat <- mat[!bad, , drop = FALSE]
+  }
+  if (!length(gene)) stop("no valid gene IDs remain in counts matrix")
+  # Duplicate gene symbols are aggregated by summing (same rule as the
+  # pre-flight adapter) so downstream row names are unique.
+  if (anyDuplicated(gene)) {
+    dup_n <- sum(duplicated(gene))
+    message(sprintf("[DE] aggregated %d duplicated gene ID row(s) by summing", dup_n))
+    ord <- unique(gene)
+    idx <- match(gene, ord)
+    mat <- rowsum(mat, group = idx, reorder = FALSE)
+    rownames(mat) <- ord
+  } else {
+    rownames(mat) <- gene
+  }
   mat
+}
+
+.rda_resolve_group_level <- function(token, levels) {
+  token <- trimws(as.character(token)[1])
+  if (token %in% levels) return(token)
+  norm <- function(x) gsub("[[:space:]_./-]+", "", tolower(trimws(x)))
+  hits <- levels[norm(levels) == norm(token)]
+  if (length(hits) == 1L) return(hits)
+  NULL
 }
 
 .rda_atomic_write <- function(writer, path) {
@@ -116,11 +148,13 @@ run_de <- function(inputs, params, output_dir) {
   contrast <- as.character(params$contrast)[1]
   parts <- strsplit(contrast, "_vs_", fixed = TRUE)[[1]]
   if (length(parts) != 2L) stop(sprintf("bad contrast %s (expected A_vs_B)", contrast))
-  treatment <- parts[1]
-  control <- parts[2]
-  if (!all(c(treatment, control) %in% levels(groups))) {
-    stop(sprintf("contrast %s does not match group levels: %s",
-                 contrast, paste(levels(groups), collapse = ", ")))
+  treatment <- .rda_resolve_group_level(parts[1], levels(groups))
+  control <- .rda_resolve_group_level(parts[2], levels(groups))
+  if (is.null(treatment) || is.null(control)) {
+    stop(sprintf(
+      "contrast %s does not match group levels: %s (spaces/underscores/hyphens and case are normalized)",
+      contrast, paste(levels(groups), collapse = ", ")
+    ))
   }
   groups <- stats::relevel(groups, ref = control)
 

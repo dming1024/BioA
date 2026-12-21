@@ -78,11 +78,45 @@ def deterministic_summary(
             )
         else:
             group_text = "尚未生成分组表（需要指定 group_field 或提供 annotation）。"
+        if expr.get("present") is False:
+            expr_text = (
+                "表达矩阵：无（series matrix 只有样本元数据/空表达表；"
+                "下游 counts 需使用 GEO 补充文件，如 suppl/ 中的 counts 矩阵）"
+            )
+        else:
+            source = s.get("expression_source") or expr.get("source") or "series_matrix"
+            source_label = (
+                "补充 counts 文件" if source == "supplementary_counts"
+                else "series matrix 表达表"
+            )
+            expr_text = (
+                f"表达来源：{source_label}，表达值范围 {expr.get('min')}–{expr.get('max')}，"
+                f"提示：{expr.get('hint')}"
+            )
+        align = s.get("sample_alignment") if isinstance(s.get("sample_alignment"), dict) else {}
+        align_text = ""
+        if align:
+            align_text = (
+                f"样本对齐：{align.get('source')}，"
+                f"匹配 {align.get('n_matched')}/{align.get('n_expression_samples') or align.get('n_metadata_samples')}。"
+            )
+        cleaning = s.get("gene_cleaning") if isinstance(s.get("gene_cleaning"), dict) else {}
+        cleaning_text = ""
+        if cleaning:
+            cleaning_text = (
+                f"基因清洗：丢弃缺失/NA ID {cleaning.get('dropped_missing_ids', 0)} 行，"
+                f"合并重复基因 {cleaning.get('deduped_ids', 0)} 行（{cleaning.get('duplicate_gene_policy', 'sum')}）。"
+            )
+        features = s.get("n_features")
+        dims = (
+            f"{features} 个特征 × {s.get('n_samples')} 个样本"
+            if features
+            else f"{s.get('n_samples')} 个样本（无表达表）"
+        )
         text = (
-            f"GEO series matrix 拆分完成：{s.get('n_features')} 个特征 × "
-            f"{s.get('n_samples')} 个样本，characteristics 字段 {s.get('n_fields')} 个："
-            f"{field_names}；表达值范围 {expr.get('min')}–{expr.get('max')}，"
-            f"提示：{expr.get('hint')}。{group_text}"
+            f"GEO 数据预处理完成：{dims}，characteristics 字段 "
+            f"{s.get('n_fields')} 个：{field_names}；{expr_text}。"
+            f"{align_text}{cleaning_text}{group_text}"
             f"警告 {len(warnings) if isinstance(warnings, list) else 0} 条。"
         )
     elif skill == "geo_download":
