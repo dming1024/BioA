@@ -161,6 +161,7 @@ _ADAPT_LABELS = {
     "filter_rows": "过滤行",
     "dedupe_first_column_sum": "合并重复基因",
     "melt_group_indicator": "宽表转长表",
+    "transcode_text": "转码 UTF-8",
 }
 
 
@@ -191,12 +192,36 @@ def proposal_renderable(proposal: dict[str, Any]) -> Group:
 
     defaults = proposal.get("defaults_applied") or []
     if defaults:
+        default_values = proposal.get("defaults") or {}
+        rendered = [
+            f"{name}={default_values[name]}" if name in default_values else str(name)
+            for name in defaults
+        ]
         rows.append("默认项  ", style=MUTED)
-        rows.append("、".join(str(d) for d in defaults) + "\n", style=SUBTLE)
+        rows.append("、".join(rendered) + "\n", style=SUBTLE)
+
+    gc = proposal.get("group_candidates") or {}
+    gc_fields = gc.get("fields") or []
+    if gc_fields:
+        rows.append("可选分组字段  ", style=f"bold {SUBTLE}")
+        rows.append(f"（来自 {gc.get('source') or '样本注释表'}）\n", style=MUTED)
+        for field in gc_fields:
+            values = field.get("values") or {}
+            shown = "、".join(
+                f"{name} {count}" for name, count in list(values.items())[:10]
+            )
+            mark = "（当前使用）" if field.get("field") == gc.get("selected_field") else ""
+            rows.append(f"  {field.get('field')}{mark}  ", style=f"bold {TEXT}")
+            rows.append(f"{shown}\n", style=SUBTLE)
+        rows.append(
+            "  如需更换分组字段，直接说明字段名（例如“用 sex 分组”）。\n",
+            style=MUTED,
+        )
 
     adaptation = proposal.get("adaptation") or []
     if adaptation:
         rows.append("输入适配（原文件只读，将使用规范化副本）\n", style=f"bold {WARNING}")
+        seen_details: set[str] = set()
         for rec in adaptation:
             ops = rec.get("ops") or []
             labels = "、".join(
@@ -209,6 +234,10 @@ def proposal_renderable(proposal: dict[str, Any]) -> Group:
                 f"  {rec.get('input', '?')}: {source} → {output}（{labels}）\n",
                 style=SUBTLE,
             )
+            for detail in rec.get("details") or []:
+                if detail and detail not in seen_details:
+                    rows.append(f"    · {detail}\n", style=SUBTLE)
+                    seen_details.add(detail)
     return Group(rows)
 
 

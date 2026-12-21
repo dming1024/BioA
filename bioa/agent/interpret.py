@@ -365,6 +365,19 @@ def deterministic_answer(
                 + "、".join(f"{k}={v}" for k, v in params.items() if v is not None)
                 + "。"
             )
+        summary = memory.get(f"summary:{last_skill}") if last_skill else None
+        if isinstance(summary, dict) and summary:
+            actual_parts = []
+            if summary.get("method"):
+                actual_parts.append(f"实际方法={summary.get('method')}")
+            if summary.get("contrast"):
+                actual_parts.append(f"对比={summary.get('contrast')}")
+            if summary.get("expression_type"):
+                actual_parts.append(f"表达类型={summary.get('expression_type')}")
+            if summary.get("inference_type"):
+                actual_parts.append(f"推断类型={summary.get('inference_type')}")
+            if actual_parts:
+                lines.append("实际运行结果：" + "、".join(actual_parts) + "。")
 
     if any(k in text for k in ("文件", "产物", "结果在哪", "路径", "artifact", "产物路径", "图在哪")):
         arts = _artifact_lines(memory)

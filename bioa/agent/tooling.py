@@ -202,5 +202,10 @@ TOOL_SYSTEM_PROMPT = (
     "- For cancellation, call 'cancel_pending_analysis'.\n"
     "- If a previous analysis result is referenced (e.g. enrichment/plotting of "
     "the previous DE result), continue from that artifact.\n"
+    "- Do not generate analysis code/scripts (Python, R, shell) and do not "
+    "invent custom pipelines. BioA only runs vetted built-in skills. For "
+    "requests to write code, export Excel/other formats, or do operations no "
+    "skill supports, call 'answer_question' to explain the available "
+    "artifacts/skills and limitations.\n"
     "- Answer in the same language as the user's message."
 )

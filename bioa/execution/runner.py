@@ -21,6 +21,7 @@ from bioa.skills.contract import (
     ArtifactInfo,
     SkillContract,
     SkillContractError,
+    path_matches_input_spec,
     validate_outputs,
     validate_params,
 )
@@ -71,6 +72,19 @@ def _glue_source(contract: SkillContract) -> str:
     )
 
 
+def _sha256_tree(root: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        rel = path.relative_to(root).as_posix()
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(sha256_file(path).encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
 def _resolve_inputs(
     contract: SkillContract,
     inputs: dict[str, Path],
@@ -88,8 +102,20 @@ def _resolve_inputs(
     hashes: dict[str, str] = {}
     for key, src in inputs.items():
         src = Path(src)
-        if not src.is_file():
-            raise SkillContractError(f"input {key!r} file not found: {src}")
+        spec = contract.inputs[key]
+        if not path_matches_input_spec(spec, src):
+            expected = "directory" if spec.kind == "directory" else "file"
+            raise SkillContractError(
+                f"input {key!r} {expected} not found: {src}"
+            )
+        if src.is_dir():
+            dest = workspace.inputs / key
+            if dest.exists():
+                shutil.rmtree(dest)
+            shutil.copytree(src, dest)
+            resolved[key] = dest.relative_to(workspace.root).as_posix()
+            hashes[key] = _sha256_tree(dest)
+            continue
         dest_name = f"{key}{src.suffix}"
         dest = workspace.inputs / dest_name
         shutil.copyfile(src, dest)

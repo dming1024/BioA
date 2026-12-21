@@ -22,6 +22,7 @@ from bioa.skills.contract import (
     SkillContract,
     SkillContractError,
     check_param_value,
+    path_matches_input_spec,
     validate_params,
 )
 
@@ -184,7 +185,7 @@ def compute_readiness(
             isinstance(value, str)
             and row is not None
             and row.status in READY_INPUT_STATUSES
-            and Path(value).is_file()
+            and path_matches_input_spec(spec, value)
             and (path_is_allowed(value, allowed_roots) or value in trusted)
         )
         if complete:
@@ -247,9 +248,15 @@ def compute_readiness(
 
 
 def build_proposal(contract: SkillContract, readiness: Readiness) -> dict[str, Any]:
+    defaults: dict[str, Any] = {}
+    for key in readiness.defaults_applied:
+        spec = contract.params.get(key)
+        if spec is not None and spec.default is not None:
+            defaults[key] = spec.default
     return {
         "skill": contract.name,
         "inputs": dict(readiness.inputs),
         "params": dict(readiness.params),
         "defaults_applied": list(readiness.defaults_applied),
+        "defaults": defaults,
     }

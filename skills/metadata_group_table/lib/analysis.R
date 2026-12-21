@@ -41,6 +41,24 @@
   trimws(gsub("^﻿", "", as.character(x)))
 }
 
+.rda_tcga_aliases <- function(sample) {
+  s <- .rda_trim(sample)
+  s <- if (is.na(s) || !length(s) || !nzchar(s[1])) "" else s[1]
+  if (!nzchar(s)) return(character(0))
+  m <- regexec(
+    "^(TCGA-[A-Za-z0-9]{2}-[A-Za-z0-9]{4})(?:-([A-Za-z0-9]{2})[A-Za-z0-9]?)?",
+    s, ignore.case = TRUE, perl = TRUE
+  )
+  hit <- regmatches(s, m)[[1]]
+  if (length(hit) < 2L || !nzchar(hit[2])) return(character(0))
+  base <- tolower(hit[2])
+  keys <- c(.rda_norm(base))
+  if (length(hit) >= 3L && nzchar(hit[3])) {
+    keys <- c(keys, .rda_norm(paste0(base, "-", hit[3])))
+  }
+  unique(keys)
+}
+
 .rda_read_table <- function(path) {
   sep <- .rda_detect_sep(path)
   con <- .rda_open_text(path)
@@ -146,7 +164,10 @@ run_metadata_group_table <- function(inputs, params, output_dir) {
     }
   }
   sample_aliases <- c("sample", "samples", "sampleid", "samplename", "id",
-                      "name", "gsm", "geoaccession", "title", "样本", "样本id", "样本名")
+                      "name", "gsm", "geoaccession", "title", "样本", "样本id", "样本名",
+                      "samplebarcode", "bcrpatientbarcode", "bcrpatbarcode",
+                      "submitterid", "caseid", "patient", "patientid", "barcode",
+                      "aliquot", "tcgasampleid", "tcgasamplebarcode", "entityid")
   if (is.na(sample_idx)) {
     norm_header <- .rda_norm(header)
     alias_hits <- which(norm_header %in% .rda_norm(sample_aliases))
@@ -211,7 +232,9 @@ run_metadata_group_table <- function(inputs, params, output_dir) {
     }
   } else {
     group_aliases <- c("group", "condition", "treatment", "class", "status",
-                       "type", "subtype", "label", "phenotype", "分组", "组别", "处理", "类别")
+                       "type", "subtype", "label", "phenotype", "分组", "组别", "处理", "类别",
+                       "sampletype", "tissue", "cohort", "arm", "category",
+                       "diseasetype", "stage", "grade", "grouping")
     norm_header <- .rda_norm(header)
     hits <- which(norm_header %in% .rda_norm(group_aliases) &
                   seq_along(header) != sample_idx)
@@ -243,6 +266,31 @@ run_metadata_group_table <- function(inputs, params, output_dir) {
     counts_by_norm <- stats::setNames(counts_cols, counts_norm)
     sam_norm <- .rda_norm(samples)
     canonical <- unname(counts_by_norm[sam_norm])
+    # Fall back to unambiguous TCGA barcode abbreviations (patient/sample
+    # prefix) so patient-level or 15-char sample IDs can match 16-char barcodes.
+    alias_map <- list()
+    ambiguous <- character(0)
+    for (i in seq_along(counts_cols)) {
+      for (k in .rda_tcga_aliases(counts_cols[i])) {
+        if (identical(k, counts_norm[i])) next
+        prev <- alias_map[[k]]
+        if (!is.null(prev) && !identical(prev, counts_cols[i])) {
+          ambiguous <- c(ambiguous, k)
+        } else {
+          alias_map[[k]] <- counts_cols[i]
+        }
+      }
+    }
+    for (k in unique(ambiguous)) alias_map[[k]] <- NULL
+    for (i in which(is.na(canonical))) {
+      for (k in .rda_tcga_aliases(samples[i])) {
+        hit <- alias_map[[k]]
+        if (!is.null(hit)) {
+          canonical[i] <- hit
+          break
+        }
+      }
+    }
     matched <- !is.na(canonical)
     if (!any(matched)) {
       stop(sprintf(

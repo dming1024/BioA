@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,6 +84,7 @@ from bioa.execution.paths import (
     path_is_allowed,
 )
 from bioa.execution.preflight import (
+    describe_group_candidates,
     prepare_input_adaptation,
     profile_input,
     validate_contrast_against_group,
@@ -94,6 +96,7 @@ from bioa.skills.contract import (
     SkillContract,
     SkillContractError,
     check_param_value,
+    path_matches_input_spec,
 )
 from bioa.skills.registry import SkillRegistry, discover
 
@@ -255,6 +258,12 @@ def _trusted_artifact_map(db: Session, project_id: str) -> tuple[set[str], dict[
             continue
         paths.add(artifact.path)
         by_path[artifact.path] = artifact.id
+        # Project-owned artifact directories (e.g. a multiple-output directory
+        # such as outputs/tcga_download/expression_files/) are trusted as a
+        # whole for downstream directory inputs.
+        parent = Path(artifact.path).parent
+        if parent != Path(artifact.path):
+            paths.add(str(parent))
     return paths, by_path
 
 
@@ -424,10 +433,32 @@ def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> 
     else:
         lines.append("- （全部使用默认值）")
     if proposal["defaults_applied"]:
-        lines.append("默认项：" + "、".join(proposal["defaults_applied"]))
+        defaults = proposal.get("defaults") or {}
+        parts = [
+            f"{name}={defaults[name]}" if name in defaults else str(name)
+            for name in proposal["defaults_applied"]
+        ]
+        lines.append("默认项：" + "、".join(parts))
+    gc = proposal.get("group_candidates") or {}
+    gc_fields = gc.get("fields") or []
+    if gc_fields:
+        source_name = gc.get("source") or "样本注释表"
+        lines.append(f"可选分组字段（来自 {source_name}）：")
+        for field in gc_fields:
+            values = field.get("values") or {}
+            shown = "、".join(
+                f"{name} {count}" for name, count in list(values.items())[:10]
+            )
+            mark = "（当前使用）" if field.get("field") == gc.get("selected_field") else ""
+            lines.append(f"- {field.get('field')}{mark}：{shown}")
+        lines.append(
+            "如需更换分组字段，直接说明字段名（例如“用 sex 分组”），"
+            "或继续确认默认字段。"
+        )
     adaptation = proposal.get("adaptation") or []
     if adaptation:
         lines.append("输入适配（原文件保持不变，将使用规范化副本）：")
+        seen_details: set[str] = set()
         for rec in adaptation:
             labels = "、".join(
                 _ADAPT_OP_LABELS.get(op.get("op"), str(op.get("op")))
@@ -437,6 +468,10 @@ def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> 
                 f"- {rec['input']}: {Path(rec['source']).name} → "
                 f"{Path(rec['output']).name}（{labels}）"
             )
+            for detail in rec.get("details") or []:
+                if detail and detail not in seen_details:
+                    lines.append(f"  · {detail}")
+                    seen_details.add(detail)
     lines.append("确认无误请回复“确认/运行”，或点击确认按钮。")
     return "\n".join(lines)
 
@@ -453,6 +488,7 @@ _ADAPT_OP_LABELS = {
     "filter_rows": "过滤行",
     "dedupe_first_column_sum": "合并重复基因",
     "melt_group_indicator": "宽表转长表",
+    "transcode_text": "转码 UTF-8",
 }
 
 
@@ -566,6 +602,69 @@ def _adapt_inputs_if_needed(
     return readiness_after, records, None
 
 
+def _field_norm(text: str) -> str:
+    return re.sub(r"[^0-9a-z一-鿿]+", "", (text or "").strip().lower())
+
+
+def _proposal_group_candidates(
+    contract: SkillContract,
+    readiness,
+    proposal: dict[str, Any],
+    adaptation: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Describe available grouping fields for colData-like sample metadata."""
+    source: str | None = None
+    selected_field: str | None = None
+    if contract.name == "metadata_group_table":
+        source = readiness.inputs.get("metadata")
+        selected_field = readiness.params.get("group_field")
+    elif "group" in contract.inputs:
+        source = readiness.inputs.get("group")
+        if adaptation:
+            rec = next(
+                (r for r in adaptation if r.get("input") == "group"), None
+            )
+            if rec is not None:
+                source = rec.get("source") or source
+                for op in rec.get("ops") or []:
+                    if op.get("op") == "select_columns":
+                        cols = (op.get("params") or {}).get("columns") or []
+                        if len(cols) >= 2:
+                            selected_field = str(cols[1])
+                    elif op.get("op") == "rename_columns" and selected_field is None:
+                        mapping = (op.get("params") or {}).get("mapping") or {}
+                        for old_name, new_name in mapping.items():
+                            if new_name == "group":
+                                selected_field = str(old_name)
+                                break
+    if not source:
+        return None
+    fields = describe_group_candidates(source)
+    if not fields:
+        return None
+    # For an ordinary two-column sample/group table, the contrast question
+    # already lists the groups; only surface the extra panel when there are
+    # multiple grouping fields or when the skill is metadata_group_table.
+    if contract.name != "metadata_group_table" and len(fields) <= 1:
+        return None
+    if selected_field:
+        norm_sel = _field_norm(selected_field)
+        for field in fields:
+            if _field_norm(field["field"]) == norm_sel:
+                selected_field = field["field"]
+                break
+    elif contract.name == "metadata_group_table":
+        default = next(
+            (f for f in fields if f.get("is_group_like")), fields[0]
+        )
+        selected_field = default["field"]
+    return {
+        "source": Path(source).name,
+        "fields": fields[:8],
+        "selected_field": selected_field,
+    }
+
+
 def _proposal_from_context(
     db: Session,
     *,
@@ -606,8 +705,14 @@ def _proposal_from_context(
             contract, readiness.inputs, readiness.params
         )
     proposal = build_proposal(contract, readiness) if (readiness.ready and blocked_question is None) else None
-    if proposal is not None and adaptation:
-        proposal["adaptation"] = adaptation
+    if proposal is not None:
+        if adaptation:
+            proposal["adaptation"] = adaptation
+        candidates = _proposal_group_candidates(
+            contract, readiness, proposal, adaptation
+        )
+        if candidates:
+            proposal["group_candidates"] = candidates
     return readiness, proposal, blocked_question
 
 
@@ -688,7 +793,7 @@ def _resolve_input_patch_value(
             candidate = Path(found["path"])
         elif project.data_root:
             candidate = Path(project.data_root) / value
-    if not candidate.is_file():
+    if not (candidate.is_file() or candidate.is_dir()):
         return None, f"input path not found: {value!r}"
     return str(candidate.resolve()), None
 
@@ -809,7 +914,10 @@ def _inherit_project_context(
                     resolved_path = str(Path(artifact.path).resolve())
             else:
                 candidate = Path(mem_value)
-                if candidate.is_file() and path_is_allowed(candidate, roots):
+                if (
+                    path_matches_input_spec(spec, candidate)
+                    and path_is_allowed(candidate, roots)
+                ):
                     resolved_path = str(candidate.resolve())
             if resolved_path is not None:
                 upsert_field(
@@ -845,11 +953,63 @@ def _inherit_project_context(
             )
             notes.append(f"using latest artifact {key} from previous task")
             continue
-        # c) deterministic discovery from the project data directory
+        # c) directory/path inputs can bind directly to the confirmed data root
+        # when it is a folder of per-sample expression files.
+        if spec.kind in ("directory", "path") and project.data_root:
+            root_candidate = Path(project.data_root)
+            if (
+                root_candidate.is_dir()
+                and path_matches_input_spec(spec, root_candidate)
+                and path_is_allowed(root_candidate, roots)
+            ):
+                profile = profile_input(root_candidate, spec)
+                observed = profile.get("observed") or {}
+                # A single matrix file is matched as a file in step (d); only
+                # auto-bind the directory itself when it holds multiple files
+                # (per-sample layout) or the skill explicitly needs a directory.
+                if (
+                    spec.kind == "directory"
+                    and profile.get("status") != "blocked"
+                ) or (
+                    spec.kind == "path"
+                    and profile.get("status") != "blocked"
+                    and observed.get("kind") == "directory"
+                    and int(observed.get("n_files", 0) or 0) >= 2
+                ):
+                    upsert_field(
+                        db,
+                        task_id=task.id,
+                        key=key,
+                        value=str(root_candidate.resolve()),
+                        status="user_confirmed",
+                        source="discovery",
+                        evidence=f"project data_root {root_candidate.name}",
+                        is_required=key in required,
+                    )
+                    notes.append(
+                        f"auto-discovered input {key}: project data_root "
+                        f"({root_candidate.name})"
+                    )
+                    continue
+        # d) deterministic discovery from the project data directory
         if files:
-            candidate_files = files
+            assigned_paths: set[str] = set()
+            for other_key, other_row in ctx_map.items():
+                if other_key == key or other_row is None:
+                    continue
+                other_value = (other_row.value_json or {}).get("value")
+                if isinstance(other_value, str) and other_value:
+                    try:
+                        assigned_paths.add(str(Path(other_value).resolve()))
+                    except OSError:
+                        pass
+            candidate_files = [
+                f
+                for f in files
+                if str(Path(f["path"]).resolve()) not in assigned_paths
+            ]
             if not spec.required and key == "gene_sets":
-                candidate_files = [f for f in files if f["suffix"] == ".gmt"]
+                candidate_files = [f for f in candidate_files if f["suffix"] == ".gmt"]
             matched = match_inputs_from_files(
                 contract, candidate_files, key=key
             )
@@ -869,6 +1029,7 @@ def _inherit_project_context(
                     f"auto-discovered input {key}: "
                     f"{(found['rel_path'] if found else matched[key])}"
                 )
+                continue
 
     # params from project memory (only valid against this contract)
     ctx_map = get_context_map(db, task.id)
@@ -962,8 +1123,15 @@ def _record_expression_suggestion(
     return value
 
 
-def _matrix_looks_non_count(path: Path, max_rows: int = 50, max_samples: int = 30) -> bool:
-    """Sample a few expression-matrix rows and report non-integer values."""
+def _infer_expression_type_from_matrix(
+    path: Path, max_rows: int = 50, max_samples: int = 30
+) -> str | None:
+    """Classify sampled matrix values as counts, logcpm or other.
+
+    Returns None when the file cannot be sampled or contains non-numeric cells.
+    Negative values or non-integer values in a small log-like range (<= 30)
+    indicate an already log2-scale matrix (e.g. batch_correction output).
+    """
     try:
         if path.name.lower().endswith(".gz"):
             import gzip
@@ -975,7 +1143,11 @@ def _matrix_looks_non_count(path: Path, max_rows: int = 50, max_samples: int = 3
             reader = csv.reader(fh)
             header = next(reader, None)
             if not header or len(header) < 2:
-                return False
+                return None
+            saw_value = False
+            non_integer = False
+            saw_negative = False
+            max_value = float("-inf")
             for row_idx, row in enumerate(reader):
                 if row_idx >= max_rows:
                     break
@@ -986,12 +1158,30 @@ def _matrix_looks_non_count(path: Path, max_rows: int = 50, max_samples: int = 3
                     try:
                         value = float(text)
                     except ValueError:
-                        return False
+                        return None
+                    saw_value = True
+                    if not math.isfinite(value):
+                        continue
+                    max_value = max(max_value, value)
+                    if value < 0:
+                        saw_negative = True
                     if abs(value - round(value)) > 1e-9:
-                        return True
-            return False
+                        non_integer = True
+            if not saw_value:
+                return None
+            if not non_integer and not saw_negative:
+                return "counts"
+            if saw_negative or max_value <= 30:
+                return "logcpm"
+            return "other"
     except OSError:
-        return False
+        return None
+
+
+def _matrix_looks_non_count(path: Path, max_rows: int = 50, max_samples: int = 30) -> bool:
+    """Sample a few expression-matrix rows and report non-count values."""
+    inferred = _infer_expression_type_from_matrix(path, max_rows, max_samples)
+    return inferred is not None and inferred != "counts"
 
 
 def _maybe_infer_expression_type(
@@ -1026,22 +1216,24 @@ def _maybe_infer_expression_type(
         return
     if row is not None and row.source == "data_inspection" and row.status == "agent_inferred":
         return
-    if not _matrix_looks_non_count(Path(value)):
+    inferred_type = _infer_expression_type_from_matrix(Path(value))
+    if inferred_type is None or inferred_type == "counts":
         return
     upsert_field(
         db,
         task_id=task.id,
         key="expression_type",
-        value="other",
+        value=inferred_type,
         status="agent_inferred",
         source="data_inspection",
         evidence=(
-            f"sampled values in {Path(value).name} are not non-negative integer counts"
+            f"sampled values in {Path(value).name} are not non-negative integer counts "
+            f"(inferred {inferred_type})"
         ),
         is_required="expression_type" in set(required_keys(contract)),
     )
     note_text = (
-        "inferred expression_type=other from sampled expression values "
+        f"inferred expression_type={inferred_type} from sampled expression values "
         "(confirm in proposal)"
     )
     if note_text not in notes:
@@ -1067,6 +1259,29 @@ def _resolve_handoff_input_path(
         if path.is_file():
             return str(path), f"upstream output {source_artifact}"
         upstream = None
+
+    # Multiple-output directories are registered as ``<artifact>:<file_name>``.
+    # A downstream input that expects a path/directory can consume the parent
+    # directory (e.g. tcga_download expression_files -> expression_import source).
+    spec = target_contract.inputs.get(target_key)
+    if upstream is None and spec is not None and spec.kind in ("directory", "path"):
+        prefix = f"{source_artifact}:"
+        matching = [
+            item for name, item in artifact_map.items()
+            if str(name).startswith(prefix)
+        ]
+        if matching:
+            dirs = {
+                (outcome_workspace / item.path).resolve().parent
+                for item in matching
+            }
+            if len(dirs) == 1:
+                directory = next(iter(dirs))
+                if directory.is_dir():
+                    return str(directory), (
+                        f"upstream output {source_artifact} "
+                        f"({len(matching)} files)"
+                    )
 
     # Fall back to compatible project artifacts or discovered files (e.g. a
     # downloaded GEO supplementary counts file or a data_root counts matrix).
@@ -1164,9 +1379,14 @@ def _prepare_skill_handoffs(
     roots = combined_roots(project.data_root, settings.allowed_root_list())
     summary = outcome.summary or {}
 
+    def _artifact_present(name: str) -> bool:
+        return name in artifact_map or any(
+            str(key).startswith(f"{name}:") for key in artifact_map
+        )
+
     for handoff in source_contract.handoff:
         if handoff.when_outputs and not all(
-            name in artifact_map for name in handoff.when_outputs
+            _artifact_present(name) for name in handoff.when_outputs
         ):
             continue
         if handoff.skill not in registry:
@@ -1575,7 +1795,7 @@ def _fill_missing_inputs_with_llm(
         present = (
             row is not None
             and isinstance(value, str)
-            and Path(value).is_file()
+            and path_matches_input_spec(spec, value)
             and (path_is_allowed(value, roots) or value in trusted)
         )
         if not present:
@@ -1661,7 +1881,7 @@ def _resume_task_after_data_root(
             row is not None
             and row.status in ("file_verified", "user_confirmed")
             and isinstance(value, str)
-            and Path(value).is_file()
+            and path_matches_input_spec(contract.inputs[key], value)
             and path_is_allowed(value, roots)
         )
         if valid:
@@ -1978,7 +2198,19 @@ def handle_project_chat(
         raise ValueError(f"invalid action {action!r}")
 
     registry = discover(settings.skills_dir)
-    roots = combined_roots(project.data_root, settings.allowed_root_list())
+    if explicit_skill is not None and explicit_skill not in registry:
+        raise ValueError(
+            f"未知技能 {explicit_skill!r}；可用技能：{', '.join(registry.names())}"
+        )
+    extra_roots = list(settings.allowed_root_list())
+    if attachments:
+        # Explicitly attached files are authorized for this turn even when the
+        # project has no confirmed data directory (CLI ``--attach`` workflow).
+        for raw in attachments.values():
+            candidate = Path(raw).expanduser()
+            if candidate.is_file():
+                extra_roots.append(str(candidate.resolve()))
+    roots = combined_roots(project.data_root, extra_roots)
     files = discover_project_files(db, project, roots)
     artifacts = artifact_catalog(db, project.id)
     files = _augment_files_with_artifacts(files, artifacts)
@@ -2009,12 +2241,17 @@ def handle_project_chat(
 
     if cancel_requested:
         _cancel_pending(db, project.id, pending)
+        cancel_text = (
+            "已取消待确认的分析方案。"
+            if pending is not None
+            else "当前没有待确认的分析方案。"
+        )
         assistant = add_project_message(
             db,
             project_id=project.id,
             role="agent",
             message_type="text",
-            content="已取消待确认的分析方案。",
+            content=cancel_text,
             payload={"intent": "cancel"},
         )
         db.commit()
@@ -2370,7 +2607,10 @@ def handle_project_chat(
                 context=list_project_context(db, project.id),
                 degraded=False,
             )
-        # Allow "yes" to confirm the first inferred required field.
+        # Allow "yes" to confirm the first inferred required field, but never
+        # execute directly: after confirming the field the user must still see
+        # and approve the full proposal (inputs, params, defaults, adaptation).
+        confirmed_inferred_key: str | None = None
         if (
             not readiness.ready
             and action == "message"
@@ -2392,6 +2632,7 @@ def handle_project_chat(
                 evidence="user confirmed in interview",
                 is_required=key in required,
             )
+            confirmed_inferred_key = key
             ctx_map = get_context_map(db, task.id)
             readiness = compute_readiness(
                 contract, ctx_map, roots, trusted_paths=trusted
@@ -2423,6 +2664,123 @@ def handle_project_chat(
                 context=list_project_context(db, project.id),
                 degraded=False,
             )
+        blocked_question = validate_contrast_against_group(
+            contract, readiness.inputs, readiness.params
+        )
+        if blocked_question:
+            task.state = "interview"
+            assistant = add_project_message(
+                db,
+                project_id=project.id,
+                task_id=task.id,
+                role="agent",
+                message_type="question",
+                content=blocked_question,
+                payload={"missing_fields": [], "adaptation_blocked": True},
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id,
+                state=task.state,
+                intent="confirm",
+                action=action,
+                skill=contract.name,
+                task_id=task.id,
+                assistant=assistant,
+                missing_fields=[],
+                question=blocked_question,
+                context=list_project_context(db, project.id),
+                degraded=False,
+            )
+        if confirmed_inferred_key is not None and readiness.ready:
+            turn_notes: list[str] = [
+                f"confirmed inferred {confirmed_inferred_key}="
+                f"{readiness.params.get(confirmed_inferred_key)}"
+            ]
+            confirm_provider = (
+                None
+                if llm is None or isinstance(llm, DisabledProvider)
+                else llm
+            )
+            readiness, proposal, adaptation_blocked = _proposal_from_context(
+                db,
+                project=project,
+                task=task,
+                contract=contract,
+                ctx_map=get_context_map(db, task.id),
+                roots=roots,
+                trusted=trusted,
+                settings=settings,
+                notes=turn_notes,
+                provider=confirm_provider,
+            )
+            if adaptation_blocked:
+                task.state = "interview"
+                assistant = add_project_message(
+                    db,
+                    project_id=project.id,
+                    task_id=task.id,
+                    role="agent",
+                    message_type="question",
+                    content=adaptation_blocked,
+                    payload={"missing_fields": [], "adaptation_blocked": True},
+                )
+                db.commit()
+                return ProjectChatResult(
+                    project_id=project.id,
+                    state=task.state,
+                    intent="modify_analysis",
+                    action=action,
+                    skill=contract.name,
+                    task_id=task.id,
+                    assistant=assistant,
+                    missing_fields=[],
+                    question=adaptation_blocked,
+                    context=list_project_context(db, project.id),
+                    degraded=False,
+                    note=_join_notes(*turn_notes),
+                )
+            if readiness.ready and proposal is not None:
+                task.state = "awaiting_execution_approval"
+                upsert_project_field(
+                    db,
+                    project_id=project.id,
+                    key="pending_task_id",
+                    value=task.id,
+                    status="user_confirmed",
+                    source="agent",
+                )
+                upsert_project_field(
+                    db,
+                    project_id=project.id,
+                    key="pending_skill",
+                    value=contract.name,
+                    status="user_confirmed",
+                    source="agent",
+                )
+                assistant = add_project_message(
+                    db,
+                    project_id=project.id,
+                    task_id=task.id,
+                    role="agent",
+                    message_type="approval_request",
+                    content=_proposal_text(proposal, contract.description),
+                    payload={"proposal": proposal},
+                )
+                db.commit()
+                return ProjectChatResult(
+                    project_id=project.id,
+                    state=task.state,
+                    intent="modify_analysis",
+                    action=action,
+                    skill=contract.name,
+                    task_id=task.id,
+                    assistant=assistant,
+                    proposal=proposal,
+                    context=list_project_context(db, project.id),
+                    degraded=False,
+                    note=_join_notes(*turn_notes),
+                )
         return _execute_task(
             db,
             project=project,
@@ -2470,7 +2828,8 @@ def handle_project_chat(
         if (
             not attachments
             and extraction.skill is None
-            and extraction.intent != "cancel"
+            and extraction.intent not in ("cancel", "question")
+            and not (extraction.answer or "").strip()
         ):
             rule_extraction = rule_project_extraction(
                 content,
@@ -2611,7 +2970,7 @@ def handle_project_chat(
     except PathNotAllowedError:
         raise
     for key, path in attachment_paths.items():
-        if not path.is_file():
+        if not path_matches_input_spec(contract.inputs[key], path):
             raise ValueError(f"attachment {key!r} not found: {path}")
 
     # Reuse pending task only when continuing with the same skill.

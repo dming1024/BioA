@@ -64,7 +64,9 @@ def ensure_allowed_files(
         path = Path(raw).resolve()
         if not path_is_allowed(path, roots):
             raise PathNotAllowedError(
-                f"input {key!r} is outside allowed data roots: {path}"
+                f"input {key!r} is outside allowed data roots: {path}; "
+                f"请将文件放入项目数据目录（允许的根目录：{', '.join(roots)}），"
+                "或先在对话中确认包含该文件的数据目录。"
             )
         resolved[key] = path
     return resolved

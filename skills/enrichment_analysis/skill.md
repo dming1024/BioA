@@ -108,6 +108,7 @@ outputs:
 - 如果用户尚未做差异分析，应先引导完成 `differential_expression`，除非用户提供了现成的 DE 表。
 
 ## 必须澄清的问题
+- `gene_sets` / 通路库：用户明确要求 KEGG / Reactome / Hallmark / MSigDB 等内置没有的数据库时，必须说明内置仅支持离线 GO（BP/CC/MF）或用户提供的 GMT，并请用户提供 GMT 或确认改用 GO；不要不说明就用 GO 结果替代 KEGG。
 
 - `de_result`：可以是上游 `de_result` artifact；若用户提供自有文件路径，需确认路径合法。
 - `gene_sets`：用户提供 GMT 文件时使用；未提供时按 `gene_set_collection=auto`

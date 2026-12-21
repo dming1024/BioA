@@ -166,8 +166,12 @@ run_de <- function(inputs, params, output_dir) {
 
   min_count <- as.numeric(params$min_count)[1]
   min_n <- min(table(groups))
+  is_log_scale <- expression_type %in% c("logcpm", "log2cpm", "log2-cpm")
   if (is_counts) {
     keep <- rowSums(counts >= min_count, na.rm = TRUE) >= max(1L, min_n)
+  } else if (is_log_scale) {
+    storage.mode(counts) <- "double"
+    keep <- rowSums(is.finite(counts), na.rm = TRUE) == ncol(counts)
   } else {
     storage.mode(counts) <- "double"
     keep <- rowSums(counts > 0, na.rm = TRUE) >= max(1L, min_n)
@@ -186,7 +190,7 @@ run_de <- function(inputs, params, output_dir) {
 
   if (!is_counts) {
     if (!requireNamespace("limma", quietly = TRUE)) stop("package 'limma' is not installed")
-    x <- log2(counts_f + 1)
+    x <- if (is_log_scale) counts_f else log2(counts_f + 1)
     design <- stats::model.matrix(~ 0 + groups)
     colnames(design) <- make.names(levels(groups))
     fit <- limma::lmFit(x, design)

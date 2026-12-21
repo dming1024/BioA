@@ -24,7 +24,7 @@ BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚�
 | 网页/HTTP | FastAPI + React/Vite | 已移除，无 Web 依赖 |
 | 配置前缀 | `RDA_` | `BIOA_`（相对路径固定在 BioA 根目录，不依赖启动目录） |
 | 运行依赖 | FastAPI / Uvicorn / SQLAlchemy / React | SQLAlchemy + Textual + Rich（无 FastAPI） |
-| 分析能力 | 7 个内置技能、输入自适配、上下文继承、LLM 工具调用/规则降级 | 保留并新增 `geo_download`、`metadata_group_table`（共 9 个） |
+| 分析能力 | 7 个内置技能、输入自适配、上下文继承、LLM 工具调用/规则降级 | 保留并新增 `geo_download`、`metadata_group_table`、`expression_import`、`tcga_download`、`deg_heatmap`、`normalize_expression`、`batch_correction`、`gene_id_convert`（共 15 个） |
 | 终端界面 | 简单 `input()` REPL | Textual 全屏 TUI + 经典 REPL 回退 |
 
 ---
@@ -248,15 +248,24 @@ BioA --doctor
 | `explore_data` | 质控与探索（PCA、样本 QC） | `counts`, `group` | `sample_qc`, `qc_summary`, `pca` |
 | `differential_expression` | 差异表达（edgeR / limma / DESeq2） | `counts`, `group`；参数 `contrast` | `de_result`, `de_summary`, `volcano` |
 | `visualize_de` | 差异结果可视化（top 基因条形图） | `de_result`（可继承上游） | `top_genes`, `viz_summary`, `top_genes_bar` |
+| `deg_heatmap` | 差异基因聚类热图（log2-CPM / z-score，按分组注释） | `counts`, `group`, `de_result` | `deg_genes`, `deg_heatmap_summary`, `deg_heatmap` |
+| `normalize_expression` | 标准化表达矩阵（TMM/CPM log2-CPM，或带基因长度的 TPM）与 PCA | `counts`，可选 `group`、`gene_lengths` | `normalized_matrix`, `normalize_summary`, `normalized_pca` |
+| `batch_correction` | 去除批次效应（limma removeBatchEffect，保留生物学分组） | `counts`, `metadata`（含 batch 列） | `corrected_matrix`, `batch_summary`, `pca_before_after` |
+| `gene_id_convert` | 基因 ID 转换（Ensembl/Symbol/Entrez/RefSeq/UniProt，离线 org.Hs.eg.db） | `gene_table` | `converted_table`, `conversion_summary` |
 | `enrichment_analysis` | 过表达富集 ORA（GMT / 离线 GO） | `de_result`, 可选 `gene_sets` | `enrichment_result`, `enrichment_summary`, `enrichment_plot` |
 | `gsea_prerank` | 预排序 GSEA（fgsea） | `de_result`, 可选 `gene_sets` | `gsea_result`, `gsea_summary`, `gsea_plot` |
 | `sample_clustering` | 样本聚类与相关性热图 | `counts`, `group` | `sample_correlation`, `sample_clusters`, `clustering_summary`, `correlation_heatmap` |
 | `geo_download` | 按 GSE 编号从 NCBI GEO 下载数据 | 无；参数 `accession`（如 `GSE10072`） | `series_matrix`, 可选 `supplementary`（多文件）, `soft_metadata`, `download_manifest` |
 | `geo_series_matrix_extract` | GEO 数据预处理（元数据/表达矩阵/分组表） | `series_matrix`，可选 `counts`、`annotation`；参数 `group_field`、`sample_id_source`、`expression_source`、`duplicate_gene_policy` | `counts`（可选）, `sample_metadata`, `characteristics_fields`, 可选 `group`, `extract_summary` |
-| `metadata_group_table` | 任意样本元数据表 → 对齐 counts 的 `sample,group` 表 | `metadata`，可选 `counts`；参数 `group_field`、`sample_column` | `group`, `group_summary` |
+| `metadata_group_table` | 任意样本元数据表 → 对齐 counts 的 `sample,group` 表（含 TCGA barcode 缩写对齐） | `metadata`，可选 `counts`；参数 `group_field`、`sample_column` | `group`, `group_summary` |
+| `expression_import` | 异构表达数据导入（TCGA/宽矩阵/逐样本文件目录 → 标准矩阵 + 分组表） | `source`（矩阵文件或逐样本文件目录），可选 `metadata`；参数 `group_from`、`group_field`、`gene_column`、`value_column`、`fill_missing` 等 | `counts`, 可选 `group`, `sample_metadata`, `import_summary` |
+| `tcga_download` | 按 TCGA 项目从 GDC API 下载开放表达定量文件（默认 STAR - Counts） | 无；参数 `project`（如 `TCGA-LUAD`）、`workflow`、`sample_types`、`max_files`、`max_total_mb`、`base_url` | `expression_files`（逐样本 TSV）, `sample_metadata`, `download_manifest` |
 
 - 输入体检与自适配：`format: profile:*` 声明会在执行前校验方向/转置、分隔符、列名、
   样本对齐、重复/空值等；可修复时生成规范化副本（原文件只读）并记录来源。
+  宽矩阵中的非表达注释列（`gene_name` / `gene_type` / `Entrez_Gene_Id` 等）会被自动识别并
+  剔除；TCGA barcode 的 12/15/16 位缩写会做唯一化别名对齐；输入声明 `type: path` 时
+  可直接接受目录（例如逐样本表达文件目录）。
 - 连续分析：同一项目内自动继承已确认输入、参数与最新上游产物（如 `de_result`），
   支持“把差异结果画图”“对结果做富集”。
 - 通用 handoff：`skill.md` 可声明 `handoff`（目标技能、所需产物与输入映射），上游执行成功后
@@ -294,6 +303,64 @@ BioA --doctor
   （忽略空白/大小写差异）；对比参数 `contrast` 支持含空格的组名（空格与下划线等价）。
 - 真实 NCBI 下载较慢时依赖网络；技能超时为 1800 秒（`timeout_hint`）。
 
+### 异构表达数据导入（`expression_import`）
+
+```text
+❯ 导入 TCGA 表达矩阵并做差异分析
+  → expression_import：自动识别 TCGA barcode（Tumor/Normal）、剔除 gene_name/gene_type
+    注释列与非计数提示；通过 handoff 续接 differential_expression
+❯ 合并样本表达文件并做差异分析
+  → expression_import（source=项目数据目录）：合并目录中每个样本一个的表达文件，
+    按子目录/文件名前缀（或 metadata）生成分组表，再续接差异分析
+```
+
+- `source`：既可以是单个宽矩阵文件，也可以是逐样本表达文件目录（CSV/TSV/TXT/
+  `.counts`/`.star_counts` 及其 `.gz`，支持无表头 HTSeq counts 与带 `N_*` 汇总行的
+  GDC STAR counts；多数值列时自动选择 `unstranded`/`expected_count`/`count`/`value`
+  或由 `value_column` 指定；目录中的样本注释表会被跳过并记入 warnings）。
+- 宽矩阵：支持标准方向与转置方向（`sample` 列名但行为基因的 Xena 风格也能正确识别），
+  自动丢弃非数值/已知注释列，空/`NA` 基因 ID 丢弃、重复基因默认按行求和。
+- 分组来源 `group_from`：`metadata`（临床/样本表，支持 TCGA patient/sample 缩写对齐）、
+  `barcode`（TCGA 01–09 → Tumor、10–14 → Normal、20+ → Control）、`directory`（父子目录名）、
+  `filename`（文件名前缀/去序号）、`group_regex` 或 `none`。
+- 逐样本合并缺失基因默认 `fill_missing=zero`（摘要记录填充数量），也可用
+  `intersection` 只保留所有文件共有基因或 `error` 报错。
+- 产物：`counts`（`expression_matrix.csv`）、可选 `group`（`group_table.csv`）、
+  `sample_metadata.csv` 与 `import_summary.json`；非计数表达值会记入摘要，下游差异分析
+  自动建议 `expression_type=other`（limma-trend，exploratory）。
+
+### TCGA 数据下载（`tcga_download`）
+
+```text
+❯ 下载 TCGA-LUAD 的表达数据
+  → tcga_download：查询 GDC 开放访问的 Gene Expression Quantification
+    （STAR - Counts），按 TCGA barcode 保存为逐样本 TSV，记录 MD5 与样本元数据
+❯ 确认
+  → 通过 handoff 续接 expression_import：合并为表达矩阵并按 TCGA barcode
+    生成 Tumor / Normal 分组表
+❯ 比较 Tumor 和 Normal 做差异分析
+  → differential_expression 续接分析
+```
+
+- 必填参数 `project`：TCGA 项目 ID（`TCGA-` + 癌种缩写，如 `TCGA-LUAD`、`TCGA-BRCA`）。
+  规则模式可从自然语言中自动识别。
+- `workflow`：默认 `STAR - Counts`；也支持 `HTSeq - Counts`、`HTSeq - FPKM`、
+  `HTSeq - FPKM-UQ`（取决于 GDC 中该项目是否有对应流程文件）。
+- `sample_types`：可选，逗号分隔的 GDC 样本类型过滤，例如
+  `Primary Tumor,Solid Tissue Normal`；自然语言“只要肿瘤样本 / 只要正常样本”也会识别。
+- `max_files`（默认 `0` 全部）、`max_file_mb`（默认 500）、`max_total_mb`（默认 `0`
+  不限制）用于控制下载规模。注意 TCGA 全项目常有数百个样本、总量可达数 GB
+  （例如 TCGA-LUAD 的 STAR - Counts 约 601 个文件、每个约 4 MB），建议先设置
+  `max_files` 试用。
+- 产出 `expression_files/`（文件名即 TCGA sample barcode，含 `.tsv`/.tsv.gz`）、
+  `sample_metadata.csv` 与 `download_manifest.json`（过滤条件、文件数、MD5 校验、
+  跳过/失败原因与警告）。
+- 仅下载开放访问（`access=open`）的表达定量文件，不下载 controlled-access
+  BAM/FASTQ 或原始测序数据；需要访问 `https://api.gdc.cancer.gov`，`base_url`
+  可切换到镜像或本地测试服务。
+- 下载完成后 handoff 自动准备 `expression_import` 任务；继续确认即可合并矩阵并进入
+  差异分析。
+
 ### 添加自定义技能
 
 ```text
@@ -327,7 +394,7 @@ BioA/
 │       ├── theme.tcss      # 主题样式
 │       ├── render.py       # Rich 渲染（欢迎页、表格、帮助、状态）
 │       └── classic.py      # 经典 REPL 与单次输出
-├── skills/                 # 9 个内置技能
+├── skills/                 # 15 个内置技能
 ├── tests/                  # 单元 / 集成 / TUI Pilot 测试
 ├── data/                   # 运行时生成（gitignored）
 │   ├── bioa.db             # 项目、消息、上下文、任务、产物、血缘
@@ -355,6 +422,10 @@ cd /root/r_agent/BioA
 测试覆盖：
 
 - 原有的技能契约、执行器、输入体检/适配、Agent 规则/访谈/LLM 规划、7 个既有技能 R 端到端；
+- 表达数据泛化回归：TCGA 注释列/转置/Xena 表头与 barcode 分组、逐样本混合格式目录
+  （TSV/GZ、无表头 HTSeq、GDC STAR counts）与输入适配、服务层 handoff 端到端；
+- `tcga_download` 本地 GDC API 夹具测试（过滤、分页/清单、MD5、样本类型与大小上限、
+  下载→`expression_import`→差异化分析 handoff 链路），并用真实 GDC TCGA-LUAD 单文件验证；
 - `geo_download` 本地 HTTP 夹具测试（processed/all/raw/none、pattern、大小上限、多平台矩阵、
   下载→拆分链路、对话服务流），并已用真实 NCBI GSE50 验证；
 - 服务层持续分析全流程（质控 → DE → 富集 → 问答 → 修改参数重跑）；

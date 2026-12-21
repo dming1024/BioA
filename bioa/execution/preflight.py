@@ -10,6 +10,7 @@ and either ``ok``, an actionable ``adaptable`` plan (see ``adapters.py``), or a
 
 from __future__ import annotations
 
+import csv
 import gzip
 import json
 import re
@@ -19,7 +20,10 @@ from typing import Any
 
 from bioa.execution.adapters import (
     AdapterError,
+    detect_delimiter,
+    detect_text_encoding,
     execute_adaptation,
+    open_text,
     read_first_column_values,
     read_table,
     read_table_sample,
@@ -36,11 +40,33 @@ _SAMPLE_HEADER_NAMES = {"", "sample", "samples", "sampleid", "samplename", "samp
 _SAMPLE_COL_ALIASES = {
     "sample", "sampleid", "samplename", "samplenumber", "id", "name", "gsm",
     "run", "runaccession", "样本", "样本id", "样本名", "样本编号",
+    "samplebarcode", "bcrpatientbarcode", "bcrpatbarcode", "submitterid",
+    "caseid", "patient", "patientid", "barcode", "aliquot", "tcgasampleid",
+    "tcgasamplebarcode", "entityid", "title",
 }
 _GROUP_COL_ALIASES = {
     "group", "condition", "treatment", "class", "status", "type", "label",
     "phenotype", "groupname", "分组", "组别", "处理", "类别", "条件",
+    "sampletype", "tissue", "cohort", "arm", "category", "subtype",
+    "diseasetype", "stage", "grade", "grouping",
 }
+# Columns commonly found next to the gene-id column in public expression
+# matrices (TCGA/GDC/GTEx/Xena exports).  They are annotation, not samples.
+_ANNOTATION_HEADER_NAMES = {
+    "genename", "genetype", "genebiotype", "geneannotation", "description",
+    "entrezgeneid", "entrezid", "entrez", "symbol", "genesymbol",
+    "hgncsymbol", "ensemblgeneid", "ensemblid", "chromosome", "chr",
+    "start", "end", "strand", "length", "refseq", "transcriptid",
+    "proteinid", "uniprotswissprot", "uniprot", "cytoband", "biotype",
+}
+_TCGA_SAMPLE_RE = re.compile(
+    r"^TCGA-[A-Za-z0-9]{2}-[A-Za-z0-9]{4}(?:-[A-Za-z0-9]{2,4}){0,2}$", re.IGNORECASE
+)
+_SAMPLE_ID_RE = re.compile(
+    r"^(?:GSM\d+|(?:SR|ER|DR)[RXS]?\d+|S(?:RX|RR|RS)\d+|SAM[A-Z]?\d+"
+    r"|sample[_-]?\d+|S\d+|case[_-]?\d+)$",
+    re.IGNORECASE,
+)
 _DE_ALIASES: dict[str, set[str]] = {
     "gene": {
         "gene", "genes", "geneid", "genesymbol", "symbol", "feature",
@@ -128,11 +154,7 @@ def _looks_like_series_matrix(path: str | Path) -> bool:
     """Detect GEO series_matrix text (metadata lines starting with !Series_/!Sample_)."""
     p = Path(path)
     try:
-        if p.name.lower().endswith(".gz"):
-            fh = gzip.open(p, "rt", encoding="utf-8-sig", errors="replace")
-        else:
-            fh = p.open("r", encoding="utf-8-sig", errors="replace")
-        with fh:
+        with open_text(p) as fh:
             for _ in range(5):
                 line = fh.readline()
                 if not line:
@@ -167,8 +189,32 @@ def _numeric_scan(rows: list[list[str]], start_col: int) -> tuple[int, list[str]
 # --- profile: counts_matrix --------------------------------------------------
 
 
+def _looks_like_sample_id(value: str) -> bool:
+    text = (value or "").strip()
+    if not text:
+        return False
+    if _TCGA_SAMPLE_RE.match(text):
+        return True
+    return bool(_SAMPLE_ID_RE.match(text))
+
+
 def _looks_transposed(header: list[str], rows: list[list[str]]) -> bool:
+    """Infer gene-row orientation without assuming the first header name.
+
+    Public matrices sometimes label the first column ``sample`` while its rows
+    are actually genes (e.g. UCSC Xena exports).  Strong sample-ID patterns in
+    the column headers (TCGA/GSM/Run) therefore take precedence over the header
+    label heuristic.
+    """
     first = _norm(header[0]) if header else ""
+    header_ids = [c.strip() for c in header[1:]]
+    row_ids = [r[0].strip() if r else "" for r in rows]
+    header_sample_hits = sum(_looks_like_sample_id(c) for c in header_ids)
+    row_sample_hits = sum(_looks_like_sample_id(c) for c in row_ids)
+    if header_sample_hits >= 2 and header_sample_hits >= row_sample_hits:
+        return False
+    if row_sample_hits >= 2 and row_sample_hits > header_sample_hits:
+        return True
     if first in {"", "sample", "samples", "sampleid", "samplename"}:
         return True
     if first in {_norm(x) for x in _GENE_HEADER_NAMES}:
@@ -180,6 +226,221 @@ def _looks_transposed(header: list[str], rows: list[list[str]]) -> bool:
 
 def _overlap(a: list[str], b: list[str]) -> int:
     return len({_norm(x) for x in a if x and x.strip()} & {_norm(x) for x in b if x and x.strip()})
+
+
+def _scan_missing_cells(
+    path: str | Path,
+    header: list[str],
+    sample_indices: list[int] | None = None,
+) -> tuple[int, list[str]]:
+    """Stream a delimited table and count blank/NA expression cells.
+
+    ``sample_indices`` selects sample columns for standard gene×sample
+    matrices.  When ``None``, every column after the first is scanned (used
+    for transposed matrices where rows are samples and columns are genes).
+    """
+    p = Path(path)
+    missing = 0
+    examples: list[str] = []
+    try:
+        with open_text(p) as fh:
+            first_line = ""
+            for line in fh:
+                if line.strip():
+                    first_line = line
+                    break
+            if not first_line:
+                return 0, []
+            delimiter = detect_delimiter(first_line)
+            reader = csv.reader(fh, delimiter=delimiter)
+            row_no = 0
+            for row in reader:
+                if not row or all(not c.strip() for c in row):
+                    continue
+                row_no += 1
+                if sample_indices is None:
+                    sample = row[0].strip() if row else f"row{row_no}"
+                    for j in range(1, len(header)):
+                        cell = row[j] if j < len(row) else ""
+                        if _is_blank(cell):
+                            missing += 1
+                            if len(examples) < 5:
+                                examples.append(f"{sample}@{header[j]}")
+                else:
+                    gene = row[0].strip() if row else f"row{row_no}"
+                    for j in sample_indices:
+                        cell = row[j] if j < len(row) else ""
+                        if _is_blank(cell):
+                            missing += 1
+                            if len(examples) < 5:
+                                label = header[j] if j < len(header) else str(j)
+                                examples.append(f"{gene}@{label}")
+    except OSError:
+        return 0, []
+    return missing, examples
+
+
+def _candidate_value_counts(values: list[str]) -> dict[str, int] | None:
+    """Return value counts if a column looks like a categorical grouping field."""
+    vals = [v.strip() for v in values if v and v.strip()]
+    if not vals:
+        return None
+    counts = Counter(vals)
+    if len(counts) < 2:
+        return None
+    # Too many distinct values relative to sample count => sample/patient ID-like.
+    if len(counts) > 20 or (len(counts) >= len(vals) - 1 and len(vals) > 3):
+        return None
+    # Continuous numeric columns (e.g. age/expression) are poor grouping choices.
+    numeric = sum(1 for v in vals if _is_number(v))
+    if numeric == len(vals) and len(counts) > 5:
+        return None
+    ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return {k: int(v) for k, v in ordered}
+
+
+def describe_group_candidates(
+    metadata_path: str | Path,
+    *,
+    max_rows: int = 100000,
+    max_fields: int = 8,
+) -> list[dict[str, Any]]:
+    """List grouping columns/fields available in a colData-like sample table.
+
+    Supports direct columns (condition/sex/stage/...) and ``key: value`` cells
+    (GEO characteristics exports).  Excludes the sample-ID column, constant
+    columns, ID-like columns with too many levels and continuous numeric
+    columns.  Group-like alias columns (group/condition/treatment/...) are
+    ordered first; each entry carries its value counts.
+    """
+    try:
+        header, rows, _ = read_table_sample(metadata_path, max_rows=max_rows)
+    except (OSError, AdapterError):
+        return []
+    if not header or not rows:
+        return []
+    sample_idx = _find_alias_col(header, _SAMPLE_COL_ALIASES)
+    if sample_idx is None:
+        sample_idx = 0
+    ordered: list[tuple[int, int, dict[str, Any]]] = []
+    seen: set[str] = set()
+    order_idx = 0
+    for j, raw_name in enumerate(header):
+        if j == sample_idx:
+            continue
+        name = (raw_name or "").strip()
+        if not name:
+            continue
+        values = [
+            (row[j].strip() if j < len(row) else "") for row in rows
+        ]
+        nonempty = [v for v in values if v]
+        if not nonempty:
+            continue
+        colon_vals = [v for v in nonempty if ":" in v]
+        if len(colon_vals) >= max(1, len(nonempty) // 2):
+            keys: list[str] = []
+            for cell in colon_vals:
+                key = cell.split(":", 1)[0].strip()
+                if key and key not in keys:
+                    keys.append(key)
+            if keys and len(keys) <= 8:
+                for key in keys:
+                    extracted = [
+                        cell.split(":", 1)[1].strip()
+                        if ":" in cell and cell.split(":", 1)[0].strip() == key
+                        else ""
+                        for cell in values
+                    ]
+                    counts = _candidate_value_counts(extracted)
+                    if counts is None:
+                        continue
+                    norm_key = _norm(key)
+                    if norm_key in seen:
+                        continue
+                    seen.add(norm_key)
+                    ordered.append((
+                        0 if norm_key in {_norm(a) for a in _GROUP_COL_ALIASES} else 1,
+                        order_idx,
+                        {
+                            "field": key,
+                            "column": name,
+                            "n_distinct": len(counts),
+                            "n_samples": sum(counts.values()),
+                            "n_missing": len(rows) - sum(counts.values()),
+                            "values": counts,
+                            "is_group_like": norm_key in {
+                                _norm(a) for a in _GROUP_COL_ALIASES
+                            },
+                        },
+                    ))
+                    order_idx += 1
+                continue
+        counts = _candidate_value_counts(values)
+        if counts is None:
+            continue
+        norm_name = _norm(name)
+        if norm_name in seen:
+            continue
+        seen.add(norm_name)
+        ordered.append((
+            0 if norm_name in {_norm(a) for a in _GROUP_COL_ALIASES} else 1,
+            order_idx,
+            {
+                "field": name,
+                "column": name,
+                "n_distinct": len(counts),
+                "n_samples": sum(counts.values()),
+                "n_missing": len(rows) - sum(counts.values()),
+                "values": counts,
+                "is_group_like": norm_name in {
+                    _norm(a) for a in _GROUP_COL_ALIASES
+                },
+            },
+        ))
+        order_idx += 1
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in ordered[:max_fields]]
+
+
+def describe_group_values(
+    group_path: str | Path, *, max_rows: int = 100000
+) -> dict[str, int]:
+    """Return {group_label: n_samples} for a sample/group table, or {}."""
+    try:
+        header, rows, _ = read_table_sample(group_path, max_rows=max_rows)
+    except (OSError, AdapterError):
+        return {}
+    if not header:
+        return {}
+    group_idx = _find_alias_col(header, _GROUP_COL_ALIASES)
+    if group_idx is None:
+        if len(header) == 2:
+            group_idx = 1
+        else:
+            return {}
+    counts: Counter[str] = Counter()
+    for row in rows:
+        if group_idx < len(row):
+            value = row[group_idx].strip()
+            if value:
+                counts[value] += 1
+    return dict(counts)
+
+
+def _non_utf8_encoding_issue(path: str | Path) -> dict[str, Any] | None:
+    try:
+        encoding = detect_text_encoding(path)
+    except OSError:
+        return None
+    if encoding.lower() in ("utf-8", "utf-8-sig"):
+        return None
+    return _issue(
+        "non_utf8_encoding",
+        "adapt",
+        f"检测到文件编码为 {encoding}（非 UTF-8），将自动转码为 UTF-8 副本后再分析。",
+        encoding=encoding,
+    )
 
 
 def profile_counts_matrix(
@@ -235,18 +496,30 @@ def profile_counts_matrix(
             issues=[_issue("no_rows", "block", "counts 矩阵没有数据行。")],
         )
 
-    missing, bad = _numeric_scan(rows, start_col=1)
     issues: list[dict[str, Any]] = []
     plan: list[dict[str, Any]] = []
-
-    if bad:
-        issues.append(_issue(
-            "non_numeric_values", "block",
-            f"counts 矩阵包含非数值内容（示例：{bad}），无法自动换算。",
-            examples=bad,
-        ))
+    encoding_issue = _non_utf8_encoding_issue(path)
+    if encoding_issue is not None:
+        issues.append(encoding_issue)
+        plan.append({"op": "transcode_text", "params": {}})
 
     if transposed:
+        missing, bad = _numeric_scan(rows, start_col=1)
+        if bad:
+            issues.append(_issue(
+                "non_numeric_values", "block",
+                f"counts 矩阵包含非数值内容（示例：{bad}），无法自动换算。",
+                examples=bad,
+            ))
+        full_missing, missing_examples = _scan_missing_cells(path, header, None)
+        if full_missing:
+            issues.append(_issue(
+                "missing_expression_values", "block",
+                f"counts 矩阵包含 {full_missing} 个空值/NA（示例：{missing_examples}），"
+                "无法自动换算为数值。请补齐表达值或删除相应样本/基因后重试。",
+                examples=missing_examples,
+                n_missing=full_missing,
+            ))
         sample_raw = [r[0] if r else "" for r in rows]
         if _sampled:
             # Rows are samples in a transposed matrix; make sure the full
@@ -263,7 +536,7 @@ def profile_counts_matrix(
             "n_rows": len(rows),
             "n_cols": len(header),
             "sample_names": sample_raw,
-            "missing_cells": missing,
+            "missing_cells": full_missing,
             "truncated": False,
         }
         plan.append({"op": "transpose_table", "params": {"gene_column_name": "gene"}})
@@ -300,7 +573,80 @@ def profile_counts_matrix(
             issues=issues, plan=plan, sample_names=sample_raw,
         )
 
-    sample_raw = [c for c in header[1:]]
+    # Separate expression sample columns from leading/embedded annotation
+    # columns (gene_name, gene_type, description, Entrez ID, ...).  A column
+    # is treated as annotation noise when its header is a known annotation
+    # name or when every observed value in it is non-numeric.
+    annotation_cols: list[str] = []
+    sample_indices: list[int] = []
+    for j in range(1, len(header)):
+        col_name = header[j]
+        norm_name = _norm(col_name)
+        if norm_name in _ANNOTATION_HEADER_NAMES:
+            annotation_cols.append(col_name)
+            continue
+        observed_cells = [r[j] for r in rows if j < len(r) and not _is_blank(r[j])]
+        numeric_cells = sum(1 for cell in observed_cells if _is_number(cell))
+        if observed_cells and numeric_cells == 0 and not _looks_like_sample_id(col_name):
+            annotation_cols.append(col_name)
+            continue
+        if not _looks_like_sample_id(col_name) and observed_cells and numeric_cells < len(observed_cells) and numeric_cells <= len(observed_cells) // 10:
+            # Mostly non-numeric text column (e.g. a free-text annotation).
+            annotation_cols.append(col_name)
+            continue
+        sample_indices.append(j)
+
+    sample_raw = [header[j] for j in sample_indices]
+    if annotation_cols:
+        issues.append(_issue(
+            "annotation_columns", "adapt",
+            f"检测到非表达注释列（{annotation_cols[:5]}），将只保留基因 ID 与数值表达列。",
+            columns=annotation_cols[:20],
+        ))
+        plan.append({
+            "op": "select_columns",
+            "params": {"columns": [header[0]] + sample_raw},
+        })
+
+    if sample_indices:
+        missing = 0
+        bad: list[str] = []
+        for row in rows:
+            for j in sample_indices:
+                cell = row[j] if j < len(row) else ""
+                if _is_blank(cell):
+                    missing += 1
+                    continue
+                if not _is_number(cell) and len(bad) < 5:
+                    bad.append(cell)
+    else:
+        bad = []
+    if bad:
+        issues.append(_issue(
+            "non_numeric_values", "block",
+            f"counts 矩阵包含非数值内容（示例：{bad}），无法自动换算。",
+            examples=bad,
+        ))
+    if sample_indices:
+        full_missing, missing_examples = _scan_missing_cells(
+            path, header, sample_indices
+        )
+        if full_missing:
+            issues.append(_issue(
+                "missing_expression_values", "block",
+                f"counts 矩阵包含 {full_missing} 个空值/NA（示例：{missing_examples}），"
+                "无法自动换算为数值。请补齐表达值或删除相应基因/样本后重试。",
+                examples=missing_examples,
+                n_missing=full_missing,
+            ))
+    else:
+        full_missing = missing
+    if not sample_raw:
+        issues.append(_issue(
+            "no_sample_columns", "block",
+            "未找到数值表达样本列（除基因 ID 列外均为注释列或空列）。",
+        ))
+
     # Scan the full first column (not just the 200-row sample) so duplicate /
     # missing gene IDs later in the file are detected and adapted too.
     full_ids = read_first_column_values(path, max_rows=1_000_000)
@@ -310,10 +656,11 @@ def profile_counts_matrix(
         "orientation": "standard",
         "gene_column": header[0],
         "columns": header[:20],
+        "annotation_columns": annotation_cols,
         "n_rows": len(gene_ids),
         "n_cols": len(header),
         "sample_names": sample_raw,
-        "missing_cells": missing,
+        "missing_cells": full_missing,
         "truncated": False,
     }
     missing_gene_rows = [
@@ -479,6 +826,10 @@ def profile_sample_group_table(
         group_col = header[group_idx]
         issues: list[dict[str, Any]] = []
         plan: list[dict[str, Any]] = []
+        encoding_issue = _non_utf8_encoding_issue(path)
+        if encoding_issue is not None:
+            issues.append(encoding_issue)
+            plan.append({"op": "transcode_text", "params": {}})
         rename: dict[str, str] = {}
         if sample_col != "sample":
             rename[sample_col] = "sample"
@@ -568,6 +919,10 @@ def profile_sample_group_table(
             "op": "rename_columns",
             "params": {"mapping": {first_col: "sample", second_col: "group"}},
         }]
+        encoding_issue = _non_utf8_encoding_issue(path)
+        if encoding_issue is not None:
+            issues.append(encoding_issue)
+            plan.insert(0, {"op": "transcode_text", "params": {}})
         if any(
             (i < len(r) and r[i] != r[i].strip())
             for r in rows
@@ -729,10 +1084,7 @@ def profile_de_result_table(
 
 
 def _open_lines(path: str | Path):
-    path = Path(path)
-    if path.name.lower().endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8-sig", errors="replace")
-    return path.open("r", encoding="utf-8-sig", errors="replace")
+    return open_text(path)
 
 
 def profile_gmt(
@@ -828,12 +1180,109 @@ def profile_generic_table(
     )
 
 
+_EXPRESSION_SUFFIXES = (
+    ".csv", ".tsv", ".txt", ".tab", ".dat", ".counts",
+    ".star_counts", ".htseq",
+    ".csv.gz", ".tsv.gz", ".txt.gz", ".tab.gz", ".dat.gz", ".counts.gz",
+)
+
+
+def _is_expression_table_file(path: Path) -> bool:
+    name = path.name.lower()
+    return any(name.endswith(suffix) for suffix in _EXPRESSION_SUFFIXES)
+
+
+def profile_expression_source(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    """Profile a wide matrix file or a directory of per-sample expression files."""
+    p = Path(path)
+    if p.is_dir():
+        raw_candidates = [
+            child for child in sorted(p.rglob("*"))
+            if child.is_file()
+            and not any(part.startswith(".") for part in child.relative_to(p).parts)
+            and _is_expression_table_file(child)
+        ]
+        candidates: list[Path] = []
+        for child in raw_candidates:
+            try:
+                header, rows, _sampled = read_table_sample(child, max_rows=20)
+            except (OSError, AdapterError):
+                continue
+            if not header or len(header) < 2:
+                continue
+            has_numeric_column = False
+            for j in range(1, len(header)):
+                values = [
+                    r[j] for r in rows if j < len(r) and not _is_blank(r[j])
+                ]
+                if values and any(_is_number(v) for v in values):
+                    has_numeric_column = True
+                    break
+            if has_numeric_column:
+                candidates.append(child)
+        issues: list[dict[str, Any]] = []
+        if not candidates:
+            issues.append(_issue(
+                "no_expression_files", "block",
+                "目录中没有可导入的表达数据文件（支持 .csv/.tsv/.txt 及其 .gz）。",
+            ))
+        observed = {
+            "kind": "directory",
+            "n_files": len(candidates),
+            "files": [str(c.relative_to(p)) for c in candidates[:20]],
+        }
+        return _result(
+            profile="expression_source", path=path, observed=observed,
+            issues=issues,
+            sample_names=[c.name for c in candidates[:100]],
+        )
+    if _looks_like_series_matrix(p):
+        return _result(
+            profile="expression_source", path=path, observed={},
+            issues=[_issue(
+                "series_matrix_not_expression_source", "block",
+                "这是 GEO series_matrix 文件，请先用 geo_series_matrix_extract 拆分。",
+            )],
+        )
+    try:
+        header, rows, _sampled = read_table_sample(p, max_rows=50)
+    except (OSError, AdapterError) as exc:
+        return _result(
+            profile="expression_source", path=path, observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    issues = []
+    if not header or len(header) < 2:
+        issues.append(_issue(
+            "too_few_columns", "block",
+            "表达矩阵至少需要 gene 列和 1 个样本/数值列。",
+        ))
+    elif not rows:
+        issues.append(_issue("no_rows", "block", "表达文件没有数据行。"))
+    return _result(
+        profile="expression_source", path=path,
+        observed={
+            "kind": "matrix",
+            "columns": header[:20],
+            "n_rows": len(rows),
+            "n_cols": len(header),
+            "sample_names": [c.strip() for c in header[1:]],
+        },
+        issues=issues,
+        sample_names=[c.strip() for c in header[1:]] or None,
+    )
+
+
 _PROFILES = {
     "counts_matrix": profile_counts_matrix,
     "sample_group_table": profile_sample_group_table,
     "de_result_table": profile_de_result_table,
     "gmt": profile_gmt,
     "series_matrix": profile_series_matrix,
+    "expression_source": profile_expression_source,
     "generic_table": profile_generic_table,
     "table": profile_generic_table,
 }
@@ -858,6 +1307,24 @@ def _blocked_question(contract: SkillContract, report_inputs: dict[str, dict]) -
                 lines.append(f"- {key}（{Path(str(item.get('path', ''))).name}）：{issue['message']}")
     lines.append("请修正数据后重新发送需求，或说明希望如何映射（例如分组列名 / 样本对应关系）。")
     return "\n".join(lines)
+
+
+def _tcga_alias_keys(sample: str) -> set[str]:
+    """Return normalized TCGA barcode alises (patient / sample prefix)."""
+    text = (sample or "").strip()
+    match = re.match(
+        r"^(TCGA-[A-Za-z0-9]{2}-[A-Za-z0-9]{4})(?:-([A-Za-z0-9]{2})[A-Za-z0-9]?)?",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return set()
+    base = match.group(1).lower()
+    keys = {_norm(base)}
+    code = match.group(2)
+    if code:
+        keys.add(_norm(f"{base}-{code}"))
+    return keys
 
 
 def _align_counts_group(
@@ -901,6 +1368,21 @@ def _align_counts_group(
         ))
         c_res["status"] = "blocked"
         return
+    # TCGA sample barcodes (e.g. TCGA-AB-1234-01A) are frequently abbreviated
+    # to patient (TCGA-AB-1234) or sample (TCGA-AB-1234-01) IDs in clinical
+    # tables.  Build a unique alias map so unambiguous abbreviations align.
+    tcga_alias_map: dict[str, str] = {}
+    ambiguous_aliases: set[str] = set()
+    for canonical in c_trim:
+        for alias in _tcga_alias_keys(canonical):
+            if alias == _norm(canonical):
+                continue
+            if alias in tcga_alias_map and tcga_alias_map[alias] != canonical:
+                ambiguous_aliases.add(alias)
+            else:
+                tcga_alias_map[alias] = canonical
+    for alias in ambiguous_aliases:
+        tcga_alias_map.pop(alias, None)
     c_rename = {raw: trim for raw, trim in zip(c_raw, c_trim) if raw != trim}
     g_canonical: list[str | None] = []
     g_rename: dict[str, str] = {}
@@ -910,6 +1392,11 @@ def _align_counts_group(
             canonical = trimmed
         else:
             canonical = c_by_norm.get(_norm(trimmed))
+            if canonical is None:
+                for alias in _tcga_alias_keys(trimmed):
+                    if alias in tcga_alias_map:
+                        canonical = tcga_alias_map[alias]
+                        break
         g_canonical.append(canonical)
         if canonical is not None and raw != canonical:
             g_rename[raw] = canonical
@@ -1070,6 +1557,7 @@ def profile_contract_inputs(
 
 
 _ADAPTER_CATALOG = [
+    {"op": "transcode_text", "params": {}},
     {"op": "transpose_table", "params": {"gene_column_name": "optional string"}},
     {"op": "rename_columns", "params": {"mapping": {"old_name": "new_name"}}},
     {"op": "rename_first_column", "params": {"name": "new first column name"}},
@@ -1130,12 +1618,30 @@ def validate_contrast_against_group(
     unknown = [
         token for token in (treatment, control) if norm(token) not in by_norm
     ]
-    if not unknown:
-        return None
-    return (
-        f"参数 contrast={contrast!r} 与分组表的组名不匹配：分组表包含 "
-        f"{groups}。请确认对比的两个组（格式 A_vs_B；组名中的空格可写成空格或下划线）。"
-    )
+    if unknown:
+        return (
+            f"参数 contrast={contrast!r} 与分组表的组名不匹配：分组表包含 "
+            f"{groups}。请确认对比的两个组（格式 A_vs_B；组名中的空格可写成空格或下划线）。"
+        )
+    group_counts: dict[str, int] = {}
+    for row in rows:
+        if group_idx < len(row):
+            label = row[group_idx].strip()
+            if label:
+                norm_label = by_norm.get(norm(label), label)
+                group_counts[norm_label] = group_counts.get(norm_label, 0) + 1
+    thin = [
+        f"{by_norm[norm(token)]}（{group_counts.get(by_norm[norm(token)], 0)} 个样本）"
+        for token in (treatment, control)
+        if group_counts.get(by_norm[norm(token)], 0) < 2
+    ]
+    if thin:
+        return (
+            "分组样本数不足：每个比较组至少需要 2 个生物学重复样本，"
+            "当前 " + "、".join(thin) + "。"
+            "请补充重复样本或检查分组表后重试。"
+        )
+    return None
 
 
 _LLM_ADAPT_SYSTEM = (
@@ -1269,6 +1775,18 @@ def prepare_input_adaptation(
                     mapping[record["input"]] = record["output"]
                 recheck = profile_contract_inputs(contract, mapping)
                 if recheck["status"] == "ok":
+                    for record in llm_records:
+                        entry = (original_report.get("inputs") or {}).get(
+                            record["input"]
+                        ) or {}
+                        details = [
+                            str(issue.get("message"))
+                            for issue in entry.get("issues") or []
+                            if issue.get("severity") in ("adapt", "warn")
+                            and issue.get("message")
+                        ]
+                        if details:
+                            record["details"] = details
                     return {
                         "status": "adapted",
                         "report": original_report,
@@ -1303,6 +1821,15 @@ def prepare_input_adaptation(
             "paths": {},
             "question": f"输入自动适配失败：{exc}",
         }
+    for record in records:
+        entry = (report.get("inputs") or {}).get(record["input"]) or {}
+        details = [
+            str(issue.get("message"))
+            for issue in entry.get("issues") or []
+            if issue.get("severity") in ("adapt", "warn") and issue.get("message")
+        ]
+        if details:
+            record["details"] = details
     mapping = {str(key): str(value) for key, value in inputs.items()}
     for record in records:
         mapping[record["input"]] = record["output"]

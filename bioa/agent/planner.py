@@ -25,6 +25,7 @@ from bioa.agent.llm import LLMError, LLMProvider
 from bioa.agent.rules import (
     ProjectExtraction,
     is_informational_question,
+    ordered_contrast_from_text,
     rule_extract_project,
     rule_project_extraction,
     strip_fence,
@@ -39,7 +40,12 @@ from bioa.agent.tooling import (
 from bioa.execution.discovery import find_mentioned_file
 from bioa.execution.file_preview import preview_file
 from bioa.execution.preflight import profile_input, resolve_profile
-from bioa.skills.contract import SkillContract, SkillContractError, check_param_value
+from bioa.skills.contract import (
+    SkillContract,
+    SkillContractError,
+    check_param_value,
+    path_matches_input_spec,
+)
 from bioa.skills.registry import SkillRegistry
 
 _ALLOWED_INTENTS = {
@@ -109,8 +115,13 @@ def _incompatible_input_reason(
     spec = contract.inputs.get(key)
     if spec is None or resolve_profile(spec) is None:
         return None
-    if not Path(path).is_file():
+    if not Path(path).exists():
         return None
+    if not path_matches_input_spec(spec, path):
+        if spec.kind == "directory":
+            return "expected a directory of expression files"
+        if spec.kind == "file":
+            return "expected a file"
     try:
         profile = profile_input(path, spec)
     except Exception:
@@ -433,6 +444,47 @@ def _ground_input_status(
     return "agent_inferred"
 
 
+def _contrast_tokens(value: str) -> tuple[str, str] | None:
+    if not isinstance(value, str) or "_vs_" not in value:
+        return None
+    left, right = value.split("_vs_", 1)
+    norm = lambda text: re.sub(r"[\s_./-]+", "", text.strip().lower())
+    return norm(left), norm(right)
+
+
+def _apply_ordered_contrast(
+    value: Any,
+    contract: SkillContract,
+    content: str | None,
+    notes: list[str],
+) -> tuple[Any, str | None]:
+    """Correct an LLM contrast whose order contradicts the user's wording."""
+    if "contrast" not in contract.params or not content:
+        return value, None
+    ordered = ordered_contrast_from_text(content)
+    if ordered is None:
+        return value, None
+    rule_value, evidence = ordered
+    spec = contract.params["contrast"]
+    try:
+        check_param_value(spec, rule_value)
+    except SkillContractError:
+        return value, None
+    llm_parts = _contrast_tokens(str(value))
+    rule_parts = _contrast_tokens(rule_value)
+    if (
+        llm_parts is not None
+        and rule_parts is not None
+        and llm_parts != rule_parts
+        and set(llm_parts) == set(rule_parts)
+    ):
+        notes.append(
+            f"corrected contrast order from user wording: {value!r} -> {rule_value!r}"
+        )
+        return rule_value, f"ordered contrast in user message: {evidence}"
+    return value, None
+
+
 _DIRECT_QUESTION_PROMPT = (
     "You answer the user's question about the project. Use ONLY the provided "
     "project_memory, artifact_previews, discovered_files previews, "
@@ -663,11 +715,22 @@ def _plan_with_tools(
         except SkillContractError:
             notes.append(f"dropped param {key!r}: invalid value {value!r}")
             continue
+        ordered_evidence = None
+        if key == "contrast":
+            value, ordered_evidence = _apply_ordered_contrast(
+                value, contract, content, notes
+            )
         status = _ground_param_status(value, content)
+        if ordered_evidence is not None:
+            status = "user_confirmed"
         evidence = (
-            "explicit in user message"
-            if status == "user_confirmed"
-            else "inferred from LLM tool call"
+            ordered_evidence
+            if ordered_evidence is not None
+            else (
+                "explicit in user message"
+                if status == "user_confirmed"
+                else "inferred from LLM tool call"
+            )
         )
         if status == "agent_inferred":
             if rule_values is None:
@@ -800,10 +863,18 @@ def _plan_with_json(
             except SkillContractError:
                 notes.append(f"dropped param {key!r}: invalid value {value!r}")
                 continue
+            ordered_evidence = None
+            if key == "contrast":
+                value, ordered_evidence = _apply_ordered_contrast(
+                    value, contract, content, notes
+                )
             status = item.get("status")
             if status not in _ALLOWED_STATUSES:
                 status = "agent_inferred"
             evidence = item.get("evidence")
+            if ordered_evidence is not None:
+                status = "user_confirmed"
+                evidence = ordered_evidence
             params.append(
                 FieldPatch(
                     key,

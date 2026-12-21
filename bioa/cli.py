@@ -395,6 +395,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
 
+    if args.new and not one_shot:
+        root_text = f" · 数据目录 {project.data_root}" if project.data_root else ""
+        print(f"已创建项目：{project.name} ({project.id}){root_text}")
+        return 0
+
     if one_shot:
         try:
             result: TurnResult = send_message(

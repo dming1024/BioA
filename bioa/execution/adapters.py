@@ -25,10 +25,57 @@ class AdapterError(ValueError):
     """Raised when an adaptation plan is invalid or cannot be applied."""
 
 
-def _open_text(path: Path):
+def _read_probe_bytes(path: Path, size: int = 65536) -> bytes:
     if path.name.lower().endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8-sig", errors="replace", newline="")
-    return path.open("r", encoding="utf-8-sig", errors="replace", newline="")
+        with gzip.open(path, "rb") as fh:
+            return fh.read(size)
+    with path.open("rb") as fh:
+        return fh.read(size)
+
+
+def detect_text_encoding(path: str | Path) -> str:
+    """Best-effort text encoding detection for tabular inputs.
+
+    UTF-8 (with/without BOM) is preferred; common legacy encodings from
+    Chinese/Japanese Windows tools (GB18030/GBK, Big5, Shift-JIS) are detected
+    by trying strict decoding on an initial byte sample.
+    """
+    p = Path(path)
+    try:
+        raw = _read_probe_bytes(p)
+    except OSError:
+        return "utf-8-sig"
+    if not raw:
+        return "utf-8-sig"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
+    try:
+        raw.decode("utf-8")
+        return "utf-8-sig"
+    except UnicodeDecodeError:
+        pass
+    for encoding in ("gb18030", "big5", "shift_jis"):
+        try:
+            raw.decode(encoding)
+            return encoding
+        except UnicodeDecodeError:
+            continue
+    return "utf-8-sig"
+
+
+def open_text(path: str | Path):
+    """Open a (possibly gzipped) text table with detected encoding."""
+    p = Path(path)
+    encoding = detect_text_encoding(p)
+    if p.name.lower().endswith(".gz"):
+        return gzip.open(p, "rt", encoding=encoding, errors="replace", newline="")
+    return p.open("r", encoding=encoding, errors="replace", newline="")
+
+
+def _open_text(path: Path):
+    return open_text(path)
 
 
 def detect_delimiter(first_line: str) -> str:
@@ -177,6 +224,10 @@ def _apply_op(
 ) -> tuple[list[str], list[list[str]]]:
     name = op.get("op")
     params = op.get("params") or {}
+    if name == "transcode_text":
+        # Rows were decoded with the detected source encoding; write_csv emits
+        # a UTF-8 copy, so no further row transformation is needed here.
+        return header, rows
     if name == "transpose_table":
         if not header or not rows:
             raise AdapterError("cannot transpose an empty table")

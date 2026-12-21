@@ -15,14 +15,11 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from bioa.execution.adapters import read_table_sample
+from bioa.execution.adapters import open_text, read_table_sample
 
 
 def _open_text(path: str | Path):
-    p = Path(path)
-    if p.name.lower().endswith(".gz"):
-        return gzip.open(p, "rt", encoding="utf-8-sig", errors="replace")
-    return p.open("r", encoding="utf-8-sig", errors="replace")
+    return open_text(path)
 
 
 def _strip_quotes(value: str) -> str:

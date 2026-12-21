@@ -20,6 +20,15 @@ triggers:
   - 排名图
   - 画一下
   - 展示
+  - 画成图
+  - 画出来
+  - 画出
+  - 作图
+  - 画结果
+  - 展示差异
+  - 展示结果
+  - 可视化结果
+  - 差异结果图
 entrypoint:
   file: lib/analysis.R
   call: run_visualize_de

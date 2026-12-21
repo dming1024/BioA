@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from bioa.db.models import Project, ProjectFile
+from bioa.execution.adapters import open_text
 from bioa.execution.paths import path_is_allowed
 from bioa.skills.contract import SkillContract
 
@@ -27,8 +28,14 @@ _MAX_FILES = 200
 _MAX_DEPTH = 3
 
 
-_GROUP_LIKE_COLUMNS = ("group", "condition", "treatment", "class", "status", "type")
-_GENE_ID_COLUMNS = ("gene", "genes", "gene_id", "geneid", "feature", "feature_id", "id", "symbol")
+_GROUP_LIKE_COLUMNS = (
+    "group", "condition", "treatment", "class", "status", "type",
+    "分组", "组别", "处理", "类别", "条件",
+)
+_GENE_ID_COLUMNS = (
+    "gene", "genes", "gene_id", "geneid", "feature", "feature_id", "id", "symbol",
+    "基因", "基因id", "基因名", "基因编号",
+)
 
 
 def _schema_role(columns: list[str]) -> str | None:
@@ -37,7 +44,9 @@ def _schema_role(columns: list[str]) -> str | None:
     if not cols:
         return None
     col_set = set(cols)
-    if "sample" in col_set and any(c in col_set for c in _GROUP_LIKE_COLUMNS):
+    if ("sample" in col_set or "样本" in col_set) and any(
+        c in col_set for c in _GROUP_LIKE_COLUMNS
+    ):
         return "group"
     if len(cols) >= 3 and cols[0] in _GENE_ID_COLUMNS:
         return "counts"
@@ -72,14 +81,8 @@ def _effective_suffix(name: str) -> str:
 
 def _read_header(path: Path) -> list[str]:
     try:
-        if path.name.lower().endswith(".gz"):
-            import gzip
-
-            with gzip.open(path, "rt", encoding="utf-8-sig", errors="replace") as fh:
-                line = fh.readline().strip()
-        else:
-            with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-                line = fh.readline().strip()
+        with open_text(path) as fh:
+            line = fh.readline().strip()
     except OSError:
         return []
     if not line:
@@ -251,6 +254,11 @@ def _hints_for_input(contract: SkillContract, key: str) -> tuple[str, ...]:
         return ("series_matrix", "series matrix", "gse", "geo")
     if key == "annotation":
         return ("annotation", "subtype", "group", "sample", "meta", "pheno")
+    if key == "source":
+        return (
+            "expression", "expr", "tcga", "gtex", "xena", "matrix",
+            "counts", "count", "tpm", "fpkm", "cpm",
+        )
     return (key.lower(),)
 
 
@@ -269,6 +277,14 @@ def match_inputs_from_files(
         for item in remaining:
             name = item["name"].lower()
             rel = item["rel_path"].lower()
+            if input_key == "counts" and (
+                item.get("role") == "series_matrix"
+                or "series_matrix" in name
+                or "series matrix" in name
+            ):
+                # GEO series matrices contain sample metadata (and possibly an
+                # expression table) but are not gene x sample count matrices.
+                continue
             if input_key == "annotation" and not any(
                 tok in name for tok in ("annot", "subtype", "clinical")
             ):
@@ -287,6 +303,13 @@ def match_inputs_from_files(
                 score += 6
             if input_key == "counts" and item["columns"] and len(item["columns"]) >= 2:
                 score += 1
+            if input_key == "source":
+                if item["role"] in ("counts", "input"):
+                    score += 4
+                if item["columns"] and len(item["columns"]) >= 2:
+                    score += 1
+                if item["suffix"] in {".csv", ".tsv", ".txt", ".csv.gz", ".tsv.gz", ".txt.gz"}:
+                    score += 1
             if input_key == "group" and item["columns"]:
                 schema = _schema_role(item["columns"])
                 if schema == "group":

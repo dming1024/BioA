@@ -51,6 +51,10 @@ class InputSpec:
     description: str | None = None
     format: str | None = None
     schema: dict[str, Any] = field(default_factory=dict)
+    kind: str = "file"  # "file", "directory" or "path" (file or directory)
+
+
+INPUT_KINDS = ("file", "directory", "path")
 
 
 @dataclass(frozen=True)
@@ -335,14 +339,32 @@ def _parse_inputs(raw: Any) -> dict[str, InputSpec]:
         schema = spec.get("schema") or spec.get("profile") or {}
         if not isinstance(schema, dict):
             raise SkillContractError(f"input {key!r} schema must be a mapping")
+        kind = str(spec.get("type", "file") or "file").strip().lower()
+        if kind in ("dir", "folder"):
+            kind = "directory"
+        if kind not in INPUT_KINDS:
+            raise SkillContractError(
+                f"input {key!r} has unsupported type {kind!r}; expected {INPUT_KINDS}"
+            )
         parsed[key] = InputSpec(
             key=key,
             required=key in required,
             description=spec.get("description"),
             format=fmt.strip() if isinstance(fmt, str) and fmt.strip() else None,
             schema=dict(schema),
+            kind=kind,
         )
     return parsed
+
+
+def path_matches_input_spec(spec: InputSpec, path: str | Path) -> bool:
+    """True when ``path`` satisfies the input's declared file/directory kind."""
+    p = Path(path)
+    if spec.kind == "directory":
+        return p.is_dir()
+    if spec.kind == "path":
+        return p.is_file() or p.is_dir()
+    return p.is_file()
 
 
 def _parse_outputs(raw: Any) -> tuple[OutputSpec, ...]:

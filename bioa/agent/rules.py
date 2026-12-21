@@ -41,6 +41,7 @@ SKILL_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 _GSE_ACCESSION_RE = re.compile(r"(?i)(?<![A-Za-z0-9])GSE\s*([0-9]+)(?![0-9])")
+_TCGA_PROJECT_RE = re.compile(r"(?i)(?<![A-Za-z0-9])TCGA-[A-Za-z0-9]+")
 _DOWNLOAD_REQUEST_RE = re.compile(
     r"(?:下载(?!的|了)|拉取|抓取|获取|download(?!ed)|fetch(?!ed))",
     re.IGNORECASE,
@@ -79,7 +80,7 @@ _CONTRAST_RE = re.compile(
 )
 _CN_CONTRAST_RE = re.compile(
     r"(?:比较|对比)\s*(.+?)\s*(?:和|与|跟)\s*"
-    r"(.+?)(?=\s*(?:做|进行|分析|的|，|。|；|;|$))"
+    r"(.+?)(?=\s*(?:做|进行|用|跑|重新|再跑|生成|计算|执行|分析|的|，|。|；|;|$))"
 )
 _ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_.])/(?:[^\s,;'\"()，。、；：！？\u4e00-\u9fff]+)")
 _REL_FILE_RE = re.compile(
@@ -118,6 +119,13 @@ _NUMERIC_PATTERNS: dict[str, list[str]] = {
     ],
     "max_file_mb": [
         r"(?:max_file_mb|单文件上限|文件大小上限|最大文件|下载上限)\s*(?:=|为|改成|改为|设为)?\s*(\d+(?:\.\d+)?)",
+    ],
+    "max_files": [
+        r"(?:max_files|文件数上限|样本数上限)\s*(?:=|为|改成|改为|设为)?\s*(\d+)",
+        r"最多(?:下载)?\s*(\d+)\s*个(?:文件|样本)",
+    ],
+    "max_total_mb": [
+        r"(?:max_total_mb|总大小上限|总下载上限|总文件大小上限)\s*(?:=|为|改成|改为|设为)?\s*(\d+(?:\.\d+)?)",
     ],
 }
 
@@ -177,14 +185,20 @@ def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
     # like "/data/rda_ora_test/de_result.csv" does not trigger "ora".
     raw = _SKILL_PATH_RE.sub(" ", (content or ""))
     text = raw.lower()
+    dl_match = _DOWNLOAD_REQUEST_RE.search(text)
+    ex_match = _EXTRACT_INTENT_RE.search(text)
     if "geo_download" in registry:
         geo_ref = bool(_GSE_ACCESSION_RE.search(raw)) or "geo" in text or "gse" in text
-        dl_match = _DOWNLOAD_REQUEST_RE.search(text)
-        ex_match = _EXTRACT_INTENT_RE.search(text)
         if geo_ref and dl_match is not None and (
             ex_match is None or dl_match.start() < ex_match.start()
         ):
             return "geo_download"
+    if "tcga_download" in registry:
+        tcga_ref = bool(_TCGA_PROJECT_RE.search(raw)) or "tcga" in text
+        if tcga_ref and dl_match is not None and (
+            ex_match is None or dl_match.start() < ex_match.start()
+        ):
+            return "tcga_download"
     preferred = list(SKILL_KEYWORDS)
     ordered = [name for name in preferred if name in registry]
     ordered += [name for name in registry.names() if name not in ordered]
@@ -307,7 +321,7 @@ def classify_intent(
     requested = detect_skill(text, registry)
     howto = any(cue in text.lower() for cue in ("怎么", "如何", "怎样", "how to"))
     if (
-        requested == "geo_download"
+        requested in ("geo_download", "tcga_download")
         and not howto
         and _has_download_request(text)
     ):
@@ -364,6 +378,30 @@ def _match_input_key(
     return None
 
 
+def ordered_contrast_from_text(content: str | None) -> tuple[str, str] | None:
+    """Return ``(A_vs_B, evidence)`` preserving the order stated by the user.
+
+    English ``A vs B`` / ``A versus B`` and Chinese ``比较 A 和 B`` forms are
+    supported.  This is the deterministic source of truth for contrast
+    direction; an LLM-extracted contrast with the same two labels in the
+    reversed order must be corrected rather than trusted.
+    """
+    text = content or ""
+    match = _CONTRAST_RE.search(text)
+    if match:
+        left = match.group(1).strip()
+        right = match.group(2).rstrip(".").strip()
+        if left and right:
+            return f"{left}_vs_{right}", match.group(0)
+    cn_match = _CN_CONTRAST_RE.search(text)
+    if cn_match:
+        left = cn_match.group(1).strip().rstrip("，。；;,. ")
+        right = cn_match.group(2).strip().rstrip("，。；;,. ")
+        if left and right:
+            return f"{left}_vs_{right}", cn_match.group(0)
+    return None
+
+
 def _add_param(
     contract: SkillContract,
     patches: dict[str, FieldPatch],
@@ -400,6 +438,16 @@ def rule_extract_project(
     for raw in _ABS_PATH_RE.findall(text):
         raw = raw.rstrip(".,;:)]}")
         path = Path(raw)
+        if path.is_dir():
+            for key, spec in contract.inputs.items():
+                if key in inputs:
+                    continue
+                if spec.kind in ("directory", "path"):
+                    inputs[key] = FieldPatch(
+                        key, str(path.resolve()), "user_confirmed", "rule", raw
+                    )
+                    break
+            continue
         lower_name = path.name.lower()
         if not (
             path.suffix.lower() in {".csv", ".tsv", ".txt", ".gmt"}
@@ -487,6 +535,46 @@ def rule_extract_project(
         )
         if m:
             _add_param(contract, params, notes, "duplicate_gene_policy", m.group(1), m.group(0))
+    if "source_type" in contract.params:
+        if re.search(r"(目录|文件夹|directory|folder)", lowered):
+            _add_param(contract, params, notes, "source_type", "directory", "directory")
+        elif re.search(r"(单文件|矩阵文件|矩阵|matrix)", lowered):
+            _add_param(contract, params, notes, "source_type", "matrix", "matrix")
+    if "group_from" in contract.params:
+        m = re.search(
+            r"group_from\s*(?:=|为|是|：|:)\s*(auto|metadata|barcode|filename|directory|none)",
+            lowered,
+        )
+        if m:
+            _add_param(contract, params, notes, "group_from", m.group(1), m.group(0))
+        elif re.search(r"(按|从|用).{0,6}(文件名|filename|文件名前缀)", lowered):
+            _add_param(contract, params, notes, "group_from", "filename", "filename")
+        elif re.search(r"(按|从|用).{0,6}(目录|文件夹|directory)", lowered):
+            _add_param(contract, params, notes, "group_from", "directory", "directory")
+        elif re.search(r"(按|从|用).{0,8}(tcga|条码|barcode)", lowered):
+            _add_param(contract, params, notes, "group_from", "barcode", "barcode")
+        elif re.search(r"(按|从|用).{0,6}(metadata|元数据|临床表|sample.?sheet)", lowered):
+            _add_param(contract, params, notes, "group_from", "metadata", "metadata")
+    for key_name in ("value_column", "gene_column", "sample_column", "group_regex", "sample_id_pattern"):
+        if key_name in contract.params:
+            m = re.search(
+                rf"(?:{key_name}|{key_name.replace('_', ' ')})\s*(?:=|为|是|：|:)\s*([A-Za-z0-9_.*+?()\[\]|-]+)",
+                text,
+                re.IGNORECASE,
+            )
+            if m:
+                _add_param(contract, params, notes, key_name, m.group(1), m.group(0))
+    if "fill_missing" in contract.params:
+        for value in ("zero", "intersection", "error"):
+            if re.search(rf"(?<![a-z0-9_]){value}(?![a-z0-9_])", lowered):
+                _add_param(contract, params, notes, "fill_missing", value, value)
+                break
+    if "header" in contract.params:
+        m = re.search(r"header\s*(?:=|为|是|：|:)\s*(auto|yes|no|true|false)", lowered)
+        if m:
+            value = {"true": "yes", "false": "no"}.get(m.group(1), m.group(1))
+            _add_param(contract, params, notes, "header", value, m.group(0))
+
     if "inference_type" in contract.params:
         for itype in ("confirmatory", "exploratory"):
             if re.search(rf"(?<![A-Za-z0-9_]){itype}(?![A-Za-z0-9_])", lowered):
@@ -523,6 +611,52 @@ def rule_extract_project(
                 field = m.group(1).strip()
                 _add_param(contract, params, notes, "group_field", field, m.group(0))
                 break
+
+    # --- TCGA download params --------------------------------------------
+    if "project" in contract.params:
+        m = _TCGA_PROJECT_RE.search(text)
+        if m:
+            _add_param(
+                contract, params, notes, "project",
+                m.group(0).upper(), m.group(0),
+            )
+    if "workflow" in contract.params:
+        if re.search(r"fpkm[- _]?uq|fpkm.?uq|uq\s*fpkm", lowered):
+            _add_param(contract, params, notes, "workflow", "HTSeq - FPKM-UQ", "fpkm-uq")
+        elif re.search(r"htseq.{0,12}fpkm|fpkm", lowered):
+            _add_param(contract, params, notes, "workflow", "HTSeq - FPKM", "fpkm")
+        elif re.search(r"htseq.{0,12}count|htseq", lowered):
+            _add_param(contract, params, notes, "workflow", "HTSeq - Counts", "htseq counts")
+        elif re.search(r"star.{0,12}count|star\b", lowered):
+            _add_param(contract, params, notes, "workflow", "STAR - Counts", "star counts")
+    if "sample_types" in contract.params:
+        m = re.search(
+            r"sample_types?\s*(?:=|为|是|：|:)\s*([^，。；;]+)",
+            text, re.IGNORECASE,
+        )
+        if m:
+            raw_types = m.group(1).strip().rstrip("，。；;")
+            _add_param(contract, params, notes, "sample_types", raw_types, m.group(0))
+        else:
+            wants_normal = bool(re.search(
+                r"(solid tissue normal|正常样本|癌旁|normal sample|only normal|只要正常)",
+                lowered,
+            ))
+            wants_tumor = bool(re.search(
+                r"(primary tumor|肿瘤样本|癌组织|tumor sample|only tumor|只要肿瘤)",
+                lowered,
+            ))
+            if wants_normal and wants_tumor:
+                _add_param(
+                    contract, params, notes, "sample_types",
+                    "Primary Tumor,Solid Tissue Normal", "tumor+normal",
+                )
+            elif wants_normal:
+                _add_param(contract, params, notes, "sample_types",
+                           "Solid Tissue Normal", "normal")
+            elif wants_tumor:
+                _add_param(contract, params, notes, "sample_types",
+                           "Primary Tumor", "tumor")
 
     # --- GEO download params --------------------------------------------
     if "accession" in contract.params:

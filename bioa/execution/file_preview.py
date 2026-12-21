@@ -13,7 +13,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from bioa.execution.adapters import read_table_sample
+from bioa.execution.adapters import open_text, read_table_sample
 from bioa.execution.paths import path_is_allowed
 
 _SMALL_FILE_BYTES = 5_000_000
@@ -72,7 +72,7 @@ def preview_file(
 
     if not is_table:
         try:
-            with p.open("r", encoding="utf-8-sig", errors="replace") as fh:
+            with open_text(p) as fh:
                 lines = [next(fh).rstrip("\n") for _ in range(max_rows)]
         except (OSError, StopIteration):
             lines = []
