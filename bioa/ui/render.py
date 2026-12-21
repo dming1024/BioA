@@ -48,46 +48,25 @@ def _empty(message: str) -> Text:
 
 def welcome_panel(project: dict[str, Any], view: dict[str, Any]) -> Panel:
     llm = view.get("llm", {})
-    model = llm.get("model", "规则模式")
-    enabled = bool(llm.get("enabled"))
-    data_root = project.get("data_root") or "未设置（可在对话中告诉我数据目录）"
-    files = view.get("files", [])
-    artifacts = view.get("artifacts", [])
-
+    data_root = project.get("data_root")
     lines = Text()
-    lines.append("Bioinformatics Analysis Agent", style=f"bold {TEXT}")
-    lines.append(f"  v{__version__}\n", style=MUTED)
-    lines.append("\n")
-    lines.append("  项目  ", style=MUTED)
+    lines.append("BioA", style=f"bold {ACCENT}")
+    lines.append(f"  v{__version__}", style=MUTED)
+    lines.append("   ·   项目 ", style=MUTED)
     lines.append(f"{project.get('name', '?')}", style=f"bold {ACCENT_SOFT}")
-    lines.append(f"  ({project.get('id', '')[:8]})", style=MUTED)
-    if files or artifacts:
-        lines.append(
-            f"   ·   {len(files)} 个数据文件  ·   {len(artifacts)} 个产物",
-            style=MUTED,
-        )
+    if data_root:
+        lines.append("   ·   ", style=MUTED)
+        lines.append(shorten_path(data_root, 56), style=SUBTLE)
     lines.append("\n")
-    lines.append("  数据  ", style=MUTED)
-    lines.append(shorten_path(data_root, 64), style=SUBTLE)
-    lines.append("\n")
-    lines.append("  模型  ", style=MUTED)
-    lines.append(f"● {model}", style=f"bold {SUCCESS if enabled else WARNING}")
-    if not enabled:
-        lines.append("  （未配置 LLM，使用确定性规则）", style=MUTED)
-    lines.append("\n\n")
-
-    if view.get("files") or view.get("tasks") or view.get("context"):
-        lines.append("  继续上次的分析，或直接输入新的需求。\n", style=SUBTLE)
-    else:
-        lines.append("  第一次使用？试试这样开始：\n", style=SUBTLE)
-    lines.append("  ❯ ", style=ACCENT)
-    lines.append("分析 /path/to/data 里的数据，比较 treated 和 control 做差异分析\n", style=TEXT)
-    lines.append("  ❯ ", style=ACCENT)
-    lines.append("查看数据文件并做质控探索\n", style=TEXT)
-    lines.append("  ❯ ", style=ACCENT)
-    lines.append("/help", style=TEXT)
-    lines.append(" 查看全部命令与快捷键\n", style=MUTED)
-
+    lines.append("输入需求开始分析，或输入 ", style=SUBTLE)
+    lines.append("/help", style=ACCENT)
+    lines.append(" 查看命令；", style=SUBTLE)
+    lines.append("/files", style=ACCENT)
+    lines.append("、", style=SUBTLE)
+    lines.append("/artifacts", style=ACCENT)
+    lines.append("、", style=SUBTLE)
+    lines.append("/context", style=ACCENT)
+    lines.append(" 按需查看项目信息。", style=SUBTLE)
     return Panel(
         lines,
         title=brand_text(),
@@ -96,7 +75,6 @@ def welcome_panel(project: dict[str, Any], view: dict[str, Any]) -> Panel:
         padding=(0, 1),
         expand=True,
     )
-
 
 def help_renderable() -> Group:
     commands = [
@@ -414,25 +392,10 @@ def sidebar_renderable(view: dict[str, Any]) -> Group:
     else:
         art_body = _empty("尚无产物")
 
-    ctx = view.get("context", [])
-    if ctx:
-        c = Text()
-        for row in ctx[:6]:
-            c.append(f"{row.get('key')}", style=TEXT)
-            c.append(" = ", style=MUTED)
-            val = str(row.get("value"))
-            c.append((val[:18] + "…" if len(val) > 18 else val) + "\n", style=SUBTLE)
-        if len(ctx) > 6:
-            c.append(f"… 另有 {len(ctx) - 6} 条\n", style=MUTED)
-        ctx_body: RenderableType = c
-    else:
-        ctx_body = _empty("尚无上下文")
-
     panels = [
         section("项目", head),
         section("数据文件", files_body, len(files)),
         section("产物", art_body, len(artifacts)),
-        section("上下文", ctx_body, len(ctx)),
     ]
     return Group(*panels)
 

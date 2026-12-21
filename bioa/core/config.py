@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_timeout_sec: float = 60.0
     log_level: str = "INFO"
+    # Output location: "project" writes user-facing results into
+    # <data_root>/<results_dirname>; "app" keeps the legacy installation
+    # workspace layout.
+    output_mode: str = "project"
+    results_dirname: str = "BioA_results"
     # TUI preferences
     ui_theme: str = "dark"  # dark | light
 

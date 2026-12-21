@@ -152,7 +152,9 @@ class BioAApp(App):
         self.slash_menu = self.query_one("#slash-menu", SlashMenu)
         self.status_bar = self.query_one("#statusbar", StatusBar)
         self._mounted = True
-        self._set_sidebar_visible(self.size.width >= 100)
+        # Keep startup clean (Claude-style): the project sidebar is opt-in via
+        # Ctrl+B or /sidebar and hidden by default at every terminal width.
+        self._set_sidebar_visible(False)
         self._refresh_chrome()
         await self._load_transcript()
         self.call_after_refresh(self.composer.focus)
@@ -160,7 +162,7 @@ class BioAApp(App):
     def on_resize(self, event: events.Resize) -> None:
         if not self._mounted or self._sidebar_user_toggled:
             return
-        self._set_sidebar_visible(event.size.width >= 100)
+        self._set_sidebar_visible(False)
 
     def _set_sidebar_visible(self, visible: bool) -> None:
         try:
@@ -185,11 +187,6 @@ class BioAApp(App):
                 and entry.task_id == active_task
             ):
                 active_idx = idx
-        if entries:
-            marker = Text(
-                f"── 最近 {len(entries)} 条项目记录 ──", style=f"italic {R.MUTED}"
-            )
-            widgets.append(SystemMessage(marker, classes="history-marker"))
         for idx, entry in enumerate(entries):
             widget = self._history_widget(entry, active=(idx == active_idx))
             if widget is not None:

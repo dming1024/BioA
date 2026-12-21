@@ -392,8 +392,6 @@ class StatusBar(Horizontal):
         mid = Text()
         if project:
             mid.append(str(project.get("name", "")), style=f"bold {R.TEXT}")
-            mid.append("  ·  ", style=R.MUTED)
-            mid.append(shorten_path(project.get("data_root"), 34), style=R.MUTED)
         self.query_one("#status-project", Static).update(mid)
 
         right = Text()

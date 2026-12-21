@@ -19,10 +19,18 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from bioa.db.enums import INFERENCE_TYPES
-from bioa.db.models import Artifact, ProvenanceRecord, Task
+from bioa.db.models import (
+    Artifact,
+    ProjectContext,
+    ProjectMessage,
+    ProvenanceRecord,
+    ScientificContext,
+    Task,
+)
 from bioa.execution.runner import RunResult, run_skill
 from bioa.execution.workspace import (
     ProjectWorkspace,
@@ -75,6 +83,7 @@ def _promote_artifacts(
             rel_output_path=artifact.path,
             sha256=artifact.sha256,
             run_id=run_id,
+            return_root=project_workspace.root,
         )
         promoted.append(replace(artifact, path=rel_path))
     return promoted
@@ -94,6 +103,134 @@ def _copy_latest_log(
     return target
 
 
+def migrate_project_outputs(
+    db: Session,
+    project_id: str,
+    data_dir: str | Path,
+    output_root: str | Path | None,
+) -> int:
+    """Copy legacy installation-workspace outputs into the project folder.
+
+    Updates ``Artifact.path`` records plus project/task context and message
+    payloads that reference the old output prefix.  Safe to call repeatedly;
+    already-migrated artifacts are skipped.  Returns the number of artifacts
+    whose DB path was updated.
+    """
+    if output_root is None:
+        return 0
+    new_root = Path(output_root).resolve()
+    old_project_root = (Path(data_dir) / "workspaces" / project_id).resolve()
+    old_outputs = old_project_root / "outputs"
+    if old_outputs == new_root:
+        return 0
+    artifacts = list(
+        db.execute(
+            select(Artifact)
+            .join(Task, Task.id == Artifact.task_id)
+            .where(Task.project_id == project_id)
+        ).scalars()
+    )
+    moved: dict[str, str] = {}
+    for artifact in artifacts:
+        old_path = Path(artifact.path)
+        try:
+            if not old_path.is_file():
+                continue
+            old_resolved = old_path.resolve()
+        except OSError:
+            continue
+        try:
+            old_resolved.relative_to(new_root)
+            continue  # already under the new project results root
+        except ValueError:
+            pass
+        try:
+            rel = old_resolved.relative_to(old_outputs)
+        except ValueError:
+            meta = artifact.meta_json if isinstance(artifact.meta_json, dict) else {}
+            skill = str(meta.get("skill") or "migrated")
+            rel = Path(skill) / old_resolved.name
+        dest = (new_root / rel).resolve()
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                from bioa.execution.workspace import sha256_file
+
+                if sha256_file(dest) != sha256_file(old_resolved):
+                    suffix = dest.suffix
+                    stem = dest.name[: -len(suffix)] if suffix else dest.name
+                    candidate = dest.with_name(f"{stem}_legacy{suffix}")
+                    if not candidate.exists():
+                        shutil.copyfile(old_resolved, candidate)
+                    dest = candidate.resolve()
+            else:
+                shutil.copyfile(old_resolved, dest)
+        except OSError:
+            continue
+        artifact.path = str(dest)
+        if isinstance(artifact.meta_json, dict):
+            meta = dict(artifact.meta_json)
+            meta["migrated_from"] = str(old_resolved)
+            artifact.meta_json = meta
+        moved[str(old_resolved)] = str(dest)
+
+    if not moved:
+        return 0
+    old_prefix = str(old_outputs)
+    new_prefix = str(new_root)
+
+    def replace_text(text: str) -> str:
+        for old_path, new_path in moved.items():
+            if old_path in text:
+                text = text.replace(old_path, new_path)
+        if old_prefix in text:
+            text = text.replace(old_prefix, new_prefix)
+        return text
+
+    def replace_obj(obj):
+        if isinstance(obj, str):
+            return replace_text(obj)
+        if isinstance(obj, dict):
+            return {key: replace_obj(value) for key, value in obj.items()}
+        if isinstance(obj, list):
+            return [replace_obj(value) for value in obj]
+        return obj
+
+    # Project-level durable memory (latest_artifact / last_artifacts / input:...)
+    for row in db.execute(
+        select(ProjectContext).where(ProjectContext.project_id == project_id)
+    ).scalars():
+        if row.value_json is not None:
+            row.value_json = replace_obj(row.value_json)
+        if row.evidence_text:
+            row.evidence_text = replace_text(row.evidence_text)
+    # Task-level contexts
+    task_ids = [
+        tid
+        for (tid,) in db.execute(
+            select(Task.id).where(Task.project_id == project_id)
+        ).all()
+    ]
+    if task_ids:
+        for row in db.execute(
+            select(ScientificContext).where(ScientificContext.task_id.in_(task_ids))
+        ).scalars():
+            if row.value_json is not None:
+                row.value_json = replace_obj(row.value_json)
+            if row.evidence_text:
+                row.evidence_text = replace_text(row.evidence_text)
+    # Conversation payloads / content shown in TUI and returned to scripts
+    for msg in db.execute(
+        select(ProjectMessage).where(ProjectMessage.project_id == project_id)
+    ).scalars():
+        if msg.content:
+            msg.content = replace_text(msg.content)
+        if msg.payload_json is not None:
+            msg.payload_json = replace_obj(msg.payload_json)
+    db.flush()
+    return len(moved)
+
+
 def execute_and_record(
     db: Session,
     task: Task,
@@ -104,10 +241,15 @@ def execute_and_record(
     *,
     confirmed_by: str | None = None,
     trigger_message_id: str | None = None,
+    project_output_root: str | Path | None = None,
 ) -> ExecutionOutcome:
     run_id = uuid.uuid4().hex[:12]
     workspaces_root = Path(data_dir) / "workspaces"
-    project_workspace = ProjectWorkspace.create(workspaces_root, task.project_id)
+    project_workspace = ProjectWorkspace.create(
+        workspaces_root,
+        task.project_id,
+        output_root=project_output_root,
+    )
     run_workspace = TaskWorkspace.create(
         workspaces_root,
         task.project_id,

@@ -7,7 +7,7 @@ BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚�
 
 - 任意目录输入 `BioA` 即启动全屏 TUI，自动恢复最近项目（首次自动创建 `default`）；
 - TUI 参考 Claude Code 的交互：滚动对话、Markdown 结果、思考动画、斜杠命令自动补全、
-  待确认方案卡片、可折叠项目侧栏、状态栏与快捷键；
+  待确认方案卡片、可折叠项目侧栏（默认隐藏，按需展开）、精简状态栏与快捷键；
 - 同时提供单次命令、`--json` 脚本模式和 `--classic` 纯文本回退；
 - 核心统计始终由 `skills/<name>/lib/analysis.R` 中的预置脚本完成，LLM 只负责
   意图规划、参数抽取与结果解读，不生成或修改分析代码。
@@ -52,13 +52,66 @@ BioA --cancel
 > 本机已经安装 `BioA` 命令（`~/.local/bin/BioA -> /root/r_agent/BioA/.venv/bin/BioA`）。
 > 迁移或重装后在本目录执行 `./install.sh` 即可重新建立虚拟环境并注册命令。
 
-首次使用可以直接告诉 Agent 数据目录，也可以把目录作为位置参数：
+### 2.1 启动与绑定项目路径
+
+建议把项目目录（原始数据所在目录）绑定为项目的 `data_root`；绑定后所有用户可见产物默认写入
+`<项目目录>/BioA_results/`，原始数据保持只读不被修改。
+
+```bash
+# 方式 1：把项目目录绑定到当前/最近项目并启动 TUI（首次会自动建 default 项目）
+BioA /path/to/my_project
+
+# 方式 2：指定项目名（不存在会自动创建）并绑定数据目录
+BioA -p my_rnaseq --data-root /path/to/my_project
+
+# 方式 3：先创建项目，再启动
+BioA --new my_rnaseq --data-root /path/to/my_project
+BioA -p my_rnaseq
+
+# 查看项目列表 / 当前绑定情况
+BioA --list-projects
+```
+
+也可以进入 TUI 后再绑定：
+
+```text
+❯ 我的数据目录是 /path/to/my_project
+❯ /new my_rnaseq /path/to/my_project
+❯ /use my_rnaseq
+❯ /status
+```
+
+首次使用直接发送分析需求、由 Agent 追问数据目录也可以：
 
 ```text
 ❯ 帮我做差异分析
-（Agent 追问数据目录） ❯ /path/to/data
-（或）BioA /path/to/data
+（Agent 追问数据目录） ❯ /path/to/my_project
 ```
+
+单次命令行模式同样支持绑定（随后确认执行）：
+
+```bash
+BioA -p my_rnaseq --data-root /path/to/my_project \
+  -m "先做数据质控探索"
+BioA -p my_rnaseq --confirm
+```
+
+绑定后的目录布局：
+
+```text
+/path/to/my_project/
+├── counts.csv / group.csv ...     # 用户原始数据（只读）
+└── BioA_results/                  # 默认结果目录（可用 BIOA_RESULTS_DIRNAME 修改）
+    ├── differential_expression/   # DE_result.csv, de_summary.json, volcano.png
+    ├── enrichment_analysis/
+    ├── explore_data/
+    ├── logs/
+    └── .bioa_results              # 标记文件：输入发现自动跳过该目录
+```
+
+若项目未绑定数据目录、目录不可写，或设置 `BIOA_OUTPUT_MODE=app`，会回退到安装目录的
+`data/workspaces/` 旧布局。旧项目已有的 workspace 产物会在下一次对话/执行时自动迁移到
+项目的 `BioA_results/` 并更新产物记录与历史消息中的路径。
 
 ---
 
@@ -68,23 +121,28 @@ BioA --cancel
 
 ```text
 ✻ BioA  terminal agent        项目 demo · /data/rnaseq · 待确认        ● deepseek-flash
-┌ 侧栏（Ctrl+B 折叠） ─┐ ┌ 对话时间线 ─────────────────────────────────────────┐
-│ 项目 / 数据文件       │ │  欢迎页（首次） / 历史记录 / 用户消息              │
-│ 产物 / 上下文         │ │  ⏺ ✻ BioA 回复（Markdown）                        │
-│                       │ │  ╭─ 待确认分析方案 ──────────────╮                 │
-│                       │ │  │ 技能 / 输入 / 参数 / 默认项  │                 │
-│                       │ │  │ [确认执行]  [取消]           │                 │
-│                       │ │  ╰──────────────────────────────╯                 │
-└───────────────────────┘ └────────────────────────────────────────────────────┘
-┌ 输入框（/ 弹出命令补全） ───────────────────────────────────────────────────┐
-│ Enter 发送 · Ctrl+J 换行 · / 命令 · Ctrl+B 侧栏 · Ctrl+C 退出                │
+┌ 对话时间线 ────────────────────────────────────────────────────────────────┐
+│  欢迎页（精简） / 历史记录 / 用户消息                                      │
+│  ⏺ ✻ BioA 回复（Markdown）                                                │
+│  ╭─ 待确认分析方案 ──────────────────────────────╮                        │
+│  │ 技能 / 输入 / 参数 / 默认项 / 输入适配        │                        │
+│  │ [确认执行]  [取消]                            │                        │
+│  ╰────────────────────────────────────────────────╯                        │
 └─────────────────────────────────────────────────────────────────────────────┘
-● 就绪                              demo · /data/rnaseq             deepseek-flash
+┌ 输入框（/ 弹出命令补全） ───────────────────────────────────────────────────┐
+│ Enter 发送 · Ctrl+J 换行 · / 命令 · Ctrl+B 侧栏（默认隐藏） · Ctrl+C 退出    │
+└─────────────────────────────────────────────────────────────────────────────┘
+● 就绪                                                    demo     deepseek-flash
 ```
 
-- 宽度 ≥100 列时默认展开侧栏；窄终端自动隐藏，可用 `Ctrl+B` 随时切换。
-- 启动时自动加载当前项目最近 60 条历史记录、已有产物与上下文；若退出时存在待确认方案，
-  会恢复为可确认的卡片。
+> 默认布局不显示侧栏、数据文件列表和上下文面板，保持接近 Claude Code 的简洁体验；
+> `Ctrl+B` 或 `/sidebar` 可按需展开项目面板，`/files`、`/artifacts`、`/context`、
+> `/status` 查看更详细的项目信息。
+
+- 界面采用简洁的 Claude 风格：默认隐藏侧栏与上下文面板，启动后只显示项目标题、欢迎提示、
+  对话时间线和输入框；需要时用 `Ctrl+B` 或 `/sidebar` 展开项目面板，用 `/files`、
+  `/artifacts`、`/context`、`/status` 按需查看项目信息。
+- 启动时自动加载当前项目最近 60 条历史记录；若退出时存在待确认方案，会恢复为可确认的卡片。
 - 执行期间显示 `✻ BioA 正在思考… (秒)` 动画，界面保持可滚动。
 
 ### 3.2 待确认方案
@@ -225,6 +283,8 @@ BioA --version
 | `BIOA_LLM_API_KEY` | 空 | API Key（本地 Ollama 可留空） |
 | `BIOA_LLM_TIMEOUT_SEC` | `60` | LLM 请求超时（秒） |
 | `BIOA_LOG_LEVEL` | `INFO` | 日志级别（写入 `<data_dir>/logs/bioa.log`，不污染 TUI） |
+| `BIOA_OUTPUT_MODE` | `project` | 结果输出位置：`project` 写入项目数据目录的 `BioA_results/`；`app` 使用安装目录 `data/workspaces/` 旧布局 |
+| `BIOA_RESULTS_DIRNAME` | `BioA_results` | 项目数据目录下的结果子目录名（仅 `output_mode=project` 生效） |
 
 LLM 未配置或调用失败时，所有编排自动降级到确定性规则模式，仍可离线完成常用流程。
 
@@ -396,13 +456,19 @@ BioA/
 │       └── classic.py      # 经典 REPL 与单次输出
 ├── skills/                 # 15 个内置技能
 ├── tests/                  # 单元 / 集成 / TUI Pilot 测试
-├── data/                   # 运行时生成（gitignored）
+├── data/                   # 安装目录运行时数据（gitignored）
 │   ├── bioa.db             # 项目、消息、上下文、任务、产物、血缘
 │   ├── logs/bioa.log       # 轮转日志（5 × 10MB）
 │   └── workspaces/<project_id>/
-│       ├── outputs/<skill>/...   # 稳定可读的项目产物
-│       ├── logs/                 # 最近执行日志
+│       ├── normalized/           # 输入适配后的规范化副本
 │       └── _runs/<run_id>/       # 每次运行的不可变归档
+│
+└── <项目数据目录>/           # 用户绑定的 data_root（原始数据保持只读）
+    ├── counts.csv / group.csv ...
+    └── BioA_results/         # 默认项目结果目录（output_mode=project）
+        ├── <skill>/...       # 各技能产物（如 differential_expression/DE_result.csv）
+        ├── logs/             # 最近一次执行日志
+        └── .bioa_results     # 标记文件：输入发现会自动跳过该目录
 ├── .env                    # 本地配置（gitignored）
 ├── .env.example
 ├── install.sh
@@ -422,6 +488,8 @@ cd /root/r_agent/BioA
 测试覆盖：
 
 - 原有的技能契约、执行器、输入体检/适配、Agent 规则/访谈/LLM 规划、7 个既有技能 R 端到端；
+- 项目目录输出布局（`BioA_results/`）、`output_mode=app` 回退、旧 workspace 产物自动迁移与
+  结果目录输入发现排除；
 - 表达数据泛化回归：TCGA 注释列/转置/Xena 表头与 barcode 分组、逐样本混合格式目录
   （TSV/GZ、无表头 HTSeq、GDC STAR counts）与输入适配、服务层 handoff 端到端；
 - `tcga_download` 本地 GDC API 夹具测试（过滤、分页/清单、MD5、样本类型与大小上限、

@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from bioa.db.models import Project, ProjectFile
 from bioa.execution.adapters import open_text
 from bioa.execution.paths import path_is_allowed
+from bioa.execution.workspace import RESULTS_MARKER
 from bioa.skills.contract import SkillContract
 
 _TABULAR_SUFFIXES = {".csv", ".tsv", ".txt"}
@@ -173,6 +174,12 @@ def scan_project_files(
             if child.name.startswith("."):
                 continue
             if child.is_dir():
+                if (
+                    child.name.lower() == "bioa_results"
+                    or (child / RESULTS_MARKER).exists()
+                ):
+                    # Never treat BioA-generated results as input data.
+                    continue
                 if depth < _MAX_DEPTH:
                     stack.append((child, depth + 1))
                 continue

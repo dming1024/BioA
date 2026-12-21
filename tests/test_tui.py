@@ -94,8 +94,12 @@ async def test_tui_welcome_slash_autocomplete_help_and_sidebar(tmp_path):
     app = BioAApp(settings=settings, project=project)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
-        assert app.query_one(WelcomeBanner)
-        assert app.sidebar.display is True
+        welcome = app.query_one(WelcomeBanner)
+        welcome_text = _plain(welcome.content)
+        assert "ui_demo" in welcome_text
+        assert "个数据文件" not in welcome_text and "条上下文" not in welcome_text
+        # Clean Claude-style startup: project sidebar is hidden by default.
+        assert app.sidebar.display is False
         assert "ui_demo" in _plain(app.topbar.query_one("#top-project").content)
 
         app.composer.focus()
@@ -126,13 +130,15 @@ async def test_tui_welcome_slash_autocomplete_help_and_sidebar(tmp_path):
         await pilot.pause(0.05)
         assert app.slash_menu.display is False
 
-        # Sidebar toggle
-        await pilot.press("ctrl+b")
-        await pilot.pause(0.05)
-        assert app.sidebar.display is False
+        # Sidebar is opt-in: first Ctrl+B opens it, second Ctrl+B hides it.
         await pilot.press("ctrl+b")
         await pilot.pause(0.05)
         assert app.sidebar.display is True
+        sidebar_text = _plain(app.sidebar.query_one("#sidebar-content").content)
+        assert "上下文" not in sidebar_text
+        await pilot.press("ctrl+b")
+        await pilot.pause(0.05)
+        assert app.sidebar.display is False
 
 
 @pytest.mark.asyncio

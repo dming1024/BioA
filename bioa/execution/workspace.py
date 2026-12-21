@@ -24,12 +24,61 @@ file. Every copied input is hashed so provenance can bind to the exact bytes.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 _SAFE = re.compile(r"^[A-Za-z0-9_.-]+$")
+DEFAULT_RESULTS_DIRNAME = "BioA_results"
+RESULTS_MARKER = ".bioa_results"
+
+
+def resolve_project_output_root(
+    data_root: str | Path | None,
+    *,
+    mode: str = "project",
+    dirname: str = DEFAULT_RESULTS_DIRNAME,
+    create: bool = False,
+) -> Path | None:
+    """Resolve the user-facing results root inside the project data folder.
+
+    Returns ``<data_root>/<dirname>`` when mode is ``project`` and the folder
+    exists/writable (or can be created with ``create=True``).  Returns ``None``
+    for ``mode=app``, missing/unwritable data roots or unsafe dirnames so the
+    caller can fall back to the legacy installation workspace.
+    """
+    if str(mode or "project").strip().lower() == "app":
+        return None
+    if not data_root:
+        return None
+    root = Path(data_root).expanduser()
+    try:
+        if not root.is_dir():
+            return None
+    except OSError:
+        return None
+    name = (dirname or DEFAULT_RESULTS_DIRNAME).strip() or DEFAULT_RESULTS_DIRNAME
+    if name in (".", "..") or Path(name).is_absolute() or "/" in name or "\\" in name:
+        name = DEFAULT_RESULTS_DIRNAME
+    target = root / name
+    try:
+        if target.exists():
+            if not target.is_dir() or not os.access(target, os.W_OK):
+                return None
+        else:
+            if not os.access(root, os.W_OK):
+                return None
+            if not create:
+                return target.resolve()
+            target.mkdir(parents=True, exist_ok=True)
+        marker = target / RESULTS_MARKER
+        if create and not marker.exists():
+            marker.write_text("BioA results directory\n", encoding="utf-8")
+        return target.resolve()
+    except OSError:
+        return None
 
 
 def _safe_component(value: str, what: str) -> str:
@@ -56,17 +105,42 @@ class ProjectWorkspace:
     runs: Path
 
     @classmethod
-    def create(cls, base: str | Path, project_id: str) -> "ProjectWorkspace":
+    def create(
+        cls,
+        base: str | Path,
+        project_id: str,
+        *,
+        output_root: str | Path | None = None,
+    ) -> "ProjectWorkspace":
         project_id = _safe_component(project_id, "project id")
-        root = Path(base) / project_id
+        technical_root = Path(base) / project_id
+        runs = technical_root / "_runs"
+        if output_root is not None:
+            # Project-folder layout: artifacts live directly under
+            # <data_root>/BioA_results/<skill>/... while run archives stay in
+            # the installation data directory.
+            root = Path(output_root)
+            outputs = root
+            logs = root / "logs"
+        else:
+            root = technical_root
+            outputs = root / "outputs"
+            logs = root / "logs"
         ws = cls(
             root=root,
-            outputs=root / "outputs",
-            logs=root / "logs",
-            runs=root / "_runs",
+            outputs=outputs,
+            logs=logs,
+            runs=runs,
         )
         for path in (ws.outputs, ws.logs, ws.runs):
             path.mkdir(parents=True, exist_ok=True)
+        if output_root is not None:
+            try:
+                marker = outputs / RESULTS_MARKER
+                if not marker.exists():
+                    marker.write_text("BioA results directory\n", encoding="utf-8")
+            except OSError:
+                pass
         return ws
 
 
@@ -123,7 +197,8 @@ def promote_artifact(
     rel_output_path: str,
     sha256: str,
     run_id: str,
-) -> tuple[Path, str]:
+    return_root: Path | None = None,
+) -> tuple[str, Path]:
     """Copy a run output into the project-level outputs tree.
 
     Returns ``(project_relative_path, target_path)`` where the relative path is
@@ -148,13 +223,14 @@ def promote_artifact(
         raise ValueError(f"output escapes project outputs: {rel_output_path!r}")
 
     project_root = project_outputs.parent.resolve()
+    base_root = Path(return_root).resolve() if return_root is not None else project_root
     if target.exists():
         if sha256_file(target) == sha256:
-            return (target.relative_to(project_root).as_posix(), target)
+            return (target.resolve().relative_to(base_root).as_posix(), target)
         suffix = target.suffix
         stem = target.name[: -len(suffix)] if suffix else target.name
         target = target.with_name(f"{stem}_{run_id}{suffix}")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
-    return (target.relative_to(project_root).as_posix(), target)
+    return (target.resolve().relative_to(base_root).as_posix(), target)

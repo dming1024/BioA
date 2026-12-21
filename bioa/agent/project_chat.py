@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass, field
@@ -90,7 +91,12 @@ from bioa.execution.preflight import (
     validate_contrast_against_group,
 )
 from bioa.execution.runner import ExecutionError
-from bioa.execution.service import ExecutionOutcome, execute_and_record
+from bioa.execution.service import (
+    ExecutionOutcome,
+    execute_and_record,
+    migrate_project_outputs,
+)
+from bioa.execution.workspace import resolve_project_output_root
 from bioa.skills.contract import (
     ParamSpec,
     SkillContract,
@@ -99,6 +105,8 @@ from bioa.skills.contract import (
     path_matches_input_spec,
 )
 from bioa.skills.registry import SkillRegistry, discover
+
+logger = logging.getLogger("bioa.project_chat")
 
 VALID_ACTIONS = ("message", "confirm", "cancel")
 _TERMINAL_STATES = {"completed", "failed", "cancelled", "blocked"}
@@ -1592,6 +1600,12 @@ def _execute_task(
     task.state = "executing"
     clear_pending_proposal(db, project.id)
     db.flush()
+    output_root = resolve_project_output_root(
+        project.data_root,
+        mode=settings.output_mode,
+        dirname=settings.results_dirname,
+        create=True,
+    )
     try:
         outcome = execute_and_record(
             db,
@@ -1602,6 +1616,7 @@ def _execute_task(
             settings.data_dir,
             confirmed_by="user_turn",
             trigger_message_id=user_msg.id,
+            project_output_root=output_root,
         )
     except (SkillContractError, ExecutionError) as exc:
         task.state = "failed"
@@ -2211,6 +2226,21 @@ def handle_project_chat(
             if candidate.is_file():
                 extra_roots.append(str(candidate.resolve()))
     roots = combined_roots(project.data_root, extra_roots)
+    # Migrate legacy installation-workspace outputs into the project folder
+    # before loading artifacts/memory so every downstream view sees new paths.
+    legacy_outputs = Path(settings.data_dir) / "workspaces" / project.id / "outputs"
+    if legacy_outputs.is_dir():
+        target_root = resolve_project_output_root(
+            project.data_root,
+            mode=settings.output_mode,
+            dirname=settings.results_dirname,
+            create=True,
+        )
+        if target_root is not None:
+            try:
+                migrate_project_outputs(db, project.id, settings.data_dir, target_root)
+            except Exception:  # pragma: no cover - migration must not block chat
+                logger.exception("failed to migrate legacy project outputs")
     files = discover_project_files(db, project, roots)
     artifacts = artifact_catalog(db, project.id)
     files = _augment_files_with_artifacts(files, artifacts)
