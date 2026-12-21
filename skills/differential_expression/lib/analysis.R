@@ -298,21 +298,32 @@ run_de <- function(inputs, params, output_dir) {
   floor_p <- if (length(pos)) min(pos) else .Machine$double.eps
   p[!is.finite(p) | p <= 0] <- floor_p
   y <- -log10(p)
-  col <- ifelse(sig, ifelse(res_df$logFC > 0, "#d62728", "#1f77b4"), "grey70")
-  volcano <- file.path(output_dir, "volcano.png")
-  grDevices::png(volcano, width = 1200, height = 900, res = 150)
-  on.exit(grDevices::dev.off(), add = TRUE)
-  graphics::plot(res_df$logFC, y, pch = 20, cex = 0.5, col = col,
-                 xlab = sprintf("log2 fold change (%s / %s)", treatment, control),
-                 ylab = "-log10(p-value)",
-                 main = sprintf("Volcano: %s (%s)", contrast, method))
-  graphics::abline(v = c(-lfc_cut, lfc_cut), lty = 2, col = "grey40")
-  graphics::abline(h = -log10(padj_cut), lty = 2, col = "grey40")
-  graphics::legend("topleft",
-                   legend = c(sprintf("Up (%d)", n_up), sprintf("Down (%d)", n_down)),
-                   col = c("#d62728", "#1f77b4"), pch = 20, bty = "n")
-  grDevices::dev.off()
-  on.exit()
+  plot_df <- data.frame(
+    logFC = res_df$logFC,
+    neglog10p = y,
+    direction = ifelse(sig, ifelse(res_df$logFC > 0, "Up", "Down"), "NS"),
+    stringsAsFactors = FALSE
+  )
+  plot_df <- plot_df[is.finite(plot_df$logFC) & is.finite(plot_df$neglog10p), , drop = FALSE]
+  plot_df$direction <- factor(plot_df$direction, levels = c("Up", "Down", "NS"))
+  sem <- bioa_semantic_colors()
+  p <- ggplot2::ggplot(plot_df,
+                       ggplot2::aes(x = logFC, y = neglog10p, colour = direction)) +
+    ggplot2::geom_point(size = 1.5, alpha = 0.8) +
+    ggplot2::scale_colour_manual(
+      values = c(Up = sem[["up"]], Down = sem[["down"]], NS = sem[["ns"]]),
+      labels = c(Up = sprintf("Up (%d)", n_up),
+                 Down = sprintf("Down (%d)", n_down), NS = "NS"),
+      drop = FALSE) +
+    ggplot2::geom_vline(xintercept = c(-lfc_cut, lfc_cut),
+                        linetype = 2, colour = "grey40") +
+    ggplot2::geom_hline(yintercept = -log10(padj_cut),
+                        linetype = 2, colour = "grey40") +
+    ggplot2::labs(x = sprintf("log2 fold change (%s / %s)", treatment, control),
+                  y = "-log10(p-value)", colour = NULL,
+                  title = sprintf("Volcano: %s (%s)", contrast, method)) +
+    bioa_theme(15)
+  bioa_save(p, file.path(output_dir, "volcano.png"))
 
   cat(sprintf(
     "[DE] expression_type=%s inference_type=%s method=%s contrast=%s tested=%d significant=%d (up %d / down %d)\n",

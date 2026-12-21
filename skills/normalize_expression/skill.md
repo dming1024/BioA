@@ -65,6 +65,11 @@ params:
       type: integer
       default: 500
       description: "Number of most-variable genes used for the PCA plot."
+    palette:
+      type: string
+      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito]
+      default: npg
+      description: "SCI-grade discrete palette for group colors in the PCA plot (default npg)."
 outputs:
   - artifact: normalized_matrix
     kind: table
@@ -90,7 +95,7 @@ outputs:
     kind: figure
     path: outputs/normalized_pca.png
 dependencies:
-  r_packages: [edgeR, jsonlite]
+  r_packages: [edgeR, ggplot2, jsonlite]
 validation:
   min_samples: 2
 ---
@@ -113,6 +118,7 @@ validation:
 - `gene_lengths`：仅 `method=tpm` 时需要，提供基因 ID 与长度（bp）两列表格；若用户要 TPM 但未提供长度表，应说明 TPM 需要基因长度并请用户提供。
 - `min_count` / `min_samples`：低表达过滤规则，默认 count ≥ 10 且在至少 1 个样本中满足。
 - `top_variable_genes`：PCA 使用的高变基因数，默认 500。
+- `palette`：PCA 分组配色方案（npg/lancet/nejm/jama/aaas/jco/okabe_ito），默认 `npg`；用户有偏好时按其选择。
 
 ## 产出
 

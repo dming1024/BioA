@@ -89,7 +89,7 @@ outputs:
     kind: figure
     path: outputs/volcano.png
 dependencies:
-  r_packages: [edgeR, limma]
+  r_packages: [edgeR, limma, ggplot2]
   r_optional: [DESeq2]
 validation:
   min_filtered_genes: 10

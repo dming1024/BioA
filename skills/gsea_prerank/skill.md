@@ -75,6 +75,8 @@ outputs:
   - artifact: gsea_plot
     kind: figure
     path: outputs/gsea_plot.png
+dependencies:
+  r_packages: [ggplot2, jsonlite]
 ---
 
 # gsea_prerank

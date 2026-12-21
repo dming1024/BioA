@@ -268,29 +268,42 @@ run_gsea_prerank <- function(inputs, params, output_dir) {
   )
   .rda_write_json(summary_obj, file.path(output_dir, "gsea_summary.json"))
 
-  png(file.path(output_dir, "gsea_plot.png"), width = 1200, height = 900, res = 150)
-  on.exit(grDevices::dev.off(), add = TRUE)
   if (nrow(out)) {
     top <- utils::head(out, 10L)
-    ord <- rev(seq_len(nrow(top)))
-    vals <- top$NES[ord]
+    vals <- top$NES
     if (all(is.na(vals))) vals <- rep(0, length(vals))
-    cols <- ifelse(!is.na(top$padj[ord]) & top$padj[ord] < padj_cut,
-                   ifelse(vals >= 0, "#d62728", "#1f77b4"), "grey60")
-    graphics::par(mar = c(5, 10, 4, 2) + 0.1)
-    graphics::barplot(vals, names.arg = top$pathway[ord], horiz = TRUE,
-                      las = 1, cex.names = 0.7, col = cols, border = NA,
-                      xlab = "Normalized enrichment score (NES)",
-                      main = sprintf("Pre-ranked GSEA (%s, %d genes)", metric,
-                                     length(stats_vec)))
-    graphics::abline(v = 0, col = "grey40", lty = 2)
+    sig_flag <- !is.na(top$padj) & top$padj < padj_cut
+    plot_df <- data.frame(
+      pathway = top$pathway,
+      NES = vals,
+      group = ifelse(sig_flag,
+                     ifelse(vals >= 0, "Up (significant)", "Down (significant)"),
+                     "Not significant"),
+      stringsAsFactors = FALSE
+    )
+    plot_df <- plot_df[order(plot_df$NES), , drop = FALSE]
+    plot_df$pathway <- factor(plot_df$pathway, levels = unique(plot_df$pathway))
+    sem <- bioa_semantic_colors()
+    p <- ggplot2::ggplot(plot_df,
+                         ggplot2::aes(x = NES, y = pathway, fill = group)) +
+      ggplot2::geom_col(width = 0.7) +
+      ggplot2::scale_fill_manual(
+        values = c(`Up (significant)` = sem[["up"]],
+                   `Down (significant)` = sem[["down"]],
+                   `Not significant` = sem[["ns"]]),
+        drop = FALSE) +
+      ggplot2::geom_vline(xintercept = 0, linetype = 2, colour = "grey40") +
+      ggplot2::labs(x = "Normalized enrichment score (NES)", y = "",
+                    fill = NULL,
+                    title = sprintf("Pre-ranked GSEA (%s, %d genes)", metric,
+                                    length(stats_vec))) +
+      bioa_theme(15) +
+      ggplot2::theme(axis.text.y = ggplot2::element_text(size = 9))
   } else {
-    graphics::plot.new()
-    graphics::title(main = "No gene sets tested")
-    graphics::text(0.5, 0.5, "No gene sets passed size/overlap filters")
+    p <- bioa_empty_plot("No gene sets tested",
+                         "No gene sets passed size/overlap filters")
   }
-  grDevices::dev.off()
-  on.exit()
+  bioa_save(p, file.path(output_dir, "gsea_plot.png"))
   cat(sprintf("[gsea_prerank] genes=%d sets_tested=%d significant=%d\n",
               length(stats_vec), nrow(out), n_sig))
   invisible(summary_obj)

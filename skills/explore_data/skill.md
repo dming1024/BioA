@@ -38,6 +38,11 @@ params:
       type: integer
       default: 500
       description: "Number of most-variable genes used for PCA."
+    palette:
+      type: string
+      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito]
+      default: npg
+      description: "SCI-grade discrete palette for group colors in the PCA plot (default npg)."
 outputs:
   - artifact: sample_qc
     kind: table
@@ -61,6 +66,8 @@ outputs:
     path: outputs/pca.png
 validation:
   min_samples: 2
+dependencies:
+  r_packages: [ggplot2, jsonlite]
 ---
 
 # explore_data
@@ -77,6 +84,7 @@ validation:
 
 - `counts` 与 `group`：项目文件中自动匹配；未找到时请用户提供路径或附件。
 - `top_variable_genes`：PCA 使用的最高变基因数，默认 500，通常无需追问。
+- `palette`：PCA 分组配色方案（npg/lancet/nejm/jama/aaas/jco/okabe_ito），默认 `npg`；用户有偏好时按其选择。
 
 ## 产出
 

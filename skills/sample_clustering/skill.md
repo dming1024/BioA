@@ -48,6 +48,11 @@ params:
       enum: [average, complete, ward.D2]
       default: average
       description: "Hierarchical clustering linkage method."
+    palette:
+      type: string
+      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito]
+      default: npg
+      description: "SCI-grade discrete palette for sample-group annotation colors (default npg)."
 outputs:
   - artifact: sample_correlation
     kind: table
@@ -76,6 +81,8 @@ outputs:
   - artifact: correlation_heatmap
     kind: figure
     path: outputs/correlation_heatmap.png
+dependencies:
+  r_packages: [ggplot2, pheatmap, jsonlite]
 validation:
   min_samples: 2
 ---
@@ -97,6 +104,7 @@ validation:
 - `top_variable_genes`：参与相关计算的高变基因数，默认 500。
 - `n_clusters`：聚类数，默认 2；实际簇数不会超过样本数。
 - `linkage`：默认 `average`；用户指定 complete/ward.D2 时按指定值。
+- `palette`：热图分组注释配色（npg/lancet/nejm/jama/aaas/jco/okabe_ito），默认 `npg`；用户有偏好时按其选择。
 
 ## 产出
 

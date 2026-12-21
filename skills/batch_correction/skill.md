@@ -64,6 +64,11 @@ params:
       enum: [limma]
       default: limma
       description: "Batch correction method (limma::removeBatchEffect on log2-CPM)."
+    palette:
+      type: string
+      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito]
+      default: npg
+      description: "SCI-grade discrete palette for batch colors in the PCA plot (default npg)."
 outputs:
   - artifact: corrected_matrix
     kind: table
@@ -91,7 +96,7 @@ outputs:
     kind: figure
     path: outputs/pca_before_after.png
 dependencies:
-  r_packages: [edgeR, limma, jsonlite]
+  r_packages: [edgeR, limma, ggplot2, jsonlite]
 validation:
   min_samples: 2
 ---
@@ -108,6 +113,7 @@ validation:
 
 ## 必须澄清的问题
 
+- `palette`：分组配色方案（npg/lancet/nejm/jama/aaas/jco/okabe_ito），默认 `npg`；用户有偏好时按其选择。
 - `counts` 与 `metadata`：优先继承项目已有输入；metadata 需包含样本 ID、批次列及可选分组列。
 - `batch_field`：批次列名；未提供时自动识别 batch/plate/run/lane/center/批次 等列；找不到时列出 metadata 可用列请用户指定。
 - `group_field`：希望保留的生物学分组列（如 condition/group）；未提供时尝试自动识别，若找不到会在结果中警告。

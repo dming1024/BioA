@@ -55,7 +55,8 @@
   )
 }
 
-.rda_pca_plot <- function(expr, group_labels, top_n, path, title) {
+.rda_pca_plot <- function(expr, group_labels, top_n, path, title,
+                          palette = "npg") {
   if (nrow(expr) < 2L) stop("fewer than 2 genes available for PCA")
   gene_var <- apply(expr, 1L, stats::var)
   gene_var[!is.finite(gene_var)] <- 0
@@ -70,25 +71,23 @@
   labs <- if (is.null(group_labels)) rep("all", ncol(expr)) else group_labels
   labs[is.na(labs) | !nzchar(labs)] <- "NA"
   groups <- sort(unique(labs))
-  pal <- grDevices::hcl.colors(max(3L, length(groups)), palette = "Dark 3")
-  cols <- pal[match(labs, groups)]
-  grDevices::png(path, width = 1200, height = 900, res = 150)
-  on.exit(grDevices::dev.off(), add = TRUE)
-  graphics::par(mar = c(5, 5, 4, 8) + 0.1)
-  xlim <- range(pc1, na.rm = TRUE)
-  ylim <- range(pc2, na.rm = TRUE)
-  if (diff(xlim) == 0) xlim <- xlim + c(-1, 1)
-  if (diff(ylim) == 0) ylim <- ylim + c(-1, 1)
-  graphics::plot(pc1, pc2, pch = 19, col = cols, cex = 1.3,
-                 xlim = xlim, ylim = ylim,
-                 xlab = sprintf("PC1 (%.1f%%)", var_pct[1]),
-                 ylab = sprintf("PC2 (%.1f%%)", if (length(var_pct) >= 2) var_pct[2] else 0),
-                 main = title)
-  graphics::text(pc1, pc2, labels = colnames(expr), pos = 3, cex = 0.65, offset = 0.35)
-  graphics::legend("topright", legend = groups, col = pal[match(groups, groups)],
-                   pch = 19, bty = "n", inset = c(-0.18, 0))
-  grDevices::dev.off()
-  on.exit()
+  pca_df <- data.frame(
+    PC1 = pc1, PC2 = pc2, sample = colnames(expr),
+    group = factor(labs, levels = groups), stringsAsFactors = FALSE
+  )
+  pal <- stats::setNames(bioa_palette(palette, length(groups)), groups)
+  p <- ggplot2::ggplot(pca_df,
+                       ggplot2::aes(x = PC1, y = PC2, colour = group)) +
+    ggplot2::geom_point(size = 3) +
+    ggplot2::geom_text(ggplot2::aes(label = sample), size = 2.5,
+                       vjust = -0.7, show.legend = FALSE) +
+    ggplot2::scale_colour_manual(values = pal, drop = FALSE) +
+    ggplot2::labs(
+      x = sprintf("PC1 (%.1f%%)", var_pct[1]),
+      y = sprintf("PC2 (%.1f%%)", if (length(var_pct) >= 2) var_pct[2] else 0),
+      colour = "Group", title = title) +
+    bioa_theme(15)
+  bioa_save(p, path)
   list(pc1_var = as.numeric(var_pct[1]),
        pc2_var = as.numeric(if (length(var_pct) >= 2) var_pct[2] else 0),
        n_genes_used = length(keep))
@@ -213,7 +212,8 @@ run_normalize_expression <- function(inputs, params, output_dir) {
   if (!is.finite(top_var) || top_var < 2L) top_var <- 500L
   pca_res <- .rda_pca_plot(log_expr, group_labels, top_var,
                            file.path(output_dir, "normalized_pca.png"),
-                           sprintf("Normalized expression PCA (%s)", method))
+                           sprintf("Normalized expression PCA (%s)", method),
+                           palette = as.character(params$palette)[1])
 
   normalization_text <- switch(method,
     tmm_log2cpm = "TMM-normalized log2(CPM + 1)",

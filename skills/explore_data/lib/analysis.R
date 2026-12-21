@@ -112,24 +112,30 @@ run_explore <- function(inputs, params, output_dir) {
     pct <- round(100 * (pca$sdev^2) / sum(pca$sdev^2), 2)
     pc1_var <- pct[1]
     pc2_var <- pct[2]
-    png(file.path(output_dir, "pca.png"), width = 1200, height = 900, res = 150)
-    on.exit(grDevices::dev.off(), add = TRUE)
     groups <- factor(meta$group)
-    cols <- grDevices::rainbow(nlevels(groups))[as.integer(groups)]
-    graphics::plot(scores[, 1], scores[, 2], pch = 20, cex = 1.4, col = cols,
-                   xlab = sprintf("PC1 (%.2f%%)", pct[1]),
-                   ylab = sprintf("PC2 (%.2f%%)", pct[2]),
-                   main = "PCA (log2 CPM, most variable genes)")
-    graphics::legend("topright", legend = levels(groups),
-                     col = grDevices::rainbow(nlevels(groups)), pch = 20, bty = "n")
-    grDevices::dev.off()
-    on.exit()
+    pca_df <- data.frame(
+      PC1 = scores[, 1],
+      PC2 = scores[, 2],
+      sample = rownames(scores),
+      group = groups,
+      stringsAsFactors = FALSE
+    )
+    pal <- stats::setNames(bioa_palette_from_params(params, nlevels(groups)),
+                           levels(groups))
+    p <- ggplot2::ggplot(pca_df,
+                         ggplot2::aes(x = PC1, y = PC2, colour = group)) +
+      ggplot2::geom_point(size = 3) +
+      ggplot2::scale_colour_manual(values = pal, drop = FALSE) +
+      ggplot2::labs(x = sprintf("PC1 (%.2f%%)", pct[1]),
+                    y = sprintf("PC2 (%.2f%%)", pct[2]),
+                    colour = "Group",
+                    title = "PCA (log2 CPM, most variable genes)") +
+      bioa_theme(15)
+    bioa_save(p, file.path(output_dir, "pca.png"))
   } else {
-    png(file.path(output_dir, "pca.png"), width = 1200, height = 900, res = 150)
-    graphics::plot.new()
-    graphics::title(main = "PCA unavailable")
-    graphics::text(0.5, 0.5, "Insufficient variable genes/samples for PCA")
-    grDevices::dev.off()
+    bioa_save(bioa_empty_plot("PCA unavailable",
+                              "Insufficient variable genes/samples for PCA"),
+              file.path(output_dir, "pca.png"))
   }
 
   summary_obj <- list(

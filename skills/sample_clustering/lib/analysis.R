@@ -52,34 +52,38 @@
   )
 }
 
-.rda_draw_cluster_heatmap <- function(cor_mat, meta, linkage, path) {
+.rda_draw_cluster_heatmap <- function(cor_mat, meta, linkage, path,
+                                      palette = "npg") {
   ann <- data.frame(group = as.character(meta$group), row.names = meta$sample,
                     stringsAsFactors = FALSE)
+  groups <- sort(unique(as.character(meta$group)))
+  pal <- stats::setNames(bioa_palette(palette, length(groups)), groups)
+  ann_colors <- list(group = pal)
   heat_cols <- grDevices::colorRampPalette(c("#2166ac", "white", "#b2182b"))(100)
   if (requireNamespace("pheatmap", quietly = TRUE)) {
+    bioa_open_device(path)
     ok <- tryCatch({
       pheatmap::pheatmap(
         cor_mat,
         color = heat_cols,
         annotation_col = ann,
+        annotation_colors = ann_colors,
         clustering_distance_rows = "correlation",
         clustering_distance_cols = "correlation",
         clustering_method = linkage,
         display_numbers = TRUE,
         number_format = "%.2f",
-        fontsize = 8,
+        fontsize = 11,
         angle_col = 45,
         main = "Sample correlation (log2 CPM, top variable genes)",
-        filename = path,
-        width = 9,
-        height = 8,
-        silent = TRUE
+        silent = FALSE
       )
       TRUE
     }, error = function(e) FALSE)
+    grDevices::dev.off()
     if (ok) return(invisible(TRUE))
   }
-  grDevices::png(path, width = 1200, height = 1000, res = 150)
+  bioa_open_device(path)
   on.exit(grDevices::dev.off(), add = TRUE)
   graphics::heatmap(
     cor_mat,
@@ -194,7 +198,8 @@ run_sample_clustering <- function(inputs, params, output_dir) {
   .rda_write_json(summary_obj, file.path(output_dir, "clustering_summary.json"))
 
   .rda_draw_cluster_heatmap(cor_mat, meta, linkage,
-                            file.path(output_dir, "correlation_heatmap.png"))
+                            file.path(output_dir, "correlation_heatmap.png"),
+                            palette = as.character(params$palette)[1])
 
   cat(sprintf("[sample_clustering] samples=%d genes_used=%d clusters=%d\n",
               nrow(meta), length(keep), length(unique(clusters))))

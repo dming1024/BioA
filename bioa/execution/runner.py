@@ -65,6 +65,8 @@ def _glue_source(contract: SkillContract) -> str:
         "                           simplifyVector = FALSE)\n"
         'output_dir <- file.path(workspace, "outputs")\n'
         "dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)\n"
+        f"shared_plot <- {_r_str(str(Path(__file__).resolve().parent / 'plot_style.R'))}\n"
+        "if (file.exists(shared_plot)) source(shared_plot)\n"
         f"source(file.path(skill_dir, {_r_str(contract.entrypoint.file)}))\n"
         f"fn <- get({_r_str(contract.entrypoint.call)})\n"
         "res <- fn(inputs = spec$inputs, params = spec$params, output_dir = output_dir)\n"

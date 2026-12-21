@@ -150,41 +150,48 @@
        n_genes = length(keep))
 }
 
-.rda_draw_pca_pair <- function(before, after, batch, group, path) {
+.rda_draw_pca_pair <- function(before, after, batch, group, path, palette = "npg") {
   batches <- sort(unique(batch))
-  pal <- grDevices::hcl.colors(max(3L, length(batches)), palette = "Dark 3")
-  batch_cols <- pal[match(batch, batches)]
-  if (is.null(group)) {
-    pch <- rep(19L, length(batch))
-    group_levels <- NULL
-  } else {
+  pal <- stats::setNames(bioa_palette(palette, length(batches)), batches)
+  sample_names <- names(before$pc1)
+  if (is.null(sample_names)) sample_names <- names(after$pc1)
+  if (is.null(sample_names)) sample_names <- as.character(seq_along(before$pc1))
+  has_group <- !is.null(group) && any(!is.na(group) & nzchar(as.character(group)))
+  if (has_group) {
     group_levels <- sort(unique(group))
-    pch <- c(19L, 17L, 15L, 18L, 8L, 4L)[(match(group, group_levels) - 1L) %% 6L + 1L]
+    group_lab <- factor(as.character(group), levels = group_levels)
+  } else {
+    group_lab <- factor(rep("All", length(batch)))
   }
-  grDevices::png(path, width = 1800, height = 800, res = 150)
-  on.exit(grDevices::dev.off(), add = TRUE)
-  graphics::par(mfrow = c(1, 2), mar = c(5, 5, 4, 2) + 0.1)
-  for (panel in list(list(coords = before, title = "Before batch correction"),
-                     list(coords = after, title = "After batch correction"))) {
-    pc <- panel$coords
-    graphics::plot(pc$pc1, pc$pc2, pch = pch, col = batch_cols, cex = 1.3,
-                   xlab = sprintf("PC1 (%.1f%%)", pc$var1),
-                   ylab = sprintf("PC2 (%.1f%%)", pc$var2),
-                   main = panel$title)
-    if (length(pc$pc1) <= 60L) {
-      graphics::text(pc$pc1, pc$pc2, labels = names(pc$pc1), pos = 3,
-                     cex = 0.55, offset = 0.3)
-    }
+  make_df <- function(pc, panel_title, panel_label) {
+    data.frame(
+      PC1 = as.numeric(pc$pc1),
+      PC2 = as.numeric(pc$pc2),
+      sample = sample_names,
+      Batch = factor(as.character(batch), levels = batches),
+      Group = group_lab,
+      panel = sprintf("%s (PC1 %.1f%%, PC2 %.1f%%)",
+                      panel_title, pc$var1, pc$var2),
+      stringsAsFactors = FALSE
+    )
   }
-  graphics::legend("topright", legend = batches, col = pal[seq_along(batches)],
-                   pch = 19, bty = "n", title = "Batch")
-  if (!is.null(group_levels)) {
-    graphics::legend("bottomright", legend = group_levels,
-                     pch = c(19L, 17L, 15L, 18L, 8L, 4L)[seq_along(group_levels)],
-                     col = "grey30", bty = "n", title = "Group")
+  plot_df <- rbind(
+    make_df(before, "Before batch correction", "before"),
+    make_df(after, "After batch correction", "after")
+  )
+  plot_df$panel <- factor(plot_df$panel, levels = unique(plot_df$panel))
+  p <- ggplot2::ggplot(plot_df,
+                       ggplot2::aes(x = PC1, y = PC2, colour = Batch, shape = Group)) +
+    ggplot2::geom_point(size = 2.8) +
+    ggplot2::scale_colour_manual(values = pal, drop = FALSE) +
+    ggplot2::labs(x = "PC1", y = "PC2", title = "Batch correction PCA") +
+    ggplot2::facet_wrap(~panel, ncol = 1, scales = "free") +
+    bioa_theme(15)
+  if (nrow(plot_df) <= 120L) {
+    p <- p + ggplot2::geom_text(ggplot2::aes(label = sample), size = 2.2,
+                                vjust = -0.7, show.legend = FALSE)
   }
-  grDevices::dev.off()
-  on.exit()
+  bioa_save(p, path)
 }
 
 run_batch_correction <- function(inputs, params, output_dir) {
@@ -359,7 +366,8 @@ run_batch_correction <- function(inputs, params, output_dir) {
   .rda_write_csv(out_df, file.path(output_dir, "corrected_expression.csv"))
 
   .rda_draw_pca_pair(before_coords, after_coords, batch, group,
-                     file.path(output_dir, "pca_before_after.png"))
+                     file.path(output_dir, "pca_before_after.png"),
+                     palette = as.character(params$palette)[1])
 
   batch_counts <- table(batch)
   summary_obj <- list(

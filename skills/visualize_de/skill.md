@@ -68,6 +68,8 @@ outputs:
   - artifact: top_genes_bar
     kind: figure
     path: outputs/top_genes.png
+dependencies:
+  r_packages: [ggplot2, jsonlite]
 ---
 
 # visualize_de

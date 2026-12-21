@@ -228,26 +228,36 @@ run_enrichment <- function(inputs, params, output_dir) {
   )
   .rda_write_json(summary_obj, file.path(output_dir, "enrichment_summary.json"))
 
-  png(file.path(output_dir, "enrichment.png"), width = 1200, height = 900, res = 150)
-  on.exit(grDevices::dev.off(), add = TRUE)
   if (nrow(res)) {
     top <- utils::head(res, 10L)
     score <- -log10(pmax(top$padj, .Machine$double.xmin))
-    ord <- rev(seq_len(nrow(top)))
-    graphics::par(mar = c(5, 10, 4, 2) + 0.1)
-    graphics::barplot(score[ord], names.arg = top$pathway[ord], horiz = TRUE,
-                      las = 1, cex.names = 0.7,
-                      col = ifelse(top$padj[ord] < padj_cut, "#d62728", "grey60"),
-                      border = NA, xlab = "-log10(adjusted p-value)",
-                      main = sprintf("Enrichment (%s, %d selected genes)",
-                                     direction, n))
+    plot_df <- data.frame(
+      pathway = top$pathway,
+      score = score,
+      significant = ifelse(!is.na(top$padj) & top$padj < padj_cut,
+                           "Significant", "Not significant"),
+      stringsAsFactors = FALSE
+    )
+    plot_df <- plot_df[order(plot_df$score), , drop = FALSE]
+    plot_df$pathway <- factor(plot_df$pathway, levels = unique(plot_df$pathway))
+    sem <- bioa_semantic_colors()
+    p <- ggplot2::ggplot(plot_df,
+                         ggplot2::aes(x = score, y = pathway, fill = significant)) +
+      ggplot2::geom_col(width = 0.7) +
+      ggplot2::scale_fill_manual(
+        values = c(Significant = sem[["up"]], `Not significant` = sem[["ns"]]),
+        drop = FALSE) +
+      ggplot2::labs(x = "-log10(adjusted p-value)", y = "",
+                    fill = NULL,
+                    title = sprintf("Enrichment (%s, %d selected genes)",
+                                    direction, n)) +
+      bioa_theme(15) +
+      ggplot2::theme(axis.text.y = ggplot2::element_text(size = 9))
   } else {
-    graphics::plot.new()
-    graphics::title(main = "No gene sets tested")
-    graphics::text(0.5, 0.5, sprintf("%d selected genes; no overlap with gene sets", n))
+    p <- bioa_empty_plot("No gene sets tested",
+                         sprintf("%d selected genes; no overlap with gene sets", n))
   }
-  grDevices::dev.off()
-  on.exit()
+  bioa_save(p, file.path(output_dir, "enrichment.png"))
   cat(sprintf("[enrichment] direction=%s selected=%d sets_tested=%d significant=%d\n",
               direction, n, nrow(res), n_sig_pathway))
   invisible(summary_obj)

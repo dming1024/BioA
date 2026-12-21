@@ -84,26 +84,30 @@ run_visualize_de <- function(inputs, params, output_dir) {
   )
   .rda_write_json(summary_obj, file.path(output_dir, "viz_summary.json"))
 
-  png(file.path(output_dir, "top_genes.png"), width = 1200, height = 900, res = 150)
-  on.exit(grDevices::dev.off(), add = TRUE)
   plot_df <- top
   plot_df <- plot_df[!is.na(plot_df$logFC), , drop = FALSE]
   if (nrow(plot_df)) {
     plot_df <- plot_df[order(plot_df$logFC), , drop = FALSE]
-    cols <- ifelse(plot_df$direction == "up", "#d62728",
-                   ifelse(plot_df$direction == "down", "#1f77b4", "grey60"))
-    graphics::par(mar = c(5, 9, 4, 2) + 0.1)
-    graphics::barplot(plot_df$logFC, names.arg = plot_df$gene, horiz = TRUE,
-                      las = 1, cex.names = 0.7, col = cols, border = NA,
-                      xlab = "log2 fold change",
-                      main = sprintf("Top %d genes by significance", nrow(plot_df)))
-    graphics::abline(v = c(-lfc_cut, lfc_cut), lty = 2, col = "grey40")
+    plot_df$gene <- factor(plot_df$gene, levels = plot_df$gene)
+    sem <- bioa_semantic_colors()
+    plot_df$direction <- factor(plot_df$direction, levels = c("up", "down", "ns"))
+    p <- ggplot2::ggplot(plot_df,
+                         ggplot2::aes(x = logFC, y = gene, fill = direction)) +
+      ggplot2::geom_col(width = 0.7) +
+      ggplot2::scale_fill_manual(
+        values = c(up = sem[["up"]], down = sem[["down"]], ns = sem[["ns"]]),
+        labels = c(up = "Up", down = "Down", ns = "NS"), drop = FALSE) +
+      ggplot2::geom_vline(xintercept = c(-lfc_cut, lfc_cut),
+                          linetype = 2, colour = "grey40") +
+      ggplot2::labs(x = "log2 fold change", y = "", fill = "Direction",
+                    title = sprintf("Top %d genes by significance", nrow(plot_df))) +
+      bioa_theme(15) +
+      ggplot2::theme(axis.text.y = ggplot2::element_text(size = 9))
   } else {
-    graphics::plot.new()
-    graphics::title(main = "No genes with finite logFC to plot")
+    p <- bioa_empty_plot("Top genes by significance",
+                         "No genes with finite logFC to plot")
   }
-  grDevices::dev.off()
-  on.exit()
+  bioa_save(p, file.path(output_dir, "top_genes.png"))
   cat(sprintf("[visualize_de] genes=%d significant=%d plotted=%d\n",
               nrow(df), n_up + n_down, nrow(top)))
   invisible(summary_obj)

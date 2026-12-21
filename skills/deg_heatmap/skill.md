@@ -68,6 +68,11 @@ params:
       type: boolean
       default: true
       description: "Whether to hierarchically cluster columns (samples)."
+    palette:
+      type: string
+      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito]
+      default: npg
+      description: "SCI-grade discrete palette for sample-group annotation colors (default npg)."
 outputs:
   - artifact: deg_genes
     kind: table
@@ -93,7 +98,7 @@ outputs:
     kind: figure
     path: outputs/deg_heatmap.png
 dependencies:
-  r_packages: [pheatmap, jsonlite]
+  r_packages: [pheatmap, ggplot2, jsonlite]
 validation:
   min_samples: 2
 ---
@@ -109,6 +114,7 @@ validation:
 
 ## 必须澄清的问题
 
+- `palette`：分组配色方案（npg/lancet/nejm/jama/aaas/jco/okabe_ito），默认 `npg`；用户有偏好时按其选择。
 - `counts` / `group` / `de_result`：优先继承项目已有输入与最新 `de_result` 产物；若尚无差异结果，先引导运行 `differential_expression`。
 - `top_n`：热图展示基因数，默认 30。
 - `lfc_cutoff` / `padj_cutoff`：显著基因阈值，默认 1.0 / 0.05。

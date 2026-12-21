@@ -180,11 +180,26 @@ def _trigger_matches(keyword: str, text: str) -> bool:
     return kw in text
 
 
+def _mask_contrast_spans(text: str) -> str:
+    """Blank out explicit contrast specifications (e.g. ``MSI vs MSS``).
+
+    Group labels in a contrast can collide with another skill's trigger (for
+    example ``MSI`` triggering ``msi_score_calculation``). Skill-keyword
+    detection should ignore those labels; if no other trigger matches, the
+    contrast itself selects differential expression.
+    """
+    masked = text
+    for pattern in (_CONTRAST_RE, _CN_CONTRAST_RE):
+        masked = pattern.sub(" ", masked)
+    return masked
+
+
 def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
     # Ignore file paths / filenames when detecting skill keywords so a path
     # like "/data/rda_ora_test/de_result.csv" does not trigger "ora".
     raw = _SKILL_PATH_RE.sub(" ", (content or ""))
     text = raw.lower()
+    trigger_text = _mask_contrast_spans(text)
     dl_match = _DOWNLOAD_REQUEST_RE.search(text)
     ex_match = _EXTRACT_INTENT_RE.search(text)
     if "geo_download" in registry:
@@ -207,7 +222,7 @@ def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
         contract = registry.get(skill_name)
         keywords = contract.triggers or SKILL_KEYWORDS.get(skill_name, ())
         hit_len = max(
-            (len(k) for k in keywords if k and _trigger_matches(k, text)),
+            (len(k) for k in keywords if k and _trigger_matches(k, trigger_text)),
             default=0,
         )
         if hit_len <= 0:
@@ -220,7 +235,7 @@ def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
         return best[2]
     # Word-boundary check for English "de".
     if "differential_expression" in registry and re.search(
-        r"(?<![a-z0-9_])de(?![a-z0-9_])", text
+        r"(?<![a-z0-9_])de(?![a-z0-9_])", trigger_text
     ):
         return "differential_expression"
     # An explicit contrast specification (e.g. "MSI vs MSS/EMT") implies DE.

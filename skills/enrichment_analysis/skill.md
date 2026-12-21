@@ -95,6 +95,8 @@ outputs:
   - artifact: enrichment_plot
     kind: figure
     path: outputs/enrichment.png
+dependencies:
+  r_packages: [ggplot2, jsonlite]
 ---
 
 # enrichment_analysis
