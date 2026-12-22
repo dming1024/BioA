@@ -180,13 +180,13 @@ run_roc_analysis <- function(inputs, params, output_dir) {
     ggplot2::scale_y_continuous(limits = c(0, 1), expand = c(0.01, 0.01)) +
     ggplot2::labs(x = "1 - Specificity", y = "Sensitivity",
                   colour = NULL, title = "ROC curves") +
-    bioa_theme(15) +
+    bioa_theme_from_params(params) +
     ggplot2::theme(legend.position = c(0.98, 0.02),
                    legend.justification = c(1, 0),
                    legend.background = ggplot2::element_rect(fill = NA, colour = NA),
                    legend.key = ggplot2::element_rect(fill = NA, colour = NA),
                    legend.text = ggplot2::element_text(size = 10))
-  bioa_save(p_roc, file.path(output_dir, "roc_plot.png"))
+  bioa_save_from_params(p_roc, file.path(output_dir, "roc_plot.png"), params)
 
   # ---- boxplots ----
   n_panel <- min(length(score_cols), 6)
@@ -205,7 +205,8 @@ run_roc_analysis <- function(inputs, params, output_dir) {
     box_df <- do.call(rbind, box_list)
     box_df$marker <- factor(box_df$marker,
                             levels = plot_cols[plot_cols %in% names(box_list)])
-    sem <- bioa_semantic_colors()
+    style <- bioa_style_from_params(params)
+    sem <- bioa_semantic_colors(style$palette)
     p_box <- ggplot2::ggplot(box_df,
                              ggplot2::aes(x = group, y = score, fill = group)) +
       ggplot2::geom_boxplot(outlier.shape = NA, width = 0.6) +
@@ -216,14 +217,15 @@ run_roc_analysis <- function(inputs, params, output_dir) {
                           ncol = min(3L, length(unique(box_df$marker)))) +
       ggplot2::labs(x = "", y = "Score",
                     title = "Marker score by outcome group") +
-      bioa_theme(15) +
+      bioa_theme_from_params(params) +
       ggplot2::theme(legend.position = "none",
                      axis.text.x = ggplot2::element_text(size = 9),
                      strip.text = ggplot2::element_text(size = 10))
   } else {
-    p_box <- bioa_empty_plot("Marker score by outcome group", "insufficient data")
+    p_box <- bioa_empty_plot("Marker score by outcome group", "insufficient data",
+                             params = params)
   }
-  bioa_save(p_box, file.path(output_dir, "boxplot.png"))
+  bioa_save_from_params(p_box, file.path(output_dir, "boxplot.png"), params)
 
   cat(sprintf("[roc_analysis] markers=%d best=%s AUC=%.3f\n",
               nrow(metrics), metrics$marker[best_idx], metrics$auc[best_idx]))

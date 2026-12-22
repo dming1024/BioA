@@ -231,17 +231,19 @@ run_msi_score_calculation <- function(inputs, params, output_dir) {
     count = as.numeric(vals),
     stringsAsFactors = FALSE
   )
+  style <- bioa_style_from_params(params)
   p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = category, y = count, fill = category)) +
     ggplot2::geom_col(width = 0.7, show.legend = FALSE) +
-    ggplot2::scale_fill_manual(values = bioa_palette("npg", nrow(plot_df))) +
-    ggplot2::geom_text(ggplot2::aes(label = count), vjust = -0.4, size = 4) +
+    ggplot2::scale_fill_manual(values = bioa_palette_from_params(params, nrow(plot_df))) +
+    ggplot2::geom_text(ggplot2::aes(label = count), vjust = -0.4,
+                       size = style$label_size + 1) +
     ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0, 0.12))) +
     ggplot2::labs(x = "", y = "Count",
                   title = sprintf("MSI score = %d (panel n = %d)",
                                   msi_score, nrow(ref_df))) +
-    bioa_theme(15) +
+    bioa_theme_from_params(params) +
     ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 30, hjust = 1))
-  bioa_save(p, file.path(output_dir, "msi_score_plot.png"))
+  bioa_save_from_params(p, file.path(output_dir, "msi_score_plot.png"), params)
 
   cat(sprintf("[msi_score_calculation] sample=%s score=%d markers=%d observed=%d\n",
               sample_id, msi_score, nrow(ref_df), sum(n_var > 0)))

@@ -227,7 +227,8 @@ run_ppi_network_analysis <- function(inputs, params, output_dir) {
     pal <- bioa_palette_from_params(params, max(vcomp))
     pal[vcomp]
   }
-  bioa_open_device(file.path(output_dir, "network_plot.png"))
+  style <- bioa_style_from_params(params)
+  bioa_open_device_from_params(file.path(output_dir, "network_plot.png"), params)
   on.exit(grDevices::dev.off(), add = TRUE)
   oldpar <- graphics::par(mar = c(1, 1, 3, 1))
   on.exit(graphics::par(oldpar), add = TRUE)
@@ -237,7 +238,8 @@ run_ppi_network_analysis <- function(inputs, params, output_dir) {
     vertex.size = pmin(4 + sqrt(vdeg) * 2.5, 16),
     vertex.label = ifelse(igraph::V(plot_graph)$name %in% head(hub_out$gene, 20),
                           igraph::V(plot_graph)$name, NA),
-    vertex.label.cex = 0.65, vertex.label.color = "black",
+    vertex.label.cex = max(0.4, style$label_size / 5),
+    vertex.label.color = "black",
     vertex.frame.color = "white",
     edge.color = grDevices::adjustcolor("grey60", 0.5),
     edge.width = 0.7,

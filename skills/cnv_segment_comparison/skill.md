@@ -59,6 +59,61 @@ params:
       enum: [log2, cn]
       default: log2
       description: "Which segment metric to draw in the overview plots."
+    style:
+      type: object
+      default: {}
+      description: >-
+        Visualization style overrides (all sub-fields optional; omitted fields
+        keep defaults or the previous run's style). Supports multi-turn
+        refinement such as "use Nature style", "larger font", "rotate labels".
+      properties:
+        theme:
+          type: string
+          enum: [classic, minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco]
+          default: classic
+          description: "Theme preset: classic (default), minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco."
+        palette:
+          type: string
+          enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito, viridis, heat, set1, pastel, custom_blue_red]
+          description: "Discrete color palette (omit to use the legacy palette param or npg)."
+        font_size:
+          type: integer
+          default: 15
+          description: "Base font size for the theme (default 15)."
+        label_size:
+          type: number
+          default: 3
+          description: "Data-label / gene-annotation text size (default 3)."
+        label_rotation:
+          type: boolean
+          default: false
+          description: "Rotate x-axis labels by 45 degrees (or heatmap column labels)."
+        show_grid:
+          type: boolean
+          default: false
+          description: "Show major background grid lines."
+        background:
+          type: string
+          enum: [white, transparent, dark]
+          default: white
+          description: "Figure background: white (default), transparent, or dark."
+        font_family:
+          type: string
+          enum: [sans, serif]
+          default: sans
+          description: "Font family: sans (default) or serif."
+        width:
+          type: number
+          default: 6
+          description: "Figure width in inches (default 6)."
+        height:
+          type: number
+          default: 6
+          description: "Figure height in inches (default 6)."
+        dpi:
+          type: integer
+          default: 300
+          description: "Figure resolution in DPI (default 300)."
 outputs:
   - artifact: compared_cnv
     kind: table
@@ -91,6 +146,11 @@ outputs:
   - artifact: overview_case2
     kind: figure
     path: outputs/overview_resistant.png
+environment:
+  profile: bioa-base
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [data.table, ggplot2, jsonlite]
 
@@ -132,3 +192,11 @@ dependencies:
 - `chromosome` 自动去除 `chr` 前缀并规范为 1–22/X/Y 排序；其他 contig 不进入总览图，但仍参与基因比较。
 - 若两个样本没有共同基因，`compared_cnv.csv` 仅含表头，summary 记录 `n_genes_compared=0` 与警告。
 - 极端的 log2/cn 值在绘图时被截断到 [-5, 5]（与原脚本一致）。
+
+## 可视化样式与多轮调整
+
+- 所有图表支持 `style` 对象（可只传要修改的字段）：`theme` / `palette` / `font_size` / `label_size` / `label_rotation` / `show_grid` / `width` / `height` / `dpi`。
+- 主题预设：`classic`（默认）、`minimal`、`nature`、`lancet`、`nejm`、`jama`、`aaas`、`jco`。
+- 用户提出“换成 Nature 风格”“字体大一点”“旋转标签”“加网格”“换 Lancet 配色”“图调宽一点”等要求时，只修改对应的 `style` 字段，并沿用上次的输入与分析参数；统计分析结果保持不变。
+- 执行后的 summary JSON 会记录实际生效的 `style` 与 `figures` 元数据，下一轮可直接在此基础上继续微调。
+

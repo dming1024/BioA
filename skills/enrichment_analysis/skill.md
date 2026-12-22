@@ -65,6 +65,61 @@ params:
       enum: [auto, demo, go_bp, go_cc, go_mf]
       default: auto
       description: "When no GMT is supplied: auto falls back to bundled GO BP gene sets for human gene symbols (or demo sets for g01-style demo ids); demo/go_bp/go_cc/go_mf force a collection."
+    style:
+      type: object
+      default: {}
+      description: >-
+        Visualization style overrides (all sub-fields optional; omitted fields
+        keep defaults or the previous run's style). Supports multi-turn
+        refinement such as "use Nature style", "larger font", "rotate labels".
+      properties:
+        theme:
+          type: string
+          enum: [classic, minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco]
+          default: classic
+          description: "Theme preset: classic (default), minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco."
+        palette:
+          type: string
+          enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito, viridis, heat, set1, pastel, custom_blue_red]
+          description: "Discrete color palette (omit to use the legacy palette param or npg)."
+        font_size:
+          type: integer
+          default: 15
+          description: "Base font size for the theme (default 15)."
+        label_size:
+          type: number
+          default: 3
+          description: "Data-label / gene-annotation text size (default 3)."
+        label_rotation:
+          type: boolean
+          default: false
+          description: "Rotate x-axis labels by 45 degrees (or heatmap column labels)."
+        show_grid:
+          type: boolean
+          default: false
+          description: "Show major background grid lines."
+        background:
+          type: string
+          enum: [white, transparent, dark]
+          default: white
+          description: "Figure background: white (default), transparent, or dark."
+        font_family:
+          type: string
+          enum: [sans, serif]
+          default: sans
+          description: "Font family: sans (default) or serif."
+        width:
+          type: number
+          default: 6
+          description: "Figure width in inches (default 6)."
+        height:
+          type: number
+          default: 6
+          description: "Figure height in inches (default 6)."
+        dpi:
+          type: integer
+          default: 300
+          description: "Figure resolution in DPI (default 300)."
 outputs:
   - artifact: enrichment_result
     kind: table
@@ -95,8 +150,13 @@ outputs:
   - artifact: enrichment_plot
     kind: figure
     path: outputs/enrichment.png
+environment:
+  profile: bioa-transcriptomics
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
-  r_packages: [ggplot2, jsonlite]
+  r_packages: [ggplot2, jsonlite, org.Hs.eg.db, GO.db, AnnotationDbi]
 ---
 
 # enrichment_analysis
@@ -139,3 +199,11 @@ dependencies:
 
 - GMT 文件格式为每行 `基因集名<TAB>描述<TAB>基因1<TAB>基因2...`。
 - 基因集大小过滤默认 2~500；过小或过大的集合不参与检验。
+
+## 可视化样式与多轮调整
+
+- 所有图表支持 `style` 对象（可只传要修改的字段）：`theme` / `palette` / `font_size` / `label_size` / `label_rotation` / `show_grid` / `width` / `height` / `dpi`。
+- 主题预设：`classic`（默认）、`minimal`、`nature`、`lancet`、`nejm`、`jama`、`aaas`、`jco`。
+- 用户提出“换成 Nature 风格”“字体大一点”“旋转标签”“加网格”“换 Lancet 配色”“图调宽一点”等要求时，只修改对应的 `style` 字段，并沿用上次的输入与分析参数；统计分析结果保持不变。
+- 执行后的 summary JSON 会记录实际生效的 `style` 与 `figures` 元数据，下一轮可直接在此基础上继续微调。
+

@@ -10,7 +10,9 @@ BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚�
   待确认方案卡片、可折叠项目侧栏（默认隐藏，按需展开）、精简状态栏与快捷键；
 - 同时提供单次命令、`--json` 脚本模式和 `--classic` 纯文本回退；
 - 核心统计始终由 `skills/<name>/lib/analysis.R` 中的预置脚本完成，LLM 只负责
-  意图规划、参数抽取与结果解读，不生成或修改分析代码。
+  意图规划、参数抽取与结果解读，不生成或修改分析代码；
+- 可视化支持主题/配色/字号/标签旋转/网格/尺寸等 `style` 预设参数，执行后返回
+  `style` 与 `figures` 元数据，可在后续对话中做多轮样式微调（分析结果与统计参数不变）。
 
 ---
 
@@ -24,7 +26,7 @@ BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚�
 | 网页/HTTP | FastAPI + React/Vite | 已移除，无 Web 依赖 |
 | 配置前缀 | `RDA_` | `BIOA_`（相对路径固定在 BioA 根目录，不依赖启动目录） |
 | 运行依赖 | FastAPI / Uvicorn / SQLAlchemy / React | SQLAlchemy + Textual + Rich（无 FastAPI） |
-| 分析能力 | 7 个内置技能、输入自适配、上下文继承、LLM 工具调用/规则降级 | 保留并新增 `geo_download`、`metadata_group_table`、`expression_import`、`tcga_download`、`deg_heatmap`、`normalize_expression`、`batch_correction`、`gene_id_convert`（共 15 个） |
+| 分析能力 | 7 个内置技能、输入自适配、上下文继承、LLM 工具调用/规则降级 | 保留并新增 `geo_download`、`metadata_group_table`、`expression_import`、`tcga_download`、`deg_heatmap`、`normalize_expression`、`batch_correction`、`gene_id_convert`（共 27 个） |
 | 终端界面 | 简单 `input()` REPL | Textual 全屏 TUI + 经典 REPL 回退 |
 
 ---
@@ -214,9 +216,53 @@ BioA -p my_rnaseq --confirm
   （自动继承上游 de_result，生成新方案）
 ❯ 结果有哪些显著基因？
   （直接基于记忆与产物问答，不重跑分析）
+❯ 可视化 top 5 差异基因
+  （生成 visualize_de 方案并确认）
+❯ 换成 Nature 风格，把 TP53 标出来
+  （只修改 style.theme/palette 与 highlight_genes，沿用上次输入与参数）
+❯ 字体大一点
+  （基于上一轮样式相对调整 font_size，其余样式保持不变）
 ```
 
-### 3.6 安装 R 包
+### 3.6 首次使用：R 运行时与 R 包
+
+BioA 的 Python 部分只依赖 `uv`/Python ≥ 3.11；但所有分析技能都由预置 R 脚本执行，
+因此分析机器需要 R 运行时（`Rscript`）和对应 R 包。
+
+- **环境检查**：
+  ```bash
+  BioA --doctor
+  ```
+  会检查 Python、技能库、数据目录、数据库、R 运行时、技能声明的必需/可选 R 包和 LLM 配置。
+  若未找到 `Rscript`，会输出当前系统的安装命令与处理步骤。
+
+- **自动安装 R 运行时**（新机器没有 R 时推荐）：
+  ```bash
+  BioA --install-r
+  # 只查看将执行的安装命令，不实际安装
+  BioA --install-r --dry-run
+  ```
+  会按系统类型（Debian/Ubuntu、RHEL/CentOS/Alibaba Linux、Alpine、macOS、Windows）
+  调用可用的包管理器安装 R 及常用编译依赖；非 root 用户需要 sudo 权限。
+  若自动安装不可用，`BioA --doctor` 会给出可手动执行的命令。
+
+- **安装技能所需的 R 包**：
+  ```bash
+  BioA --install-r-packages
+  ```
+  读取技能契约中声明的必需包（如 `edgeR`、`limma`、`ggplot2`、`jsonlite`、`pheatmap`、
+  `survival`、`pROC`、`igraph`、`data.table`、`gridExtra`、`WGCNA`、`AnnotationDbi`、
+  `org.Hs.eg.db`），依次尝试多个 CRAN 镜像与 Bioconductor，并逐个验证是否可加载。
+
+- **首次运行自动补装**：即使没有提前安装 R 包，执行分析技能失败时 BioA 也会从错误
+  信息中识别缺失包并自动尝试安装，然后重试分析；缺少系统编译依赖或 R 版本冲突时会
+  停止重试并明确报告原因。
+
+- **没有 R 时的行为**：Python 命令行/TUI、项目管理、技能浏览与对话规划仍可启动；
+  方案卡片会提示缺少 R；确认执行时会返回明确的安装指引（而不是直接崩溃），
+  聊天中询问“安装 R / 没有 R”也会得到平台对应的安装步骤。
+
+### 3.7 安装 R 包
 
 直接用自然语言提出即可，例如：
 
@@ -231,6 +277,104 @@ BioA -p my_rnaseq --confirm
 形式的 GitHub 包），每次尝试后都会重新验证 `requireNamespace()`，直到安装成功；如果遇到
 明显的环境冲突（例如 R 版本不满足包要求、缺少系统编译库、R 库目录不可写）会停止重试并给出
 明确原因。若某个分析技能在执行时因缺少 R 包失败，BioA 也会自动尝试安装缺失包并重试执行。
+
+### 3.8 Conda/Mamba 与 Docker 部署
+
+**Conda/Mamba 一键环境（推荐，适合生信用户）**
+
+```bash
+./install.sh --conda
+```
+
+- 自动查找 `mamba` / `micromamba` / `conda`，创建或更新隔离环境
+  （默认 `bioa_env`，可用 `BIOA_CONDA_ENV` 或 `BIOA_CONDA_PREFIX` 指定）；
+- 在同一个 Conda 环境中安装 `python=3.11`、`r-base>=4.3` 与 BioA；
+- 通过 `BioA --install-r-packages` 优先使用 conda-forge/bioconda 安装 R 包，
+  失败时自动回退到 CRAN/Bioconductor；
+- 生成 `~/.local/bin/BioA` 包装脚本，通过 `mamba run` 启动，未手动激活环境也可用。
+
+默认 `./install.sh` 仍保留原有 uv + `.venv` 方式；两种后端互不影响。
+包安装后端可通过 `BIOA_PKG_BACKEND=auto|conda|rscript` 控制，默认 `auto`
+（BioA 运行在 Conda 环境中时优先 conda），也可设置
+`BIOA_AUTO_INSTALL_R_PACKAGES=false` 关闭确认执行前的自动补包。
+
+**Docker 容器部署（隔离本地环境）**
+
+仓库提供 `Dockerfile`（基于 Miniforge，预装 Python 3.11、R 及技能所需 R 包）。
+
+```bash
+# 构建镜像
+docker build -t rdax/bioa:latest .
+
+# 推荐启动方式：把当前目录作为项目数据目录 /data，BioA 状态放在 ~/.bioa
+docker run -it --rm \
+  -v "$(pwd):/data" \
+  -v "$HOME/.bioa:/data/bioa" \
+  -v "$HOME/.bioa.env:/app/BioA/.env:ro" \
+  rdax/bioa:latest BioA /data
+
+# 可写成别名（注意挂载路径：BioA 的 data_dir 默认锚定在项目根目录，
+# 容器内通过 BIOA_DATA_DIR=/data/bioa 持久化数据库与日志）
+alias bioa='docker run -it --rm -v "$(pwd):/data" -v "$HOME/.bioa:/data/bioa" -v "$HOME/.bioa.env:/app/BioA/.env:ro" rdax/bioa:latest BioA /data'
+
+# 手动进入容器检查环境
+docker run -it --rm rdax/bioa:latest BioA --doctor
+```
+
+注意：
+- 容器内项目结果写入挂载目录下的 `/data/BioA_results/`，状态/数据库位于 `/data/bioa/`；
+- 不要将包含 API Key 的 `.env` 构建进镜像，使用只读挂载或 `-e` 传入；
+- 镜像预装重包体积较大；如只需要轻量环境，可使用本地 `.venv`/Conda 按需懒加载。
+
+### 3.8.1 双轨环境管理（uv App + Mamba 分析 Profile）
+
+- **App 层**：`uv` 管理的 `.venv` 只负责 BioA 核心 Python 依赖；
+- **分析层**：`mamba/micromamba/conda` 管理的 R 环境按 **技能组 Profile** 隔离在
+  `BIOA_ENV_ROOT`（默认 `<BioA>/envs/`）下，而不是每个技能单独一个环境：
+
+| Profile | 典型技能 | 包内容 |
+|---|---|---|
+| `bioa-base` | `visualize_de`、`explore_data`、`expression_import`、`deg_heatmap`、`sample_clustering` 等 | `r-base`、ggplot2、jsonlite、data.table、pheatmap、gridExtra、ggrepel |
+| `bioa-transcriptomics` | `differential_expression`、`normalize_expression`、`batch_correction`、`enrichment_analysis`、`gsea_prerank`、`gene_id_convert` | base + edgeR、limma、DESeq2、fgsea、org.Hs.eg.db、GO.db、AnnotationDbi |
+| `bioa-omics` | `wgcna_coexpression`、`survival_analysis`、`roc_analysis`、`ppi_network_analysis` | base + WGCNA、survival、pROC、igraph |
+| `bioa-singlecell` | 后续 Seurat/Scanpy 可选技能 | base + r-seurat、scanpy、anndata、umap-learn |
+
+- 每个 `skill.md` 可声明 `environment.profile / r_version / auto_create`；R 包仍通过
+  `dependencies.r_packages` 使用逻辑包名，由 `EnvManager` 统一映射到 conda 包名。
+- 解析顺序：已有 profile 环境且包完整 → 直接使用 `<prefix>/bin/Rscript`；
+  `auto` 模式下若当前 R 已满足技能依赖 → 继续使用当前 `Rscript`（兼容 Docker/已有服务器）；
+  否则在用户确认执行后由 `EnvManager` 在文件锁保护下懒创建/补装 profile 环境；
+  mamba 不可用或创建失败时回退当前 `Rscript` + CRAN/Bioconductor 安装器。
+- 每个 profile 环境写入 `.bioa_env.json`（spec hash、R/包版本、创建记录），并纳入
+  `run_manifest.json` 的 `environment` 字段，供审计与 `BioA --replay` 使用。
+- `BioA --doctor` 显示分析环境 backend、manager、env_root 与已创建 profile。
+- 相关测试：`tests/test_env_manager.py`（profile 解析、懒创建、缺包补装、失败回退、
+  聊天提案警告与确认后创建）。
+
+### 3.9 首次初始化、社区技能与可复现运行
+
+```bash
+# 首次初始化：检测环境，生成镜像 Rprofile、Conda 建议脚本、.env
+BioA --init
+# 可选：把受管镜像配置块写入 ~/.Rprofile（默认不修改家目录）
+BioA --init --write-home-rprofile
+
+# 从 Git 仓库安装第三方社区技能（校验 skill.md 契约，安装到 data/community_skills/）
+BioA --skill-install https://github.com/owner/my-bioa-skills
+BioA --skill-install /path/to/repo --skill-ref main --skill-force
+
+# 复现历史运行（使用归档输入副本与原始参数，逐产物比对 SHA-256）
+BioA --replay <run_id>
+BioA --replay <run_id> --json
+```
+
+- 每次技能执行都会生成 `run_manifest_<run_id>.json`（位于项目结果目录
+  `BioA_results/<skill>/`），记录输入哈希、参数、技能/Python/R 版本、平台、随机种子与
+  产物哈希；同一 manifest 也保存在 `_runs/<run_id>/run_manifest.json`。
+- 社区技能与内置技能使用同一套契约校验；同名内置技能不可被覆盖。第三方技能包含本地
+  可执行脚本，请只安装可信来源。
+- “太乱/标签重叠”类反馈会触发简化：隐藏网格、旋转标签、将 `top_n` 收敛到 10、
+  多个高亮基因收敛为 1 个。
 
 ---
 
@@ -275,6 +419,15 @@ BioA --new demo --data-root /path/to/data   # 仅创建（再输入 BioA -p demo
 BioA --list-projects
 BioA --doctor
 BioA --version
+
+# 首次初始化 / R 运行时与 R 包安装
+BioA --init
+BioA --install-r [--dry-run]
+BioA --install-r-packages
+
+# 社区技能与历史复现
+BioA --skill-install https://github.com/owner/my-bioa-skills [--skill-ref main] [--skill-force]
+BioA --replay <run_id> [--json]
 
 # 清理项目（首次不带 --yes 只显示将清理的统计信息与路径）
 BioA --reset-project demo                 # 预览重置
@@ -328,7 +481,13 @@ BioA --delete-project demo --yes --purge-results  # 同时删除数据目录下�
 | `BIOA_LOG_LEVEL` | `INFO` | 日志级别（写入 `<data_dir>/logs/bioa.log`，不污染 TUI） |
 | `BIOA_OUTPUT_MODE` | `project` | 结果输出位置：`project` 写入项目数据目录的 `BioA_results/`；`app` 使用安装目录 `data/workspaces/` 旧布局 |
 | `BIOA_RESULTS_DIRNAME` | `BioA_results` | 项目数据目录下的结果子目录名（仅 `output_mode=project` 生效） |
-| `BIOA_CRAN_MIRROR` | 空 | 优先尝试的 CRAN 镜像（未设置时依次使用 cloud.r-project.org、清华、中科大镜像） |
+| `BIOA_CRAN_MIRROR` | 空 | 优先尝试的 CRAN 镜像（未设置时依次使用 cloud.r-project.org、清华、中科大、阿里云镜像） |
+| `BIOA_PKG_BACKEND` | `auto` | R 包安装后端：`auto`（Conda 环境中优先 conda）/`conda`/`rscript` |
+| `BIOA_AUTO_INSTALL_R_PACKAGES` | `true` | 确认执行分析前，是否自动尝试安装技能缺少的必需 R 包 |
+| `BIOA_ENV_ROOT` | `<BioA>/envs` | Mamba 管理的分析环境根目录（每个 profile 一个子目录） |
+| `BIOA_ANALYSIS_ENV_BACKEND` | `auto` | 分析环境后端：`auto`（已有可用 R 则复用，否则按 profile 懒创建）/`legacy`（只用当前 Rscript）/`mamba`（强制 profile 环境） |
+| `BIOA_ANALYSIS_ENV_AUTOCREATE` | `true` | 确认执行时是否允许自动创建缺失的分析环境 profile |
+| `BIOA_COMMUNITY_SKILLS_DIR` | `<BioA>/data/community_skills` | 第三方社区技能目录（`BioA --skill-install` 安装位置，自动加入技能发现） |
 
 LLM 未配置或调用失败时，所有编排自动降级到确定性规则模式，仍可离线完成常用流程。
 
@@ -364,6 +523,18 @@ BioA --doctor
 | `metadata_group_table` | 任意样本元数据表 → 对齐 counts 的 `sample,group` 表（含 TCGA barcode 缩写对齐） | `metadata`，可选 `counts`；参数 `group_field`、`sample_column` | `group`, `group_summary` |
 | `expression_import` | 异构表达数据导入（TCGA/宽矩阵/逐样本文件目录 → 标准矩阵 + 分组表） | `source`（矩阵文件或逐样本文件目录），可选 `metadata`；参数 `group_from`、`group_field`、`gene_column`、`value_column`、`fill_missing` 等 | `counts`, 可选 `group`, `sample_metadata`, `import_summary` |
 | `tcga_download` | 按 TCGA 项目从 GDC API 下载开放表达定量文件（默认 STAR - Counts） | 无；参数 `project`（如 `TCGA-LUAD`）、`workflow`、`sample_types`、`max_files`、`max_total_mb`、`base_url` | `expression_files`（逐样本 TSV）, `sample_metadata`, `download_manifest` |
+| `survival_analysis` | Kaplan-Meier 生存分析、log-rank 与 Cox 回归/森林图 | `clinical`（time/status/group 等） | `km_summary`, `cox_results`, `survival_summary`, `km_plot`, `forest_plot` |
+| `roc_analysis` | ROC/AUC、最佳 cutoff 与标记物箱线图 | `data`（二分类 outcome + marker 列） | `roc_metrics`, `roc_summary`, `roc_plot`, `boxplot` |
+| `ppi_network_analysis` | PPI 网络构建、中心性与 hub 基因、模块 | `edges`（geneA/geneB/combined_score） | `node_metrics`, `hub_genes`, `module_genes`, `ppi_summary`, `network_plot` |
+| `maf_mutation_landscape` | MAF 突变图谱、Ti/Tv 与 oncoplot | `maf` | `sample_summary`, `gene_summary`, `titv_summary`, `mutation_summary`, `oncoplot`, `top_genes_plot` |
+| `cnv_segment_comparison` | 两个样本的 CNV 片段比较与基因组概览图 | `cns_parental`, `cns_resistant` | `compared_cnv`, `cnv_summary`, `overview_case1`, `overview_case2` |
+| `drug_response_correlation` | 表达/通路评分与药物反应相关性分析 | `expression`, `drug_response`，可选 `gene_sets` | `correlation_results`, `drug_response_summary`, `top_correlations_plot` |
+| `methylation_dmr_analysis` | 差异甲基化区域分类、火山图与热图 | `dmr_result`，可选 `methylation_matrix`、`group` | `dmr_classified`, `dmr_summary`, `volcano_plot`, `dmr_heatmap` |
+| `msi_score_calculation` | MSI 评分与标志物位点统计 | `mutations`, `reference_markers` | `msi_result`, `marker_status`, `msi_summary`, `msi_plot` |
+| `mutation_comparison` | 亲本 vs 耐药样本突变比较与候选筛选 | `parental_tsv`, `resistance_tsv` | `resistance_specific`, `resistance_af_increased`, `mutation_comparison_summary`, `top_candidates_plot` |
+| `crispr_screen_qc` | CRISPR 文库/筛选质控与分布图 | `count_summary`, `counts` | `qc_summary`, `crispr_qc_summary`, `mapping_plot`, `uniformity_plot`, `count_distribution_plot` |
+| `sgrna_cut_efficiency` | sgRNA 切割效率/indel 分类统计 | `fastq`；参数 `sgRNA`、`reference` | `cut_efficiency`, `cut_efficiency_summary`, `cut_efficiency_plot` |
+| `wgcna_coexpression` | WGCNA 共表达模块与模块-性状相关性 | `expression`，可选 `traits` | `module_genes`, `module_eigengenes`, `module_trait_correlation`, `wgcna_summary`, `soft_power_plot`, `module_dendrogram`, 可选 `module_trait_heatmap` |
 
 - 输入体检与自适配：`format: profile:*` 声明会在执行前校验方向/转置、分隔符、列名、
   样本对齐、重复/空值等；可修复时生成规范化副本（原文件只读）并记录来源。
@@ -428,7 +599,11 @@ BioA --doctor
   `barcode`（TCGA 01–09 → Tumor、10–14 → Normal、20+ → Control）、`directory`（父子目录名）、
   `filename`（文件名前缀/去序号）、`group_regex` 或 `none`。
 - 逐样本合并缺失基因默认 `fill_missing=zero`（摘要记录填充数量），也可用
-  `intersection` 只保留所有文件共有基因或 `error` 报错。
+  `mean`/`median` 按行填充、`intersection` 只保留所有文件共有基因或 `error` 报错；
+  重复基因支持 `duplicate_gene_policy=sum|mean|max|first`。
+- 宽矩阵中的 `gene_length`/`effective_length` 等数值注释列会被识别并剔除；
+  摘要 `gene_cleaning.gene_id_type` 会标注 ensembl/symbol/entrez/mixed，并在
+  Ensembl ID 场景提示使用 `gene_id_convert`。
 - 产物：`counts`（`expression_matrix.csv`）、可选 `group`（`group_table.csv`）、
   `sample_metadata.csv` 与 `import_summary.json`；非计数表达值会记入摘要，下游差异分析
   自动建议 `expression_type=other`（未指定方法时默认 limma-trend，exploratory）。
@@ -467,6 +642,57 @@ BioA --doctor
 - 下载完成后 handoff 自动准备 `expression_import` 任务；继续确认即可合并矩阵并进入
   差异分析。
 
+### 可视化样式与多轮优化
+
+所有生成图片的技能（`visualize_de`、`differential_expression`、`explore_data`、
+`deg_heatmap`、`sample_clustering`、`batch_correction`、`normalize_expression`、
+`enrichment_analysis`、`gsea_prerank`、`survival_analysis`、`roc_analysis`、
+`maf_mutation_landscape`、`wgcna_coexpression` 等）都暴露同一个 `style` 对象参数：
+
+| 字段 | 取值 | 默认 | 说明 |
+|---|---|---|---|
+| `theme` | `classic` / `minimal` / `nature` / `lancet` / `cell` / `dark` / `nejm` / `jama` / `aaas` / `jco` | `classic` | 图表主题预设（坐标轴、网格、图例位置、标题样式） |
+| `palette` | `npg` / `lancet` / `nejm` / `jama` / `aaas` / `jco` / `okabe_ito` / `viridis` / `heat` / `set1` / `pastel` / `custom_blue_red` | `npg` | 离散配色；未填时兼容旧的顶层 `palette` 参数 |
+| `background` | `white` / `transparent` / `dark` | `white` | 图片背景；dark 主题自动使用深色背景 |
+| `font_family` | `sans` / `serif` | `sans` | 字体族（无衬线/衬线） |
+| `font_size` | 整数（8–36） | `15` | 主题基础字号 |
+| `label_size` | 数值（1–12） | `3` | 数据标签 / 基因标注字号 |
+| `label_rotation` | 布尔 | `false` | 旋转 x 轴标签（热图为列标签）45° |
+| `show_grid` | 布尔 | `false` | 显示主网格线 |
+| `width` / `height` | 英寸 | `6` / `6` | 图片宽高 |
+| `dpi` | 整数 | `300` | 图片分辨率 |
+
+`visualize_de` 与 `differential_expression` 还支持 `highlight_genes`（逗号分隔）：
+在条形图/火山图中标注指定基因；`visualize_de` 会将不在 top N 内的被标注基因也加入
+图中，但不改变差异统计结果。
+
+典型对话：
+
+```text
+❯ 可视化 top 10 差异基因
+❯ 确认
+❯ 换成 Nature 风格，把 TP53 标出来
+❯ 确认
+❯ 字体大一点，标签旋转
+❯ 确认
+❯ 换成 lancet 配色，加网格，width 8 height 5
+❯ 确认
+```
+
+- **元数据反馈**：每次绘图执行后，技能 summary JSON 会追加实际生效的 `style`、
+  `figures`（文件名/格式/字节数）以及高亮基因匹配情况；`visualize_de` 与
+  `differential_expression` 摘要还包含 `top_genes`、`logfc_range`、`padj_min`
+  等轻量索引，并写入项目记忆供下一轮引用。
+- **多轮继承**：样式请求只更新用户明确提到的字段（如“字体大一点”会在上一轮
+  `font_size` 基础上 +3），其余样式、分析参数与输入自动继承。
+- **结果固定**：样式微调只改变绘图与 summary 元数据；差异统计输入与参数保持不变，
+  技能确定性重跑得到相同的 `DE_result.csv` 等分析表。
+- **自然语言与 LLM 双通道**：规则模式可离线识别主题/配色/字号/旋转/网格/宽高/DPI/
+  高亮基因等中文与英文表达；LLM 模式通过工具 schema 直接填写嵌套 `style` 对象，
+  并可读取 `visual_metadata`（上一轮的样式、图形和高亮信息）。
+- **杂乱图简化**：用户反馈“太乱/拥挤/标签重叠”时，自动隐藏网格、旋转标签，
+  将 `visualize_de` 的 `top_n` 收敛到最多 10，并把多个高亮基因收敛为 1 个。
+
 ### 添加自定义技能
 
 ```text
@@ -501,12 +727,15 @@ BioA/
 │       ├── theme.tcss      # 主题样式
 │       ├── render.py       # Rich 渲染（欢迎页、表格、帮助、状态）
 │       └── classic.py      # 经典 REPL 与单次输出
-├── skills/                 # 15 个内置技能
+├── envs/                   # [Mamba] 按 profile 管理的 R 分析环境（gitignored）
+├── skills/                 # 27 个内置技能
 ├── tests/                  # 单元 / 集成 / TUI Pilot 测试
 ├── data/                   # 安装目录运行时数据（gitignored）
 │   ├── bioa.db             # 项目、消息、上下文、任务、产物、血缘
 │   ├── logs/bioa.log       # 轮转日志（5 × 10MB）
 │   ├── input_history/      # 各项目的输入框历史（↑/↓ 回溯）
+│   ├── config/             # --init 生成的 Rprofile / setup_conda_env.sh
+│   ├── community_skills/   # --skill-install 安装的第三方社区技能
 │   └── workspaces/<project_id>/
 │       ├── normalized/           # 输入适配后的规范化副本
 │       └── _runs/<run_id>/       # 每次运行的不可变归档
@@ -515,17 +744,28 @@ BioA/
     ├── counts.csv / group.csv ...
     └── BioA_results/         # 默认项目结果目录（output_mode=project）
         ├── <skill>/...       # 各技能产物（如 differential_expression/DE_result.csv）
+        │   ├── metadata.json             # 绘图技能样式/图片/高亮元数据（伴随文件）
+        │   └── run_manifest_<run_id>.json # 输入哈希/版本/随机种子/产物哈希
         ├── logs/             # 最近一次执行日志
         └── .bioa_results     # 标记文件：输入发现会自动跳过该目录
+├── docs/                   # 部署、路线图状态、开发变更文档
+├── Dockerfile / .dockerignore
 ├── .env                    # 本地配置（gitignored）
 ├── .env.example
-├── install.sh
+├── install.sh              # 支持 --venv（uv）与 --conda 后端
 └── pyproject.toml
 ```
 
 ---
 
 ## 8. 开发与测试
+
+项目开发文档：
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)：完整开发文档（架构/模块/契约/环境/测试/扩展指南）
+- [`docs/dev_changes.md`](docs/dev_changes.md)：开发变更记录（可视化、环境配置、路线图迭代）
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md)：部署策略（Conda/Docker/懒加载/初始化/双轨环境）
+- [`docs/ROADMAP_STATUS.md`](docs/ROADMAP_STATUS.md)：演进路线图逐项实现状态
+
 
 ```bash
 cd /root/r_agent/BioA
@@ -535,7 +775,7 @@ cd /root/r_agent/BioA
 
 测试覆盖：
 
-- 原有的技能契约、执行器、输入体检/适配、Agent 规则/访谈/LLM 规划、7 个既有技能 R 端到端；
+- 原有的技能契约、执行器、输入体检/适配、Agent 规则/访谈/LLM 规划、全部内置技能 R 端到端；
 - 项目目录输出布局（`BioA_results/`）、`output_mode=app` 回退、旧 workspace 产物自动迁移与
   结果目录输入发现排除；
 - 表达数据泛化回归：TCGA 注释列/转置/Xena 表头与 barcode 分组、逐样本混合格式目录
@@ -549,7 +789,20 @@ cd /root/r_agent/BioA
 - TUI Pilot 无头测试：斜杠补全、帮助、侧栏、方案取消与确认、R 执行、重启恢复、
   历史重建、项目切换、附件与未知命令、↑/↓ 输入历史与持久化、选中/整段对话复制；
 - R 包安装：自然语言/LLM 工具/规则意图识别、CRAN 多镜像与 Bioconductor 回退验证、
-  环境冲突早停、缺失包自动安装重试。
+  环境冲突早停、缺失包自动安装重试；Conda 后端优先安装与回退、执行前缺失包预检；
+- 环境与部署：R 缺失引导/`--install-r` dry-run、`--init` 配置生成、Conda 脚本、
+  Dockerfile/.dockerignore 检查、`install.sh --conda` 语法与帮助；
+- 路线图升级：输入泛化（max/mean 重复基因、mean/median 缺失填充、TPM+gene_length、
+  Ensembl 识别）、社区技能 Git 安装与契约执行、`run_manifest.json`、`--replay` 复现；
+- 弹性可视化与多轮：30 个自然语言用例批量回归（15 基础 + 10 单轮视觉 + 5 多轮），
+  主题/配色/背景/字体/高亮/杂乱图简化/多轮样式继承与 metadata.json 校验。
+
+批处理回归：
+
+```bash
+.venv/bin/python tests/run_batch_tests.py
+# 生成 tests/report_final.md（最近一次：30/30 通过）
+```
 
 调试 TUI 推荐使用 Textual Pilot 无头测试（见 `tests/test_tui.py`），或直接启动 `BioA`
 后用 `Ctrl+L` 清屏、`F1` 查看帮助。国内网络安装依赖时可指定镜像：
@@ -569,11 +822,19 @@ UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple ./install.sh
   若与当前 R 版本或系统库存在不可调和冲突，会停止重试并明确报告原因。
 - **仍是单步提案执行**：一次确认执行一个技能；多步串联通过对话继承上游产物完成，尚无 DAG
   自动编排。
+- **样式微调通过确定性重跑实现**：当前没有独立的“只重绘不重算”缓存层；多轮样式修改会用
+  继承的输入与参数重新执行对应技能（分析表结果一致，仅图表与样式元数据变化）。
 - **运行中的 R 任务不可从 TUI 中断**：`Ctrl+C` 在分析执行期间只提示等待，不会终止 R 子进程；
   R 执行受运行器超时与路径白名单约束。
 - **会话确认不是不可篡改审批**：记录 `Artifact` 与 `ProvenanceRecord`，审批/执行表的
   append-only 尚未强制化。
-- **可复现性**：R 运行时尚未生成 `renv.lock`；产物记录输入哈希、参数与工作区路径。
+- **可复现性**：每次运行生成 `run_manifest.json`（输入/产物哈希、技能/Python/R 版本、
+  随机种子）并支持 `BioA --replay <run_id>`；尚未生成 `renv.lock`/完整 lockfile。
+- **环境依赖**：分析技能需要 R 运行时；无 R 时 `BioA --init/--doctor` 会给出指引，
+  可用 `BioA --install-r` 或 `./install.sh --conda` 安装。Conda 后端依赖本机已安装
+  conda/mamba；Docker 镜像提供 `Dockerfile`，未在 CI 中执行完整镜像构建。
+- **第三方技能**：`--skill-install` 会安装可本地执行的 R/Python 脚本，仅应安装可信仓库；
+  目前尚无内核级文件系统沙箱。
 - **TUI 终端要求**：需要 UTF-8 与 256 色以上终端（Linux/macOS 常见终端、Windows Terminal 等）；
   非 TTY 或 `--classic` 自动回退纯文本模式。
 - **无网页/HTTP 接口**：这是 BioA 的有意取舍；需要自动化时使用 `BioA -m ... --json`。

@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///data/bioa.db"
     data_dir: str = "data"
     skills_dir: str = "skills"
+    community_skills_dir: str = "data/community_skills"
     # Optional compatibility override; normal data roots are confirmed in chat.
     allowed_data_roots: str = ""
     llm_provider: str = "disabled"  # ollama | openai | deepseek | disabled
@@ -64,6 +65,12 @@ class Settings(BaseSettings):
     # workspace layout.
     output_mode: str = "project"
     results_dirname: str = "BioA_results"
+    # Environment / package management
+    pkg_backend: str = "auto"  # auto | conda | rscript
+    auto_install_r_packages: bool = True
+    env_root: str = "envs"  # Mamba-managed per-profile analysis environments
+    analysis_env_backend: str = "auto"  # auto | legacy | mamba
+    analysis_env_autocreate: bool = True
     # TUI preferences
     ui_theme: str = "dark"  # dark | light
 
@@ -71,6 +78,8 @@ class Settings(BaseSettings):
     def _anchor_paths(self) -> "Settings":
         self.data_dir = _resolve_under_root(self.data_dir)
         self.skills_dir = _resolve_under_root(self.skills_dir)
+        self.community_skills_dir = _resolve_under_root(self.community_skills_dir)
+        self.env_root = _resolve_under_root(self.env_root)
         self.database_url = _normalize_database_url(self.database_url)
         return self
 

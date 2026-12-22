@@ -145,6 +145,7 @@ run_maf_mutation_landscape <- function(inputs, params, output_dir) {
   .rda_write_json(summary_obj, file.path(output_dir, "mutation_summary.json"))
 
   # ---- top genes barplot ----
+  style <- bioa_style_from_params(params)
   pal <- bioa_palette_from_params(params)
   top_genes <- head(gene_summary, max(1L, top_n))
   top_genes$gene <- factor(top_genes$gene, levels = rev(top_genes$gene))
@@ -152,13 +153,13 @@ run_maf_mutation_landscape <- function(inputs, params, output_dir) {
     ggplot2::geom_col(fill = pal[1], width = 0.7) +
     ggplot2::geom_text(ggplot2::aes(label = sprintf("%d (%.1f%%)", n_mutated_samples,
                                                     100 * frequency)),
-                       hjust = -0.1, size = 3) +
+                       hjust = -0.1, size = style$label_size) +
     ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = c(0, 0.25))) +
     ggplot2::labs(x = "Mutated samples", y = "",
                   title = "Top mutated genes") +
-    bioa_theme(15) +
+    bioa_theme_from_params(params) +
     ggplot2::theme(axis.text.y = ggplot2::element_text(size = 9))
-  bioa_save(p_bar, file.path(output_dir, "top_genes.png"))
+  bioa_save_from_params(p_bar, file.path(output_dir, "top_genes.png"), params)
 
   # ---- oncoplot ----
   plot_genes <- head(gene_summary$gene, max(1L, top_n))
@@ -196,15 +197,16 @@ run_maf_mutation_landscape <- function(inputs, params, output_dir) {
       ggplot2::scale_fill_manual(values = pal_cls, drop = FALSE, na.value = "#BDBDBD") +
       ggplot2::labs(x = "Samples", y = "", fill = "Variant",
                     title = "Oncoplot (top mutated genes)") +
-      bioa_theme(15) +
+      bioa_theme_from_params(params) +
       ggplot2::theme(axis.text.x = ggplot2::element_blank(),
                      axis.ticks.x = ggplot2::element_blank(),
                      axis.text.y = ggplot2::element_text(size = 9),
                      legend.position = "right")
-    bioa_save(p_onco, file.path(output_dir, "oncoplot.png"))
+    bioa_save_from_params(p_onco, file.path(output_dir, "oncoplot.png"), params)
   } else {
-    bioa_save(bioa_empty_plot("Oncoplot", "No mutations to plot"),
-              file.path(output_dir, "oncoplot.png"))
+    bioa_save_from_params(bioa_empty_plot("Oncoplot", "No mutations to plot",
+                                          params = params),
+              file.path(output_dir, "oncoplot.png"), params)
   }
 
   cat(sprintf("[maf_mutation_landscape] mutations=%d samples=%d genes=%d titv=%s\n",

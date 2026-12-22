@@ -120,6 +120,11 @@ outputs:
         - warnings
         - total_bytes
         - downloaded_at
+environment:
+  profile: bioa-base
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [jsonlite]
 validation: {}

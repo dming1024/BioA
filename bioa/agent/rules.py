@@ -14,6 +14,7 @@ from typing import Any
 
 from bioa.agent.extract import FieldPatch
 from bioa.agent.interview import is_affirmative
+from bioa.agent.style import has_style_cue, parse_style_text
 from bioa.execution.discovery import find_mentioned_file
 from bioa.execution.r_packages import detect_r_package_request
 from bioa.skills.contract import SkillContract, SkillContractError, check_param_value
@@ -349,14 +350,19 @@ def classify_intent(
     run_verb = has_run_verb(text)
     modify = has_modify_marker(text)
 
-    if question and not run_verb and not modify:
+    style_request = has_style_cue(text)
+    if question and not run_verb and not modify and not style_request:
         return "question", pending["skill"] if pending else None
     if requested is not None:
-        if modify and last_skill and last_skill == requested:
+        if (modify or style_request) and last_skill and last_skill == requested:
             return "modify_analysis", requested
-        if pending and pending.get("skill") == requested and modify:
+        if pending and pending.get("skill") == requested and (modify or style_request):
             return "modify_analysis", requested
         return "run_analysis", requested
+    if style_request and (pending or last_skill):
+        skill = pending["skill"] if pending else last_skill
+        if skill in registry and "style" in registry.get(skill).params:
+            return "modify_analysis", skill
     if modify and (pending or last_skill):
         skill = pending["skill"] if pending else last_skill
         return "modify_analysis", skill
@@ -731,6 +737,20 @@ def rule_extract_project(
         )
         if m:
             _add_param(contract, params, notes, "base_url", m.group(1).rstrip("/"), m.group(0))
+
+    # --- visualization style / highlight refinement ----------------------
+    style_patch, highlight_genes, highlight_clear = parse_style_text(text)
+    if "style" in contract.params and style_patch:
+        _add_param(contract, params, notes, "style", style_patch,
+                   "style request in user message")
+    if "highlight_genes" in contract.params:
+        if highlight_clear:
+            _add_param(contract, params, notes, "highlight_genes", "",
+                       "clear highlight request")
+        elif highlight_genes:
+            _add_param(contract, params, notes, "highlight_genes",
+                       ",".join(highlight_genes),
+                       "highlight genes in user message")
 
     # --- numeric params --------------------------------------------------
     for key, patterns in _NUMERIC_PATTERNS.items():

@@ -296,6 +296,8 @@ run_de <- function(inputs, params, output_dir) {
   .rda_write_csv(res_df[, c("gene", "logFC", "pvalue", "padj")],
                  file.path(output_dir, "DE_result.csv"))
 
+  highlight_genes <- bioa_parse_highlight_genes(params)
+  highlight_matched <- intersect(highlight_genes, res_df$gene)
   summary_obj <- list(
     method = method,
     requested_method = requested_method,
@@ -312,6 +314,15 @@ run_de <- function(inputs, params, output_dir) {
     n_up = as.integer(n_up),
     n_down = as.integer(n_down),
     n_filtered = as.integer(nrow(counts) - nrow(counts_f)),
+    top_genes = as.list(head(res_df$gene, 10L)),
+    top_significant_genes = as.list(head(res_df$gene[sig], 10L)),
+    logfc_range = if (any(is.finite(res_df$logFC))) {
+      as.list(range(res_df$logFC, na.rm = TRUE))
+    } else NULL,
+    padj_min = if (any(is.finite(res_df$padj))) min(res_df$padj, na.rm = TRUE) else NULL,
+    highlight_genes_requested = as.list(highlight_genes),
+    highlight_genes_matched = as.list(highlight_matched),
+    highlight_genes_missing = as.list(setdiff(highlight_genes, res_df$gene)),
     warnings = as.list(warnings),
     software = list(
       r_version = paste(R.version$major, R.version$minor, sep = "."),
@@ -329,7 +340,9 @@ run_de <- function(inputs, params, output_dir) {
   floor_p <- if (length(pos)) min(pos) else .Machine$double.eps
   p[!is.finite(p) | p <= 0] <- floor_p
   y <- -log10(p)
+  style <- bioa_style_from_params(params)
   plot_df <- data.frame(
+    gene = res_df$gene,
     logFC = res_df$logFC,
     neglog10p = y,
     direction = ifelse(sig, ifelse(res_df$logFC > 0, "Up", "Down"), "NS"),
@@ -337,7 +350,7 @@ run_de <- function(inputs, params, output_dir) {
   )
   plot_df <- plot_df[is.finite(plot_df$logFC) & is.finite(plot_df$neglog10p), , drop = FALSE]
   plot_df$direction <- factor(plot_df$direction, levels = c("Up", "Down", "NS"))
-  sem <- bioa_semantic_colors()
+  sem <- bioa_semantic_colors(style$palette)
   p <- ggplot2::ggplot(plot_df,
                        ggplot2::aes(x = logFC, y = neglog10p, colour = direction)) +
     ggplot2::geom_point(size = 1.5, alpha = 0.8) +
@@ -353,8 +366,20 @@ run_de <- function(inputs, params, output_dir) {
     ggplot2::labs(x = sprintf("log2 fold change (%s / %s)", treatment, control),
                   y = "-log10(p-value)", colour = NULL,
                   title = sprintf("Volcano: %s (%s)", contrast, method)) +
-    bioa_theme(15)
-  bioa_save(p, file.path(output_dir, "volcano.png"))
+    bioa_theme_from_params(params)
+  hl <- plot_df[plot_df$gene %in% highlight_matched, , drop = FALSE]
+  if (nrow(hl)) {
+    if (requireNamespace("ggrepel", quietly = TRUE)) {
+      p <- p + ggrepel::geom_text_repel(
+        data = hl, ggplot2::aes(label = gene), size = style$label_size,
+        show.legend = FALSE, max.overlaps = Inf)
+    } else {
+      p <- p + ggplot2::geom_text(
+        data = hl, ggplot2::aes(label = gene), size = style$label_size,
+        vjust = -0.8, check_overlap = TRUE, show.legend = FALSE)
+    }
+  }
+  bioa_save_from_params(p, file.path(output_dir, "volcano.png"), params)
 
   cat(sprintf(
     "[DE] expression_type=%s inference_type=%s method=%s contrast=%s tested=%d significant=%d (up %d / down %d)\n",

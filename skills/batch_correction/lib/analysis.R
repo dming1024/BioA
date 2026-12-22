@@ -150,9 +150,12 @@
        n_genes = length(keep))
 }
 
-.rda_draw_pca_pair <- function(before, after, batch, group, path, palette = "npg") {
+.rda_draw_pca_pair <- function(before, after, batch, group, path,
+                               palette = "npg", params = NULL) {
+  style <- bioa_style_from_params(params)
+  pal_name <- if (!is.null(params)) style$palette else palette
   batches <- sort(unique(batch))
-  pal <- stats::setNames(bioa_palette(palette, length(batches)), batches)
+  pal <- stats::setNames(bioa_palette(pal_name, length(batches)), batches)
   sample_names <- names(before$pc1)
   if (is.null(sample_names)) sample_names <- names(after$pc1)
   if (is.null(sample_names)) sample_names <- as.character(seq_along(before$pc1))
@@ -186,12 +189,13 @@
     ggplot2::scale_colour_manual(values = pal, drop = FALSE) +
     ggplot2::labs(x = "PC1", y = "PC2", title = "Batch correction PCA") +
     ggplot2::facet_wrap(~panel, ncol = 1, scales = "free") +
-    bioa_theme(15)
+    (if (is.null(params)) bioa_theme(15) else bioa_theme_from_params(params))
   if (nrow(plot_df) <= 120L) {
-    p <- p + ggplot2::geom_text(ggplot2::aes(label = sample), size = 2.2,
+    p <- p + ggplot2::geom_text(ggplot2::aes(label = sample),
+                                size = style$label_size,
                                 vjust = -0.7, show.legend = FALSE)
   }
-  bioa_save(p, path)
+  if (is.null(params)) bioa_save(p, path) else bioa_save_from_params(p, path, params)
 }
 
 run_batch_correction <- function(inputs, params, output_dir) {
@@ -367,7 +371,8 @@ run_batch_correction <- function(inputs, params, output_dir) {
 
   .rda_draw_pca_pair(before_coords, after_coords, batch, group,
                      file.path(output_dir, "pca_before_after.png"),
-                     palette = as.character(params$palette)[1])
+                     palette = as.character(params$palette)[1],
+                     params = params)
 
   batch_counts <- table(batch)
   summary_obj <- list(

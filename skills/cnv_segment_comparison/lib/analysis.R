@@ -59,7 +59,7 @@
   cns
 }
 
-.rda_plot_cns_overview <- function(cns_file, metrics) {
+.rda_plot_cns_overview <- function(cns_file, metrics, params = NULL) {
   cns <- .rda_prepare_cns(.rda_read_table(cns_file))
   cns$log2 <- ifelse(cns$log2 < -10, -5, ifelse(cns$log2 > 10, 5, cns$log2))
   cns$cn <- ifelse(cns$cn > 5, 5, cns$cn)
@@ -107,7 +107,7 @@
       title = "Genome-wide copy number segment profile",
       x = "Chromosome",
       y = if (metrics == "log2") "Segment Log2 copy ratio" else "Copy number") +
-    bioa_theme(15) +
+    (if (is.null(params)) bioa_theme(15) else bioa_theme_from_params(params)) +
     ggplot2::theme(legend.position = "none",
                    axis.text.x = ggplot2::element_text(size = 9))
   p
@@ -129,12 +129,12 @@ run_cnv_segment_comparison <- function(inputs, params, output_dir) {
   cns2 <- .rda_prepare_cns(.rda_read_table(inputs$cns_resistant))
 
   # overview plots
-  p1 <- tryCatch(.rda_plot_cns_overview(inputs$cns_parental, metrics),
+  p1 <- tryCatch(.rda_plot_cns_overview(inputs$cns_parental, metrics, params = params),
                  error = function(e) stop(paste("绘制 case1 总览图失败:", conditionMessage(e))))
-  p2 <- tryCatch(.rda_plot_cns_overview(inputs$cns_resistant, metrics),
+  p2 <- tryCatch(.rda_plot_cns_overview(inputs$cns_resistant, metrics, params = params),
                  error = function(e) stop(paste("绘制 case2 总览图失败:", conditionMessage(e))))
-  bioa_save(p1, file.path(output_dir, "overview_parental.png"))
-  bioa_save(p2, file.path(output_dir, "overview_resistant.png"))
+  bioa_save_from_params(p1, file.path(output_dir, "overview_parental.png"), params)
+  bioa_save_from_params(p2, file.path(output_dir, "overview_resistant.png"), params)
 
   # gene-level comparison (mirrors compare_cns in source script)
   explode <- function(cns) {

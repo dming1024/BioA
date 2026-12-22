@@ -67,9 +67,64 @@ params:
       description: "Number of most-variable genes used for the PCA plot."
     palette:
       type: string
-      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito]
+      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito, viridis, heat, set1, pastel, custom_blue_red]
       default: npg
       description: "SCI-grade discrete palette for group colors in the PCA plot (default npg)."
+    style:
+      type: object
+      default: {}
+      description: >-
+        Visualization style overrides (all sub-fields optional; omitted fields
+        keep defaults or the previous run's style). Supports multi-turn
+        refinement such as "use Nature style", "larger font", "rotate labels".
+      properties:
+        theme:
+          type: string
+          enum: [classic, minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco]
+          default: classic
+          description: "Theme preset: classic (default), minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco."
+        palette:
+          type: string
+          enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito, viridis, heat, set1, pastel, custom_blue_red]
+          description: "Discrete color palette (omit to use the legacy palette param or npg)."
+        font_size:
+          type: integer
+          default: 15
+          description: "Base font size for the theme (default 15)."
+        label_size:
+          type: number
+          default: 3
+          description: "Data-label / gene-annotation text size (default 3)."
+        label_rotation:
+          type: boolean
+          default: false
+          description: "Rotate x-axis labels by 45 degrees (or heatmap column labels)."
+        show_grid:
+          type: boolean
+          default: false
+          description: "Show major background grid lines."
+        background:
+          type: string
+          enum: [white, transparent, dark]
+          default: white
+          description: "Figure background: white (default), transparent, or dark."
+        font_family:
+          type: string
+          enum: [sans, serif]
+          default: sans
+          description: "Font family: sans (default) or serif."
+        width:
+          type: number
+          default: 6
+          description: "Figure width in inches (default 6)."
+        height:
+          type: number
+          default: 6
+          description: "Figure height in inches (default 6)."
+        dpi:
+          type: integer
+          default: 300
+          description: "Figure resolution in DPI (default 300)."
 outputs:
   - artifact: normalized_matrix
     kind: table
@@ -94,6 +149,11 @@ outputs:
   - artifact: normalized_pca
     kind: figure
     path: outputs/normalized_pca.png
+environment:
+  profile: bioa-transcriptomics
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [edgeR, ggplot2, jsonlite]
 validation:
@@ -135,3 +195,11 @@ validation:
 ## 注意事项
 
 - 不会自动把 log2-CPM 恢复为线性尺度；输出矩阵用于下游探索/可视化，不建议直接作为 counts 输入差异表达技能。
+
+## 可视化样式与多轮调整
+
+- 所有图表支持 `style` 对象（可只传要修改的字段）：`theme` / `palette` / `font_size` / `label_size` / `label_rotation` / `show_grid` / `width` / `height` / `dpi`。
+- 主题预设：`classic`（默认）、`minimal`、`nature`、`lancet`、`nejm`、`jama`、`aaas`、`jco`。
+- 用户提出“换成 Nature 风格”“字体大一点”“旋转标签”“加网格”“换 Lancet 配色”“图调宽一点”等要求时，只修改对应的 `style` 字段，并沿用上次的输入与分析参数；统计分析结果保持不变。
+- 执行后的 summary JSON 会记录实际生效的 `style` 与 `figures` 元数据，下一轮可直接在此基础上继续微调。
+

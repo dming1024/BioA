@@ -1,0 +1,607 @@
+[
+  {
+    "id": "basic_01_explore_qc",
+    "category": "basic",
+    "natural_language_request": "先做数据质控探索",
+    "expected_skill_hint": "explore_data",
+    "visual_constraints": {},
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "sample_qc",
+      "qc_summary",
+      "pca"
+    ]
+  },
+  {
+    "id": "basic_02_de_edger",
+    "category": "basic",
+    "natural_language_request": "比较 treated 和 control 做差异分析，用 edger",
+    "expected_skill_hint": "differential_expression",
+    "visual_constraints": {},
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "de_result",
+      "de_summary",
+      "volcano"
+    ]
+  },
+  {
+    "id": "basic_03_de_limma",
+    "category": "basic",
+    "natural_language_request": "比较 treated 和 control 做差异分析，用 limma",
+    "expected_skill_hint": "differential_expression",
+    "visual_constraints": {},
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "de_result",
+      "de_summary",
+      "volcano"
+    ]
+  },
+  {
+    "id": "basic_04_enrichment",
+    "category": "basic",
+    "natural_language_request": "对差异结果做富集分析，全部基因",
+    "expected_skill_hint": "enrichment_analysis",
+    "visual_constraints": {},
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "enrichment_result",
+      "enrichment_summary",
+      "enrichment_plot"
+    ]
+  },
+  {
+    "id": "basic_05_gsea",
+    "category": "basic",
+    "natural_language_request": "对差异结果做 GSEA 预排序富集分析",
+    "expected_skill_hint": "gsea_prerank",
+    "visual_constraints": {},
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "gsea_result",
+      "gsea_summary",
+      "gsea_plot"
+    ]
+  },
+  {
+    "id": "basic_06_deg_heatmap",
+    "category": "basic",
+    "natural_language_request": "画差异基因热图，展示前 12 个显著基因",
+    "expected_skill_hint": "deg_heatmap",
+    "visual_constraints": {},
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "deg_genes",
+      "deg_heatmap_summary",
+      "deg_heatmap"
+    ]
+  },
+  {
+    "id": "basic_07_sample_clustering",
+    "category": "basic",
+    "natural_language_request": "做样本聚类并画热图，聚成 2 类",
+    "expected_skill_hint": "sample_clustering",
+    "visual_constraints": {},
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "sample_correlation",
+      "sample_clusters",
+      "clustering_summary",
+      "correlation_heatmap"
+    ]
+  },
+  {
+    "id": "basic_08_normalize",
+    "category": "basic",
+    "natural_language_request": "把 counts 做 log2CPM 标准化",
+    "expected_skill_hint": "normalize_expression",
+    "visual_constraints": {},
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "normalized_matrix",
+      "normalize_summary",
+      "normalized_pca"
+    ]
+  },
+  {
+    "id": "basic_09_batch_correction",
+    "category": "basic",
+    "natural_language_request": "帮我去除批次效应",
+    "expected_skill_hint": "batch_correction",
+    "visual_constraints": {},
+    "fixture": "batch",
+    "expected_artifacts": [
+      "corrected_matrix",
+      "batch_summary",
+      "pca_before_after"
+    ]
+  },
+  {
+    "id": "basic_10_survival",
+    "category": "basic",
+    "natural_language_request": "做 Kaplan-Meier 生存分析",
+    "expected_skill_hint": "survival_analysis",
+    "visual_constraints": {},
+    "fixture": "survival",
+    "expected_artifacts": [
+      "km_summary",
+      "cox_results",
+      "survival_summary",
+      "km_plot",
+      "forest_plot"
+    ]
+  },
+  {
+    "id": "basic_11_roc",
+    "category": "basic",
+    "natural_language_request": "做 ROC 分析评估诊断效能",
+    "expected_skill_hint": "roc_analysis",
+    "visual_constraints": {},
+    "fixture": "roc",
+    "expected_artifacts": [
+      "roc_metrics",
+      "roc_summary",
+      "roc_plot",
+      "boxplot"
+    ]
+  },
+  {
+    "id": "basic_12_ppi",
+    "category": "basic",
+    "natural_language_request": "做 PPI 蛋白互作网络分析",
+    "expected_skill_hint": "ppi_network_analysis",
+    "visual_constraints": {},
+    "fixture": "ppi",
+    "expected_artifacts": [
+      "node_metrics",
+      "hub_genes",
+      "module_genes",
+      "ppi_summary",
+      "network_plot"
+    ]
+  },
+  {
+    "id": "basic_13_maf",
+    "category": "basic",
+    "natural_language_request": "画 MAF 突变图谱",
+    "expected_skill_hint": "maf_mutation_landscape",
+    "visual_constraints": {},
+    "fixture": "maf",
+    "expected_artifacts": [
+      "sample_summary",
+      "gene_summary",
+      "titv_summary",
+      "mutation_summary",
+      "oncoplot",
+      "top_genes_plot"
+    ]
+  },
+  {
+    "id": "basic_14_cnv",
+    "category": "basic",
+    "natural_language_request": "比较 CNV 拷贝数变异",
+    "expected_skill_hint": "cnv_segment_comparison",
+    "visual_constraints": {},
+    "fixture": "cnv",
+    "expected_artifacts": [
+      "compared_cnv",
+      "cnv_summary",
+      "overview_case1",
+      "overview_case2"
+    ]
+  },
+  {
+    "id": "basic_15_drug",
+    "category": "basic",
+    "natural_language_request": "分析药物反应相关性",
+    "expected_skill_hint": "drug_response_correlation",
+    "visual_constraints": {},
+    "fixture": "drug",
+    "expected_artifacts": [
+      "correlation_results",
+      "drug_response_summary",
+      "top_correlations_plot"
+    ]
+  },
+  {
+    "id": "viz_01_cell_transparent_rotate",
+    "category": "visual",
+    "natural_language_request": "画 top 差异基因条形图，用 Cell 风格，背景透明，标签旋转",
+    "expected_skill_hint": "visualize_de",
+    "visual_constraints": {
+      "theme": "cell",
+      "background": "transparent",
+      "label_rotation": true,
+      "target": "top_genes_bar"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "top_genes",
+      "viz_summary",
+      "top_genes_bar"
+    ],
+    "expected_style": {
+      "theme": "cell",
+      "background": "transparent",
+      "label_rotation": true
+    }
+  },
+  {
+    "id": "viz_02_dark_font",
+    "category": "visual",
+    "natural_language_request": "画 top 8 基因条形图，用 dark 主题，字体 18",
+    "expected_skill_hint": "visualize_de",
+    "visual_constraints": {
+      "theme": "dark",
+      "background": "dark",
+      "font_size": 18,
+      "target": "top_genes_bar"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "top_genes",
+      "viz_summary",
+      "top_genes_bar"
+    ],
+    "expected_style": {
+      "theme": "dark",
+      "background": "dark",
+      "font_size": 18
+    }
+  },
+  {
+    "id": "viz_03_pastel_highlight",
+    "category": "visual",
+    "natural_language_request": "可视化 top 6 差异基因，用 pastel 配色，把 g02 和 g18 标出来",
+    "expected_skill_hint": "visualize_de",
+    "visual_constraints": {
+      "palette": "pastel",
+      "highlight_genes": [
+        "g02",
+        "g18"
+      ],
+      "target": "top_genes_bar"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "top_genes",
+      "viz_summary",
+      "top_genes_bar"
+    ],
+    "expected_style": {
+      "palette": "pastel"
+    },
+    "expected_highlight_genes": [
+      "g02",
+      "g18"
+    ]
+  },
+  {
+    "id": "viz_04_nature_volcano_highlight",
+    "category": "visual",
+    "natural_language_request": "比较 treated 和 control 做差异分析，用 edger，画一个适合发表在 Nature 上的火山图，把 g01 标出来，字体 12",
+    "expected_skill_hint": "differential_expression",
+    "visual_constraints": {
+      "theme": "nature",
+      "font_size": 12,
+      "highlight_genes": [
+        "g01"
+      ],
+      "target": "volcano"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "de_result",
+      "de_summary",
+      "volcano"
+    ],
+    "expected_style": {
+      "theme": "nature",
+      "palette": "npg",
+      "font_size": 12
+    },
+    "expected_highlight_genes": [
+      "g01"
+    ]
+  },
+  {
+    "id": "viz_05_heatmap_transparent_pastel",
+    "category": "visual",
+    "natural_language_request": "画差异基因热图，背景透明，用 pastel 配色，字体 14",
+    "expected_skill_hint": "deg_heatmap",
+    "visual_constraints": {
+      "background": "transparent",
+      "palette": "pastel",
+      "font_size": 14,
+      "target": "deg_heatmap"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "deg_genes",
+      "deg_heatmap_summary",
+      "deg_heatmap"
+    ],
+    "expected_style": {
+      "background": "transparent",
+      "palette": "pastel",
+      "font_size": 14
+    }
+  },
+  {
+    "id": "viz_06_clustering_blue_red",
+    "category": "visual",
+    "natural_language_request": "做样本聚类并画热图，换成 custom_blue_red 配色",
+    "expected_skill_hint": "sample_clustering",
+    "visual_constraints": {
+      "palette": "custom_blue_red",
+      "target": "correlation_heatmap"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "sample_correlation",
+      "sample_clusters",
+      "clustering_summary",
+      "correlation_heatmap"
+    ],
+    "expected_style": {
+      "palette": "custom_blue_red"
+    }
+  },
+  {
+    "id": "viz_07_explore_minimal_viridis_grid",
+    "category": "visual",
+    "natural_language_request": "先做数据质控探索，换成 minimal 主题，用 viridis 配色，加网格，宽 8 高 5",
+    "expected_skill_hint": "explore_data",
+    "visual_constraints": {
+      "theme": "minimal",
+      "palette": "viridis",
+      "show_grid": true,
+      "width": 8,
+      "height": 5,
+      "target": "pca"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "sample_qc",
+      "qc_summary",
+      "pca"
+    ],
+    "expected_style": {
+      "theme": "minimal",
+      "palette": "viridis",
+      "show_grid": true,
+      "width": 8,
+      "height": 5
+    }
+  },
+  {
+    "id": "viz_08_batch_cell_set1",
+    "category": "visual",
+    "natural_language_request": "帮我去除批次效应，换成 Cell 风格，用 set1 配色",
+    "expected_skill_hint": "batch_correction",
+    "visual_constraints": {
+      "theme": "cell",
+      "palette": "set1",
+      "target": "pca_before_after"
+    },
+    "fixture": "batch",
+    "expected_artifacts": [
+      "corrected_matrix",
+      "batch_summary",
+      "pca_before_after"
+    ],
+    "expected_style": {
+      "theme": "cell",
+      "palette": "set1"
+    }
+  },
+  {
+    "id": "viz_09_survival_nature_heat",
+    "category": "visual",
+    "natural_language_request": "做 Kaplan-Meier 生存分析，用 Nature 风格，用 heat 配色",
+    "expected_skill_hint": "survival_analysis",
+    "visual_constraints": {
+      "theme": "nature",
+      "palette": "heat",
+      "target": "km_plot"
+    },
+    "fixture": "survival",
+    "expected_artifacts": [
+      "km_summary",
+      "cox_results",
+      "survival_summary",
+      "km_plot",
+      "forest_plot"
+    ],
+    "expected_style": {
+      "theme": "nature",
+      "palette": "heat"
+    }
+  },
+  {
+    "id": "viz_10_roc_minimal_blue_red",
+    "category": "visual",
+    "natural_language_request": "做 ROC 分析，换成 minimal 主题，用 custom_blue_red 配色",
+    "expected_skill_hint": "roc_analysis",
+    "visual_constraints": {
+      "theme": "minimal",
+      "palette": "custom_blue_red",
+      "target": "roc_plot"
+    },
+    "fixture": "roc",
+    "expected_artifacts": [
+      "roc_metrics",
+      "roc_summary",
+      "roc_plot",
+      "boxplot"
+    ],
+    "expected_style": {
+      "theme": "minimal",
+      "palette": "custom_blue_red"
+    }
+  },
+  {
+    "id": "mt_01_viz_nature_highlight_font",
+    "category": "multi_turn",
+    "natural_language_request": "可视化 top 3 差异基因 -> 换成 Nature 风格，把 g03 标出来，字体 12 -> 字体大一点，标签旋转",
+    "expected_skill_hint": "visualize_de",
+    "visual_constraints": {
+      "theme": "nature",
+      "font_size": "increased",
+      "label_rotation": true,
+      "highlight_genes": [
+        "g03"
+      ],
+      "target": "top_genes_bar"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "top_genes",
+      "viz_summary",
+      "top_genes_bar"
+    ],
+    "turns": [
+      "可视化 top 3 差异基因",
+      "换成 Nature 风格，把 g03 标出来，字体 12",
+      "字体大一点，标签旋转"
+    ],
+    "expected_style": {
+      "theme": "nature",
+      "palette": "npg",
+      "font_size": 15,
+      "label_rotation": true
+    },
+    "expected_highlight_genes": [
+      "g03"
+    ]
+  },
+  {
+    "id": "mt_02_de_cell_viridis_highlight_grid",
+    "category": "multi_turn",
+    "natural_language_request": "做差异分析 -> 换成 Cell 风格，用 viridis 配色，把 g01 标出来 -> 背景透明，加网格",
+    "expected_skill_hint": "differential_expression",
+    "visual_constraints": {
+      "theme": "cell",
+      "palette": "viridis",
+      "background": "transparent",
+      "show_grid": true,
+      "highlight_genes": [
+        "g01"
+      ],
+      "target": "volcano"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "de_result",
+      "de_summary",
+      "volcano"
+    ],
+    "turns": [
+      "比较 treated 和 control 做差异分析，用 edger",
+      "换成 Cell 风格，用 viridis 配色，把 g01 标出来",
+      "背景透明，加网格"
+    ],
+    "expected_style": {
+      "theme": "cell",
+      "palette": "viridis",
+      "background": "transparent",
+      "show_grid": true
+    },
+    "expected_highlight_genes": [
+      "g01"
+    ]
+  },
+  {
+    "id": "mt_03_explore_minimal_pastel_size",
+    "category": "multi_turn",
+    "natural_language_request": "数据质控探索 -> 换成 minimal 主题，用 pastel 配色 -> 宽 8 高 5，dpi 200",
+    "expected_skill_hint": "explore_data",
+    "visual_constraints": {
+      "theme": "minimal",
+      "palette": "pastel",
+      "width": 8,
+      "height": 5,
+      "dpi": 200,
+      "target": "pca"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "sample_qc",
+      "qc_summary",
+      "pca"
+    ],
+    "turns": [
+      "先做数据质控探索",
+      "换成 minimal 主题，用 pastel 配色",
+      "宽 8 高 5，dpi 200"
+    ],
+    "expected_style": {
+      "theme": "minimal",
+      "palette": "pastel",
+      "width": 8,
+      "height": 5,
+      "dpi": 200
+    }
+  },
+  {
+    "id": "mt_04_clustering_lancet_dark",
+    "category": "multi_turn",
+    "natural_language_request": "样本聚类热图 -> 用 lancet 配色，标签旋转 -> 换成 dark 主题",
+    "expected_skill_hint": "sample_clustering",
+    "visual_constraints": {
+      "theme": "dark",
+      "background": "dark",
+      "palette": "lancet",
+      "label_rotation": true,
+      "target": "correlation_heatmap"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "sample_correlation",
+      "sample_clusters",
+      "clustering_summary",
+      "correlation_heatmap"
+    ],
+    "turns": [
+      "做样本聚类并画热图",
+      "用 lancet 配色，标签旋转",
+      "换成 dark 主题"
+    ],
+    "expected_style": {
+      "theme": "dark",
+      "background": "dark",
+      "palette": "lancet",
+      "label_rotation": true
+    }
+  },
+  {
+    "id": "mt_05_viz_clear_highlight_font",
+    "category": "multi_turn",
+    "natural_language_request": "可视化 top 5 差异基因 -> 把 g01 标出来，换成 Nature 风格 -> 取消标注，字体 18",
+    "expected_skill_hint": "visualize_de",
+    "visual_constraints": {
+      "theme": "nature",
+      "font_size": 18,
+      "highlight_genes": [],
+      "target": "top_genes_bar"
+    },
+    "fixture": "bundle",
+    "expected_artifacts": [
+      "top_genes",
+      "viz_summary",
+      "top_genes_bar"
+    ],
+    "turns": [
+      "可视化 top 5 差异基因",
+      "把 g01 标出来，换成 Nature 风格",
+      "取消标注，字体 18"
+    ],
+    "expected_style": {
+      "theme": "nature",
+      "palette": "npg",
+      "font_size": 18
+    },
+    "expected_highlight_genes": []
+  }
+]

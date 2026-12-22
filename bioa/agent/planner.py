@@ -22,6 +22,7 @@ from typing import Any
 
 from bioa.agent.extract import FieldPatch
 from bioa.agent.llm import LLMError, LLMProvider
+from bioa.agent.style import has_style_cue
 from bioa.agent.rules import (
     ProjectExtraction,
     is_informational_question,
@@ -107,6 +108,11 @@ SYSTEM_PROMPT = (
     "- If the user is continuing a previous analysis (e.g. enrichment of the previous "
     "DE result, rerun with another method/threshold), prefer next_step/modify_analysis "
     "and reuse memory/artifacts.\n"
+    "- For visualization style requests (theme/style/palette/font/label rotation/"
+    "grid/figure size/highlight genes), choose the plotting skill that produced "
+    "the figure (or the last figure-producing skill) and set only the changed "
+    "`style` sub-fields and/or `highlight_genes`; analysis inputs/params are "
+    "inherited automatically.\n"
     "- If the user asks for a figure/result already present in artifact_previews "
     "(e.g. volcano from a completed differential_expression), answer with its path "
     "and do not rerun an analysis skill unless parameters/method should change.\n"
@@ -172,6 +178,21 @@ def skill_catalog(
                     "default": spec.default,
                     "enum": list(spec.enum) if spec.enum else None,
                     "description": spec.description,
+                    **(
+                        {
+                            "properties": {
+                                sub_key: {
+                                    "type": sub.type,
+                                    "default": sub.default,
+                                    "enum": list(sub.enum) if sub.enum else None,
+                                    "description": sub.description,
+                                }
+                                for sub_key, sub in spec.properties.items()
+                            }
+                        }
+                        if spec.properties
+                        else {}
+                    ),
                 }
                 for key, spec in contract.params.items()
             ],
@@ -336,6 +357,31 @@ def _discovered_file_entries(
     return entries
 
 
+def _visual_metadata(memory: dict[str, Any]) -> dict[str, Any]:
+    """Compact per-skill visualization metadata for multi-turn style refinement."""
+    out: dict[str, Any] = {}
+    for skill in sorted(
+        {key.split(":", 1)[1] for key in memory if key.startswith("summary:")}
+    ):
+        summary = memory.get(f"summary:{skill}")
+        if not isinstance(summary, dict):
+            continue
+        entry: dict[str, Any] = {}
+        if isinstance(summary.get("style"), dict):
+            entry["style"] = summary["style"]
+        if isinstance(summary.get("figures"), list):
+            entry["figures"] = summary["figures"]
+        if summary.get("highlight_genes"):
+            entry["highlight_genes"] = summary["highlight_genes"]
+        for key in ("top_genes", "top_gene", "n_significant", "n_plotted",
+                    "padj_min", "top_n"):
+            if summary.get(key) is not None:
+                entry[key] = summary[key]
+        if entry:
+            out[skill] = entry
+    return out
+
+
 def build_llm_payload(
     *,
     content: str | None,
@@ -356,6 +402,7 @@ def build_llm_payload(
             "pending_proposal": pending,
             "skills": skill_catalog(registry, include_instructions=include_instructions),
             "project_memory": memory,
+            "visual_metadata": _visual_metadata(memory),
             "artifact_previews": _artifact_preview_entries(memory, content),
             "discovered_files": _discovered_file_entries(files, content),
             "recent_messages": recent_messages[-12:],
@@ -754,6 +801,11 @@ def _plan_with_tools(
                 value, contract, content, notes
             )
         status = _ground_param_status(value, content)
+        if key == "style" and isinstance(value, dict) and has_style_cue(content):
+            status = "user_confirmed"
+        if key == "highlight_genes" and isinstance(value, str) and value.strip():
+            if value.strip().lower() in (content or "").lower():
+                status = "user_confirmed"
         if ordered_evidence is not None:
             status = "user_confirmed"
         evidence = (
@@ -925,6 +977,8 @@ def _plan_with_json(
             status = item.get("status")
             if status not in _ALLOWED_STATUSES:
                 status = "agent_inferred"
+            if key == "style" and isinstance(value, dict) and has_style_cue(content):
+                status = "user_confirmed"
             evidence = item.get("evidence")
             if ordered_evidence is not None:
                 status = "user_confirmed"

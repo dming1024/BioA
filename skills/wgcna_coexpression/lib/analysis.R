@@ -300,7 +300,7 @@ run_wgcna_coexpression <- function(inputs, params, output_dir) {
   # soft power plot
   if (all(is.na(fit_df$Fit))) {
     p_power <- bioa_empty_plot("Soft threshold (not available)",
-                               "Soft threshold data unavailable")
+                               "Soft threshold data unavailable", params = params)
   } else {
     power_long <- rbind(
       data.frame(Power = fit_df$Power, value = fit_df$Fit,
@@ -321,18 +321,18 @@ run_wgcna_coexpression <- function(inputs, params, output_dir) {
       ggplot2::geom_vline(xintercept = soft_power, linetype = 2,
                           colour = "#4DBBD5") +
       ggplot2::geom_text(ggplot2::aes(label = Power), colour = "#E64B35",
-                         size = 3.5) +
+                         size = bioa_style_from_params(params)$label_size + 0.5) +
       ggplot2::facet_wrap(~panel, scales = "free_y", ncol = 1) +
       ggplot2::labs(x = "Soft threshold (power)", y = NULL,
                     title = "Soft-threshold power selection") +
-      bioa_theme(15) +
+      bioa_theme_from_params(params) +
       ggplot2::theme(axis.text = ggplot2::element_text(size = 9),
                      strip.text = ggplot2::element_text(size = 11))
   }
-  bioa_save(p_power, file.path(output_dir, "soft_power.png"))
+  bioa_save_from_params(p_power, file.path(output_dir, "soft_power.png"), params)
 
   # module dendrogram
-  bioa_open_device(file.path(output_dir, "module_dendrogram.png"))
+  bioa_open_device_from_params(file.path(output_dir, "module_dendrogram.png"), params)
   dend_ok <- tryCatch({
     d1 <- net$dendrograms[[1]]
     if (is.null(d1)) stop("no dendrogram")
@@ -356,7 +356,7 @@ run_wgcna_coexpression <- function(inputs, params, output_dir) {
   if (!is.null(corr_mat) && nrow(corr_mat) >= 1 && ncol(corr_mat) >= 1 &&
       any(!is.na(corr_mat))) {
     if (requireNamespace("pheatmap", quietly = TRUE)) {
-      bioa_open_device(file.path(output_dir, "module_trait_heatmap.png"))
+      bioa_open_device_from_params(file.path(output_dir, "module_trait_heatmap.png"), params)
       pheatmap::pheatmap(
         corr_mat,
         cluster_rows = nrow(corr_mat) > 1,
@@ -366,7 +366,7 @@ run_wgcna_coexpression <- function(inputs, params, output_dir) {
         color = grDevices::colorRampPalette(c("#3B4CC0", "white", "#B40426"))(101),
         breaks = seq(-1, 1, length.out = 102),
         main = "Module-trait correlations",
-        fontsize = 10,
+        fontsize = bioa_style_from_params(params)$font_size,
         silent = FALSE
       )
       grDevices::dev.off()

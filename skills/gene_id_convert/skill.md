@@ -86,6 +86,11 @@ outputs:
         - mapped_fraction
         - unmapped_examples
         - warnings
+environment:
+  profile: bioa-transcriptomics
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [org.Hs.eg.db, AnnotationDbi, jsonlite]
 validation:

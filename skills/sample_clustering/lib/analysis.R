@@ -53,15 +53,17 @@
 }
 
 .rda_draw_cluster_heatmap <- function(cor_mat, meta, linkage, path,
-                                      palette = "npg") {
+                                      palette = "npg", params = NULL) {
+  style <- bioa_style_from_params(params)
+  pal_name <- if (!is.null(params)) style$palette else palette
   ann <- data.frame(group = as.character(meta$group), row.names = meta$sample,
                     stringsAsFactors = FALSE)
   groups <- sort(unique(as.character(meta$group)))
-  pal <- stats::setNames(bioa_palette(palette, length(groups)), groups)
+  pal <- stats::setNames(bioa_palette(pal_name, length(groups)), groups)
   ann_colors <- list(group = pal)
   heat_cols <- grDevices::colorRampPalette(c("#2166ac", "white", "#b2182b"))(100)
   if (requireNamespace("pheatmap", quietly = TRUE)) {
-    bioa_open_device(path)
+    if (is.null(params)) bioa_open_device(path) else bioa_open_device_from_params(path, params)
     ok <- tryCatch({
       pheatmap::pheatmap(
         cor_mat,
@@ -73,8 +75,8 @@
         clustering_method = linkage,
         display_numbers = TRUE,
         number_format = "%.2f",
-        fontsize = 11,
-        angle_col = 45,
+        fontsize = style$font_size,
+        angle_col = if (isTRUE(style$label_rotation)) 45 else 0,
         main = "Sample correlation (log2 CPM, top variable genes)",
         silent = FALSE
       )
@@ -83,15 +85,15 @@
     grDevices::dev.off()
     if (ok) return(invisible(TRUE))
   }
-  bioa_open_device(path)
+  if (is.null(params)) bioa_open_device(path) else bioa_open_device_from_params(path, params)
   on.exit(grDevices::dev.off(), add = TRUE)
   graphics::heatmap(
     cor_mat,
     symm = TRUE,
     main = "Sample correlation (log2 CPM, top variable genes)",
     margins = c(8, 8),
-    cexRow = 0.8,
-    cexCol = 0.8,
+    cexRow = max(0.5, style$font_size / 18),
+    cexCol = max(0.5, style$font_size / 18),
     Colv = NA,
     Rowv = NA
   )
@@ -199,7 +201,8 @@ run_sample_clustering <- function(inputs, params, output_dir) {
 
   .rda_draw_cluster_heatmap(cor_mat, meta, linkage,
                             file.path(output_dir, "correlation_heatmap.png"),
-                            palette = as.character(params$palette)[1])
+                            palette = as.character(params$palette)[1],
+                            params = params)
 
   cat(sprintf("[sample_clustering] samples=%d genes_used=%d clusters=%d\n",
               nrow(meta), length(keep), length(unique(clusters))))

@@ -145,14 +145,15 @@ run_crispr_screen_qc <- function(inputs, params, output_dir) {
     ggplot2::geom_text(data = rate_df,
                        ggplot2::aes(x = label, y = mapped / 2,
                                     label = sprintf("%.1f%%", 100 * mapping_rate)),
-                       inherit.aes = FALSE, size = 3) +
+                       inherit.aes = FALSE,
+                       size = bioa_style_from_params(params)$label_size) +
     ggplot2::scale_fill_manual(values = c(Mapped = "#4DBBD5", Unmapped = "#BDBDBD")) +
     ggplot2::labs(x = "", y = "Reads", title = "Read mapping rate") +
-    bioa_theme(15) +
+    bioa_theme_from_params(params) +
     ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 90, hjust = 1,
                                                        vjust = 0.5, size = 9),
                    legend.title = ggplot2::element_blank())
-  bioa_save(p1, file.path(output_dir, "mapping_rate.png"))
+  bioa_save_from_params(p1, file.path(output_dir, "mapping_rate.png"), params)
 
   # ---- uniformity plot ----
   qc_ord <- qc
@@ -160,16 +161,16 @@ run_crispr_screen_qc <- function(inputs, params, output_dir) {
   p2 <- ggplot2::ggplot(qc_ord, ggplot2::aes(x = label, y = gini_index)) +
     ggplot2::geom_col(fill = "#E64B35", width = 0.7) +
     ggplot2::labs(x = "", y = "Gini index", title = "Library uniformity (Gini index)") +
-    bioa_theme(15) +
+    bioa_theme_from_params(params) +
     ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 90, hjust = 1,
                                                        vjust = 0.5, size = 9))
   p3 <- ggplot2::ggplot(qc_ord, ggplot2::aes(x = label, y = zero_counts)) +
     ggplot2::geom_col(fill = "#4DBBD5", width = 0.7) +
     ggplot2::labs(x = "", y = "Zero-count sgRNAs", title = "sgRNAs with zero counts") +
-    bioa_theme(15) +
+    bioa_theme_from_params(params) +
     ggplot2::theme(axis.text.x = ggplot2::element_text(angle = 90, hjust = 1,
                                                        vjust = 0.5, size = 9))
-  bioa_open_device(file.path(output_dir, "uniformity.png"))
+  bioa_open_device_from_params(file.path(output_dir, "uniformity.png"), params)
   gridExtra::grid.arrange(p2, p3, ncol = 1)
   grDevices::dev.off()
 
@@ -189,11 +190,11 @@ run_crispr_screen_qc <- function(inputs, params, output_dir) {
     ggplot2::scale_fill_manual(values = sample_pal, drop = FALSE) +
     ggplot2::labs(x = "", y = "log2(sgRNA count + 1)",
                   title = "sgRNA count distribution") +
-    bioa_theme(15) +
+    bioa_theme_from_params(params) +
     ggplot2::theme(legend.position = "none",
                    axis.text.x = ggplot2::element_text(angle = 90, hjust = 1,
                                                       vjust = 0.5, size = 9))
-  bioa_save(p4, file.path(output_dir, "count_distribution.png"))
+  bioa_save_from_params(p4, file.path(output_dir, "count_distribution.png"), params)
 
   cat(sprintf("[crispr_screen_qc] samples=%d sgRNAs=%d mean_mapping=%.3f\n",
               nrow(qc), n_sgRNA, summary_obj$mean_mapping_rate))

@@ -128,7 +128,8 @@ run_methylation_dmr_analysis <- function(inputs, params, output_dir) {
   plot_df <- dmr
   plot_df$neglog10q <- -log10(pmin(pmax(plot_df$q_value, 1e-300), 1))
   plot_df$class <- factor(plot_df$direction, levels = c("hyper", "hypo", "ns"))
-  sem <- bioa_semantic_colors()
+  style <- bioa_style_from_params(params)
+  sem <- bioa_semantic_colors(style$palette)
   p <- ggplot2::ggplot(plot_df, ggplot2::aes(x = mean_methylation_difference,
                                              y = neglog10q)) +
     ggplot2::geom_point(data = plot_df[plot_df$class == "ns", , drop = FALSE],
@@ -144,7 +145,7 @@ run_methylation_dmr_analysis <- function(inputs, params, output_dir) {
     ggplot2::labs(x = "Mean methylation difference",
                   y = "-log10(q value)",
                   title = "Differentially methylated regions (DMR)") +
-    bioa_theme(15)
+    bioa_theme_from_params(params)
 
   up <- plot_df[plot_df$sig & plot_df$mean_methylation_difference > 0, , drop = FALSE]
   down <- plot_df[plot_df$sig & plot_df$mean_methylation_difference < 0, , drop = FALSE]
@@ -152,15 +153,17 @@ run_methylation_dmr_analysis <- function(inputs, params, output_dir) {
     up10 <- head(up[order(-up$mean_methylation_difference), , drop = FALSE], 10)
     up10$label <- as.character(match(rownames(up10), rownames(dmr)))
     p <- p + ggplot2::geom_text(data = up10,
-      ggplot2::aes(label = label), size = 3, vjust = -0.6, check_overlap = TRUE)
+      ggplot2::aes(label = label), size = style$label_size, vjust = -0.6,
+      check_overlap = TRUE)
   }
   if (nrow(down)) {
     dn10 <- head(down[order(down$mean_methylation_difference), , drop = FALSE], 10)
     dn10$label <- as.character(match(rownames(dn10), rownames(dmr)))
     p <- p + ggplot2::geom_text(data = dn10,
-      ggplot2::aes(label = label), size = 3, vjust = -0.6, check_overlap = TRUE)
+      ggplot2::aes(label = label), size = style$label_size, vjust = -0.6,
+      check_overlap = TRUE)
   }
-  bioa_save(p, file.path(output_dir, "volcano.png"))
+  bioa_save_from_params(p, file.path(output_dir, "volcano.png"), params)
 
   # ---- heatmap (optional) ----
   heat_written <- FALSE
@@ -204,7 +207,7 @@ run_methylation_dmr_analysis <- function(inputs, params, output_dir) {
                                       row.names = gdf$sample)
                 groups <- levels(ann_col$group)
                 ann_colors <- list(group = stats::setNames(
-                  bioa_palette(as.character(params$palette)[1], length(groups)),
+                  bioa_palette_from_params(params, length(groups)),
                   groups))
               }
             }
@@ -213,7 +216,7 @@ run_methylation_dmr_analysis <- function(inputs, params, output_dir) {
           mat <- mat[ok, , drop = FALSE]
           if (nrow(mat) >= 2) {
             if (requireNamespace("pheatmap", quietly = TRUE)) {
-              bioa_open_device(file.path(output_dir, "heatmap.png"))
+              bioa_open_device_from_params(file.path(output_dir, "heatmap.png"), params)
               pheatmap::pheatmap(
                 mat,
                 scale = heat_scale,
@@ -223,9 +226,9 @@ run_methylation_dmr_analysis <- function(inputs, params, output_dir) {
                 show_colnames = TRUE,
                 annotation_col = ann_col,
                 annotation_colors = ann_colors,
-                fontsize = 10,
-                fontsize_row = 6,
-                fontsize_col = 9,
+                fontsize = style$font_size,
+                fontsize_row = max(6, style$label_size * 2),
+                fontsize_col = max(8, style$font_size - 2),
                 color = c(grDevices::colorRampPalette(c("#0072B5FF", "white"))(100),
                           grDevices::colorRampPalette(c("white", "#BC3C29FF"))(100)),
                 border_color = NA,

@@ -30,6 +30,18 @@ from rich.text import Text
 from bioa import __version__
 from bioa.core.config import PROJECT_ROOT, Settings, get_settings
 from bioa.execution.paths import PathNotAllowedError
+from bioa.execution.r_packages import (
+    format_install_report,
+    install_r_packages,
+)
+from bioa.execution.r_runtime import (
+    detect_r_version,
+    format_r_install_report,
+    install_r_runtime,
+    reason_r_missing_message,
+)
+from bioa.execution.env_manager import ENV_PROFILES, EnvManager
+from bioa.execution.replay import replay_run
 from bioa.services import (
     ProjectInfo,
     TurnResult,
@@ -43,7 +55,9 @@ from bioa.services import (
     send_message,
     set_data_root,
 )
+from bioa.onboarding import run_init
 from bioa.skills.contract import SkillContractError
+from bioa.skills.installer import install_skill_from_git
 from bioa.skills.registry import discover
 from bioa.ui import render as R
 from bioa.ui.classic import ClassicCLI, print_turn
@@ -125,6 +139,112 @@ def _r_package_status(packages: list[str]) -> dict[str, bool]:
     return installed
 
 
+def _run_install_r(console: Console, *, dry_run: bool = False) -> int:
+    report = install_r_runtime(dry_run=dry_run)
+    if report.already_present:
+        console.print(f"✔ {format_r_install_report(report)}")
+        return 0
+    if report.ok:
+        console.print(f"✔ {format_r_install_report(report)}")
+        return 0
+    console.print(Text(format_r_install_report(report), style=R.ERROR))
+    return 1
+
+
+def _run_install_r_packages(settings: Settings, console: Console) -> int:
+    rscript = shutil.which("Rscript")
+    if not rscript:
+        console.print(Text(reason_r_missing_message(), style=R.ERROR))
+        return 1
+    try:
+        registry = discover(settings.skills_dir, extra_dirs=[getattr(settings, "community_skills_dir", "")])
+    except SkillContractError as exc:
+        console.print(f"错误：无法加载技能库：{exc}", style=R.ERROR)
+        return 2
+    required: list[str] = []
+    for name in registry.names():
+        contract = registry.get(name)
+        deps = contract.dependencies or {}
+        for pkg in deps.get("r_packages", []) or []:
+            pkg = str(pkg)
+            if pkg not in required:
+                required.append(pkg)
+    if not required:
+        console.print("没有声明需要安装的 R 包。")
+        return 0
+    console.print(f"准备安装技能声明的 {len(required)} 个 R 包：{', '.join(required)}")
+    report = install_r_packages(required)
+    text = format_install_report(report)
+    console.print(text, style=R.SUCCESS if report.ok else R.ERROR)
+    return 0 if report.ok else 1
+
+
+def _run_init(settings: Settings, console: Console, *, write_home_rprofile: bool = False) -> int:
+    init_runtime(settings)
+    report = run_init(settings, write_home_rprofile=write_home_rprofile)
+    platform_info = report["platform"]
+    console.print(Text(f"✻ BioA {report['version']} 首次初始化", style=f"bold {R.ACCENT}"))
+    console.print(f"项目根目录: {report['paths']['root']}")
+    console.print(
+        f"Python: {platform_info['python']} ({platform_info['python_executable']})"
+    )
+    console.print(
+        "R 运行时: "
+        + (f"{platform_info['rscript']} · {platform_info['r_version']}" if platform_info["r_present"]
+           else "未检测到（请运行 BioA --install-r）")
+    )
+    console.print(
+        "Conda/Mamba: "
+        + (str(platform_info["conda_manager"]) if platform_info["conda_manager"] else "未检测到（可使用 uv/.venv 或手动安装 Miniforge）")
+    )
+    console.print()
+    console.print("已生成/更新：")
+    console.print(f"- R 镜像配置: {report['paths']['rprofile']}")
+    if report["paths"].get("conda_script"):
+        console.print(f"- Conda 建议脚本: {report['paths']['conda_script']}")
+    console.print(f"- 环境配置: {report['paths']['env_file']}")
+    if report["actions"].get("env_created"):
+        console.print("  （已从 .env.example 创建 .env，默认规则模式）")
+    if report["actions"].get("home_rprofile_updated"):
+        console.print("- 已更新 ~/.Rprofile 中的 BioA 镜像配置块")
+    missing = report["checks"].get("missing_r_packages") or []
+    if missing:
+        console.print()
+        console.print(f"缺少 R 包：{', '.join(missing)}")
+        console.print("可运行：BioA --install-r-packages")
+    if not platform_info["r_present"]:
+        console.print()
+        console.print(Text("未检测到 R，建议先运行 BioA --install-r（或使用 ./install.sh --conda）。", style=R.WARNING))
+    console.print()
+    console.print("建议下一步：")
+    for item in report["suggestions"]:
+        if item:
+            console.print(f"- {item}")
+    return 0
+
+
+def _run_skill_install(
+    settings: Settings,
+    console: Console,
+    url: str,
+    *,
+    ref: str | None = None,
+    force: bool = False,
+) -> int:
+    try:
+        report = install_skill_from_git(url, settings, ref=ref, force=force)
+    except (RuntimeError, SkillContractError, ValueError) as exc:
+        console.print(Text(f"技能安装失败：{exc}", style=R.ERROR))
+        return 1
+    console.print(Text("✔ 社区技能安装完成：", style=R.SUCCESS))
+    for item in report["installed"]:
+        console.print(
+            f"- {item['name']} {item['version']} -> {item['path']}"
+        )
+    console.print("提示：第三方技能包含本地可执行的 R/Python 脚本，请仅安装可信来源；重启 BioA 后生效。")
+    return 0
+
+
 def _run_doctor(settings: Settings, console: Console) -> int:
     problems: list[str] = []
     warnings: list[str] = []
@@ -152,7 +272,7 @@ def _run_doctor(settings: Settings, console: Console) -> int:
         problems.append("需要 Python >= 3.11")
 
     try:
-        registry = discover(settings.skills_dir)
+        registry = discover(settings.skills_dir, extra_dirs=[getattr(settings, "community_skills_dir", "")])
         add("技能库", "ok" if len(registry) else "warn", f"{settings.skills_dir} · {len(registry)} 个技能")
         add("技能列表", "ok", ", ".join(registry.names()) or "（空）")
         if not len(registry):
@@ -177,7 +297,7 @@ def _run_doctor(settings: Settings, console: Console) -> int:
 
     rscript = shutil.which("Rscript")
     if not rscript:
-        add("R 运行时", "fail", "未找到 Rscript（分析技能无法执行）")
+        add("R 运行时", "fail", "未找到 Rscript（分析技能无法执行；可运行 BioA --install-r）")
         problems.append("未找到 Rscript")
     else:
         version = ""
@@ -189,6 +309,18 @@ def _run_doctor(settings: Settings, console: Console) -> int:
         except Exception:
             pass
         add("R 运行时", "ok", f"{rscript} · {version}")
+
+    env_manager = EnvManager(settings)
+    env_manager_path = env_manager.manager()
+    env_profiles = env_manager.list_profiles()
+    existing_profiles = [p["profile"] for p in env_profiles if p["exists"]]
+    add(
+        "分析环境",
+        "ok" if (env_manager_path or existing_profiles) else "warn",
+        f"backend={env_manager.backend()} · manager={env_manager_path or '未检测到 mamba/conda'}"
+        f" · env_root={settings.env_root}"
+        f" · profiles={', '.join(existing_profiles) if existing_profiles else '（未创建，可按需懒创建）'}",
+    )
 
     required: list[str] = []
     optional: list[str] = []
@@ -239,6 +371,16 @@ def _run_doctor(settings: Settings, console: Console) -> int:
         console.print(Text("存在问题：", style=f"bold {R.ERROR}"))
         for item in problems:
             console.print(Text(f"  ✖ {item}", style=R.ERROR))
+        if not rscript:
+            console.print()
+            console.print(Text(reason_r_missing_message(), style=R.WARNING))
+        elif missing_required:
+            console.print(
+                Text(
+                    "提示：可运行 `BioA --install-r-packages` 自动安装技能声明的 R 包。",
+                    style=R.WARNING,
+                )
+            )
     elif warnings:
         console.print(Text("基本可用，但有以下提示：", style=f"bold {R.WARNING}"))
         for item in warnings:
@@ -341,6 +483,51 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="单次模式以 JSON 输出结果")
     parser.add_argument("--no-llm", action="store_true", help="本次运行强制使用规则模式")
     parser.add_argument("--doctor", action="store_true", help="检查 Python / R / 技能 / LLM 环境")
+    parser.add_argument(
+        "--init",
+        action="store_true",
+        help="首次初始化：检测环境、生成 R 镜像配置与 Conda 建议脚本",
+    )
+    parser.add_argument(
+        "--write-home-rprofile",
+        action="store_true",
+        help="配合 --init：把 BioA 镜像配置块写入 ~/.Rprofile（默认不修改用户家目录）",
+    )
+    parser.add_argument(
+        "--skill-install",
+        metavar="GIT_URL",
+        help="从 Git 仓库安装第三方社区技能到社区技能目录",
+    )
+    parser.add_argument(
+        "--skill-ref",
+        metavar="REF",
+        help="配合 --skill-install：指定分支/标签/提交",
+    )
+    parser.add_argument(
+        "--skill-force",
+        action="store_true",
+        help="配合 --skill-install：覆盖同名的已安装社区技能（不会覆盖内置技能）",
+    )
+    parser.add_argument(
+        "--install-r",
+        action="store_true",
+        help="使用系统包管理器安装 R 运行时及常用编译依赖（需要 sudo/管理员权限）",
+    )
+    parser.add_argument(
+        "--replay",
+        metavar="RUN_ID",
+        help="使用归档输入和参数一键复现历史分析运行",
+    )
+    parser.add_argument(
+        "--install-r-packages",
+        action="store_true",
+        help="安装所有技能声明的必需 R 包（需先有 R 运行时）",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="仅配合 --install-r：展示将执行的安装命令，不实际安装",
+    )
     parser.add_argument("--version", action="store_true", help="显示版本号")
     return parser
 
@@ -392,8 +579,58 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     console = Console(no_color=bool(args.json))
 
+    if args.init:
+        return _run_init(
+            settings, console, write_home_rprofile=args.write_home_rprofile
+        )
+
+    if args.skill_install:
+        return _run_skill_install(
+            settings,
+            console,
+            args.skill_install,
+            ref=args.skill_ref,
+            force=args.skill_force,
+        )
+
     if args.doctor:
         return _run_doctor(settings, console)
+
+    if args.install_r:
+        return _run_install_r(console, dry_run=args.dry_run)
+
+    if args.install_r_packages:
+        return _run_install_r_packages(settings, console)
+
+    if args.replay:
+        init_runtime(settings)
+        try:
+            report = replay_run(args.replay, settings)
+        except Exception as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            else:
+                console.print(Text(f"复现失败：{exc}", style=R.ERROR))
+            return 1
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False))
+        else:
+            console.print(
+                Text(
+                    f"复现完成：{report['skill']} "
+                    f"{report['source_run_id']} -> {report['replay_run_id']}",
+                    style=R.SUCCESS if report["ok"] else R.ERROR,
+                )
+            )
+            console.print(
+                "产物哈希一致：" + ("是" if report["artifact_hashes_match"] else "否")
+            )
+            if report["mismatched_artifacts"]:
+                console.print(f"不一致产物：{report['mismatched_artifacts']}")
+            for art in report["artifacts"]:
+                console.print(f"- [{art['kind']}] {art['artifact']}: {art['path']}")
+            console.print(f"manifest: {report['manifest_path']}")
+        return 0 if report["ok"] else 1
 
     if cleanup_requested:
         init_runtime(settings)

@@ -283,7 +283,8 @@ run_gsea_prerank <- function(inputs, params, output_dir) {
     )
     plot_df <- plot_df[order(plot_df$NES), , drop = FALSE]
     plot_df$pathway <- factor(plot_df$pathway, levels = unique(plot_df$pathway))
-    sem <- bioa_semantic_colors()
+    style <- bioa_style_from_params(params)
+    sem <- bioa_semantic_colors(style$palette)
     p <- ggplot2::ggplot(plot_df,
                          ggplot2::aes(x = NES, y = pathway, fill = group)) +
       ggplot2::geom_col(width = 0.7) +
@@ -297,13 +298,14 @@ run_gsea_prerank <- function(inputs, params, output_dir) {
                     fill = NULL,
                     title = sprintf("Pre-ranked GSEA (%s, %d genes)", metric,
                                     length(stats_vec))) +
-      bioa_theme(15) +
+      bioa_theme_from_params(params) +
       ggplot2::theme(axis.text.y = ggplot2::element_text(size = 9))
   } else {
     p <- bioa_empty_plot("No gene sets tested",
-                         "No gene sets passed size/overlap filters")
+                         "No gene sets passed size/overlap filters",
+                         params = params)
   }
-  bioa_save(p, file.path(output_dir, "gsea_plot.png"))
+  bioa_save_from_params(p, file.path(output_dir, "gsea_plot.png"), params)
   cat(sprintf("[gsea_prerank] genes=%d sets_tested=%d significant=%d\n",
               length(stats_vec), nrow(out), n_sig))
   invisible(summary_obj)

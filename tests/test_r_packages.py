@@ -403,3 +403,186 @@ def test_execute_does_not_install_for_unrelated_errors():
     assert executed == [1]
     assert installed == []
     assert reports == []
+
+
+# --- Conda backend / lazy pre-install ---------------------------------------
+
+
+def test_conda_package_name_mapping():
+    assert rp.conda_package_name("pROC") == "r-proc"
+    assert rp.conda_package_name("DESeq2") == "bioconductor-deseq2"
+    assert rp.conda_package_name("org.Hs.eg.db") == "bioconductor-org.hs.eg.db"
+    assert rp.conda_package_name("unknownpkg") is None
+
+
+def test_conda_environment_requires_active_or_configured_env(monkeypatch):
+    for key in ("CONDA_PREFIX", "CONDA_DEFAULT_ENV", "BIOA_CONDA_PREFIX",
+                "BIOA_CONDA_ENV", "BIOA_CONDA_MANAGER", "CONDA_EXE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(rp.shutil, "which", lambda name: None)
+    assert rp.conda_environment() is None
+
+    monkeypatch.setenv("CONDA_PREFIX", "/opt/env")
+    monkeypatch.setenv("BIOA_CONDA_MANAGER", "/opt/bin/mamba")
+    monkeypatch.setattr(rp.os.path, "exists", lambda p: p == "/opt/bin/mamba")
+    env = rp.conda_environment()
+    assert env is not None
+    assert env["manager"] == "/opt/bin/mamba"
+    assert env["prefix"] == "/opt/env"
+
+
+def test_install_uses_conda_backend_first(monkeypatch):
+    state: set[str] = set()
+    conda_calls: list[list[str]] = []
+
+    def fake_conda(argv, *, timeout=900.0):
+        conda_calls.append(list(argv))
+        for token in argv[argv.index("-y") + 1:]:
+            for r_name, c_name in rp.CONDA_PACKAGE_MAP.items():
+                if c_name == token:
+                    state.add(r_name)
+        return 0, "conda installed", ""
+
+    def fake_run_r(rscript, expr, *, timeout):
+        if "requireNamespace(p, quietly = TRUE)" in expr:
+            match = re.search(r"pkgs <- c\(([^)]*)\)", expr)
+            pkgs = re.findall(r'"([^"]+)"', match.group(1)) if match else []
+            lines = [
+                f"{pkg}\t{1 if pkg in state else 0}\t{'1.0' if pkg in state else ''}"
+                for pkg in pkgs
+            ]
+            return 0, "\n".join(lines) + "\n", ""
+        raise AssertionError("R CRAN/Bioc installer should not run when conda succeeds")
+
+    monkeypatch.setattr(rp, "_run_r", fake_run_r)
+    monkeypatch.setattr(rp, "_run_conda", fake_conda)
+    monkeypatch.setattr(
+        rp,
+        "conda_environment",
+        lambda: {
+            "manager": "/opt/bin/mamba",
+            "prefix": "/opt/env",
+            "name": "bioa",
+            "rscript": "",
+        },
+    )
+    report = rp.install_r_packages(
+        ["pROC", "ggplot2"], rscript="/fake/Rscript", backend="conda"
+    )
+    assert report.ok
+    assert set(report.installed) == {"pROC", "ggplot2"}
+    assert conda_calls and conda_calls[0][:3] == ["/opt/bin/mamba", "install", "-p"]
+    assert "-c" in conda_calls[0] and "bioconda" in conda_calls[0]
+    assert {a.strategy for a in report.attempts} == {"conda"}
+
+
+def test_install_falls_back_to_rscript_when_conda_fails(monkeypatch):
+    state: set[str] = set()
+    r_calls: list[str] = []
+
+    def fake_conda(argv, *, timeout=900.0):
+        return 1, "", "conda solver failed"
+
+    def fake_run_r(rscript, expr, *, timeout):
+        if "requireNamespace(p, quietly = TRUE)" in expr:
+            match = re.search(r"pkgs <- c\(([^)]*)\)", expr)
+            pkgs = re.findall(r'"([^"]+)"', match.group(1)) if match else []
+            return 0, "\n".join(
+                f"{p}\t{1 if p in state else 0}\t" for p in pkgs
+            ) + "\n", ""
+        target_match = re.search(
+            r'(?:install\.packages|BiocManager::install)\(\s*"([^"]+)"', expr
+        )
+        target = target_match.group(1) if target_match else "?"
+        r_calls.append(target)
+        state.add(target)
+        return 0, "OK", ""
+
+    monkeypatch.setattr(rp, "_run_r", fake_run_r)
+    monkeypatch.setattr(rp, "_run_conda", fake_conda)
+    monkeypatch.setattr(
+        rp,
+        "conda_environment",
+        lambda: {
+            "manager": "/opt/bin/mamba",
+            "prefix": "/opt/env",
+            "name": "bioa",
+            "rscript": "",
+        },
+    )
+    report = rp.install_r_packages(
+        ["pROC"], rscript="/fake/Rscript", backend="conda"
+    )
+    assert report.ok
+    assert report.installed == ["pROC"]
+    assert r_calls == ["pROC"]
+    assert [a.strategy for a in report.attempts][:1] == ["conda"]
+
+
+def test_preflight_missing_package_warning_and_auto_install(tmp_path, monkeypatch):
+    from bioa.agent import project_chat as pc
+    from bioa.execution.r_packages import PackageInstallReport
+    from bioa.services import create_project, init_runtime, send_message
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    samples = ["S1", "S2", "S3", "S4"]
+    with (data_dir / "counts.csv").open("w", newline="") as fh:
+        import csv
+        w = csv.writer(fh)
+        w.writerow(["gene", *samples])
+        for i in range(1, 31):
+            w.writerow([f"g{i:02d}", *[20 + i + j for j in range(4)]])
+    with (data_dir / "group.csv").open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["sample", "group"])
+        for s in samples[:2]:
+            w.writerow([s, "control"])
+        for s in samples[2:]:
+            w.writerow([s, "treated"])
+
+    settings = Settings(
+        env="test",
+        data_dir=str(tmp_path / "bioa_data"),
+        database_url=f"sqlite:///{tmp_path}/bioa.db",
+        skills_dir=str(SKILLS_DIR),
+        allowed_data_roots=str(tmp_path),
+        llm_provider="disabled",
+        llm_base_url="",
+        llm_model="",
+        llm_api_key="",
+    )
+    init_runtime(settings)
+    project = create_project("preflight", str(data_dir))
+
+    # Simulate that ggplot2 is missing while the rest are present.
+    monkeypatch.setattr(
+        pc,
+        "package_status",
+        lambda pkgs: {
+            p: {"installed": p != "ggplot2", "version": "1.0"} for p in pkgs
+        },
+    )
+    install_calls: list[tuple[list[str], dict]] = []
+
+    def fake_install(packages, **kwargs):
+        install_calls.append((list(packages), kwargs))
+        return PackageInstallReport(
+            requested=list(packages),
+            installed=list(packages),
+            versions={p: "1.0" for p in packages},
+        )
+
+    monkeypatch.setattr(pc, "install_r_packages", fake_install)
+
+    turn = send_message(
+        project.id, content="先做数据质控探索", settings=settings
+    )
+    assert turn.state == "awaiting_execution_approval"
+    assert turn.proposal["missing_r_packages"] == ["ggplot2"]
+    assert any("缺少技能所需 R 包" in w for w in turn.proposal["warnings"])
+
+    turn = send_message(project.id, content="确认", settings=settings)
+    assert turn.state == "completed", turn.assistant
+    assert install_calls and install_calls[0][0] == ["ggplot2"]
+    assert install_calls[0][1].get("backend") == "auto"

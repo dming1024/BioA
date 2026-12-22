@@ -277,15 +277,15 @@ run_survival_analysis <- function(inputs, params, output_dir) {
                   subtitle = sprintf("log-rank p = %s",
                                      format(logrank_p, digits = 3,
                                             scientific = TRUE))) +
-    bioa_theme(15)
-  bioa_save(p_km, file.path(output_dir, "km_plot.png"))
+    bioa_theme_from_params(params)
+  bioa_save_from_params(p_km, file.path(output_dir, "km_plot.png"), params)
 
   # ---- forest plot ----
   plot_df <- cox_df[!is.na(cox_df$hr) & !is.na(cox_df$ci_lower) &
                       !is.na(cox_df$ci_upper), , drop = FALSE]
   if (nrow(plot_df) == 0) {
     p_forest <- bioa_empty_plot("Cox forest plot (no valid model)",
-                                "No valid Cox model available")
+                                "No valid Cox model available", params = params)
   } else {
     plot_df <- plot_df[order(plot_df$hr), , drop = FALSE]
     plot_df$label <- paste0(plot_df$model, " | ", plot_df$term)
@@ -300,14 +300,15 @@ run_survival_analysis <- function(inputs, params, output_dir) {
       ggplot2::geom_text(ggplot2::aes(x = ci_upper,
                                       label = sprintf("HR %.2f (p=%s)",
                                                       hr, format(pvalue, digits = 2))),
-                         hjust = -0.15, size = 3, show.legend = FALSE) +
+                         hjust = -0.15, size = bioa_style_from_params(params)$label_size,
+                         show.legend = FALSE) +
       ggplot2::scale_x_log10(expand = ggplot2::expansion(mult = c(0.1, 0.55))) +
       ggplot2::labs(x = "Hazard ratio (log scale)", y = "",
                     title = "Cox proportional hazards (HR and 95% CI)") +
-      bioa_theme(15) +
+      bioa_theme_from_params(params) +
       ggplot2::theme(axis.text.y = ggplot2::element_text(size = 8))
   }
-  bioa_save(p_forest, file.path(output_dir, "forest_plot.png"))
+  bioa_save_from_params(p_forest, file.path(output_dir, "forest_plot.png"), params)
 
   cat(sprintf("[survival_analysis] samples=%d events=%d logrank_p=%.3g\n",
               nrow(df), sum(df$status), logrank_p))

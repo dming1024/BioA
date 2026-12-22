@@ -130,12 +130,13 @@ run_explore <- function(inputs, params, output_dir) {
                     y = sprintf("PC2 (%.2f%%)", pct[2]),
                     colour = "Group",
                     title = "PCA (log2 CPM, most variable genes)") +
-      bioa_theme(15)
-    bioa_save(p, file.path(output_dir, "pca.png"))
+      bioa_theme_from_params(params)
+    bioa_save_from_params(p, file.path(output_dir, "pca.png"), params)
   } else {
-    bioa_save(bioa_empty_plot("PCA unavailable",
-                              "Insufficient variable genes/samples for PCA"),
-              file.path(output_dir, "pca.png"))
+    bioa_save_from_params(bioa_empty_plot("PCA unavailable",
+                              "Insufficient variable genes/samples for PCA",
+                              params = params),
+              file.path(output_dir, "pca.png"), params)
   }
 
   summary_obj <- list(

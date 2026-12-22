@@ -91,6 +91,61 @@ params:
       type: integer
       default: 20
       description: "Number of top correlations shown in the plot."
+    style:
+      type: object
+      default: {}
+      description: >-
+        Visualization style overrides (all sub-fields optional; omitted fields
+        keep defaults or the previous run's style). Supports multi-turn
+        refinement such as "use Nature style", "larger font", "rotate labels".
+      properties:
+        theme:
+          type: string
+          enum: [classic, minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco]
+          default: classic
+          description: "Theme preset: classic (default), minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco."
+        palette:
+          type: string
+          enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito, viridis, heat, set1, pastel, custom_blue_red]
+          description: "Discrete color palette (omit to use the legacy palette param or npg)."
+        font_size:
+          type: integer
+          default: 15
+          description: "Base font size for the theme (default 15)."
+        label_size:
+          type: number
+          default: 3
+          description: "Data-label / gene-annotation text size (default 3)."
+        label_rotation:
+          type: boolean
+          default: false
+          description: "Rotate x-axis labels by 45 degrees (or heatmap column labels)."
+        show_grid:
+          type: boolean
+          default: false
+          description: "Show major background grid lines."
+        background:
+          type: string
+          enum: [white, transparent, dark]
+          default: white
+          description: "Figure background: white (default), transparent, or dark."
+        font_family:
+          type: string
+          enum: [sans, serif]
+          default: sans
+          description: "Font family: sans (default) or serif."
+        width:
+          type: number
+          default: 6
+          description: "Figure width in inches (default 6)."
+        height:
+          type: number
+          default: 6
+          description: "Figure height in inches (default 6)."
+        dpi:
+          type: integer
+          default: 300
+          description: "Figure resolution in DPI (default 300)."
 outputs:
   - artifact: correlation_results
     kind: table
@@ -119,6 +174,11 @@ outputs:
   - artifact: top_correlations_plot
     kind: figure
     path: outputs/top_correlations.png
+environment:
+  profile: bioa-base
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [ggplot2, jsonlite]
 
@@ -160,3 +220,11 @@ dependencies:
 - 自动检测药敏列时优先匹配 `LN_IC50`、`IC50`、`AUC`、`response`、`value`；若表中有多个数值列，建议显式指定 `response_col`。
 - 每个药物单独进行 BH 校正（p.adjust 按 drug 分组）；基因表达方差为 0 或完整细胞系不足 `min_cell_lines` 的基因会被跳过。
 - 相关不等于因果；细胞系层面的关联可能受组织来源、增殖速率等混杂因素影响，建议结合多因素模型或独立数据集验证。
+
+## 可视化样式与多轮调整
+
+- 所有图表支持 `style` 对象（可只传要修改的字段）：`theme` / `palette` / `font_size` / `label_size` / `label_rotation` / `show_grid` / `width` / `height` / `dpi`。
+- 主题预设：`classic`（默认）、`minimal`、`nature`、`lancet`、`nejm`、`jama`、`aaas`、`jco`。
+- 用户提出“换成 Nature 风格”“字体大一点”“旋转标签”“加网格”“换 Lancet 配色”“图调宽一点”等要求时，只修改对应的 `style` 字段，并沿用上次的输入与分析参数；统计分析结果保持不变。
+- 执行后的 summary JSON 会记录实际生效的 `style` 与 `figures` 元数据，下一轮可直接在此基础上继续微调。
+

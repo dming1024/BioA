@@ -203,22 +203,23 @@ run_mutation_comparison <- function(inputs, params, output_dir) {
   # ---- top candidates plot ----
   if (!nrow(spec_out)) {
     p <- bioa_empty_plot("Resistance-specific candidates",
-                         "No resistance-specific candidates")
+                         "No resistance-specific candidates", params = params)
   } else {
     top <- head(spec_out, 20)
     top <- top[order(top$score), , drop = FALSE]
     top$label <- paste0(top$gene, " (", top$gene_location, ")")
     top$label <- factor(top$label, levels = unique(top$label))
     p <- ggplot2::ggplot(top, ggplot2::aes(x = score, y = label)) +
-      ggplot2::geom_col(fill = "#4DBBD5", width = 0.7) +
-      ggplot2::geom_text(ggplot2::aes(label = score), hjust = -0.1, size = 3) +
+      ggplot2::geom_col(fill = bioa_palette_from_params(params, 1)[1], width = 0.7) +
+      ggplot2::geom_text(ggplot2::aes(label = score), hjust = -0.1,
+                         size = bioa_style_from_params(params)$label_size) +
       ggplot2::scale_x_continuous(expand = ggplot2::expansion(mult = c(0, 0.15))) +
       ggplot2::labs(x = "Priority score", y = "",
                     title = "Top resistance-specific mutation candidates") +
-      bioa_theme(15) +
+      bioa_theme_from_params(params) +
       ggplot2::theme(axis.text.y = ggplot2::element_text(size = 8))
   }
-  bioa_save(p, file.path(output_dir, "top_candidates.png"))
+  bioa_save_from_params(p, file.path(output_dir, "top_candidates.png"), params)
 
   cat(sprintf("[mutation_comparison] specific=%d af_increased=%d\n",
               nrow(spec_out), nrow(shared_out)))

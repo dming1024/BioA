@@ -13,15 +13,19 @@ per-run technical files stay archived under
 from __future__ import annotations
 
 import json
+import os
+import platform
 import shutil
 import uuid
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from bioa import __version__
 from bioa.db.enums import INFERENCE_TYPES
 from bioa.db.models import (
     Artifact,
@@ -31,6 +35,7 @@ from bioa.db.models import (
     ScientificContext,
     Task,
 )
+from bioa.execution.r_runtime import detect_r_version
 from bioa.execution.runner import RunResult, run_skill
 from bioa.execution.workspace import (
     ProjectWorkspace,
@@ -100,6 +105,136 @@ def _copy_latest_log(
         return None
     target = project_workspace.logs / f"{contract.name}.log"
     shutil.copyfile(source, target)
+    return target
+
+
+def _write_run_manifest(
+    *,
+    contract: SkillContract,
+    task: Task,
+    result: RunResult,
+    run_id: str,
+    inputs: dict[str, Path],
+    project_workspace: ProjectWorkspace,
+    run_workspace: TaskWorkspace,
+    environment: dict[str, Any] | None = None,
+) -> Path:
+    """Write a reproducible run manifest (inputs, versions, params, artifacts)."""
+    try:
+        seed = int(os.environ.get("BIOA_RANDOM_SEED", "1"))
+    except ValueError:
+        seed = 1
+    env_info = {
+        k: v for k, v in (environment or {}).items()
+        if k not in ("env", "extra_env")
+    } if isinstance(environment, dict) else {}
+    rscript_used = (environment or {}).get("rscript") if isinstance(environment, dict) else None
+    manifest: dict[str, Any] = {
+        "manifest_version": "bioa.run_manifest/v1",
+        "run_id": run_id,
+        "skill": contract.name,
+        "skill_version": contract.version,
+        "skill_path": str(contract.path),
+        "task_id": task.id,
+        "project_id": task.project_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "bioa_version": __version__,
+        "runtime": {
+            "python": platform.python_version(),
+            "platform": platform.platform(),
+            "r": detect_r_version(rscript_used),
+        },
+        "environment": env_info,
+        "random_seed": seed,
+        "params": result.params,
+        "inputs": {
+            key: {
+                "workspace_path": rel,
+                "original_path": str(inputs.get(key, "")),
+                "sha256": result.input_hashes.get(key),
+            }
+            for key, rel in result.inputs.items()
+        },
+        "input_hashes": result.input_hashes,
+        "artifacts": [
+            {
+                "artifact": artifact.artifact,
+                "kind": artifact.kind,
+                "path": artifact.path,
+                "sha256": artifact.sha256,
+                "size_bytes": artifact.size_bytes,
+            }
+            for artifact in result.artifacts
+        ],
+        "exit_code": result.exit_code,
+        "ok": result.ok,
+        "duration_s": round(result.duration_s, 4),
+        "workspace": str(project_workspace.root),
+        "run_workspace": str(run_workspace.root),
+    }
+    run_manifest_path = run_workspace.root / "run_manifest.json"
+    run_manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    project_manifest = (
+        project_workspace.outputs / contract.name / f"run_manifest_{run_id}.json"
+    )
+    project_manifest.parent.mkdir(parents=True, exist_ok=True)
+    project_manifest.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return project_manifest
+
+
+def _copy_visual_metadata(
+    contract: SkillContract,
+    *,
+    run_workspace: TaskWorkspace,
+    project_workspace: ProjectWorkspace,
+    promoted: list[ArtifactInfo] | None = None,
+) -> Path | None:
+    """Promote the figure-skill ``metadata.json`` companion file.
+
+    It is not a declared artifact (so artifact lists stay strictly contract
+    driven), but it is written next to the skill's outputs for the batch/QAs
+    workflow and human inspection.  Figure file names are remapped to the
+    promoted (possibly run-versioned) artifact file names so the metadata
+    always points at the latest rendered image.
+    """
+    source = run_workspace.outputs / "metadata.json"
+    if not source.is_file():
+        return None
+    target = project_workspace.outputs / contract.name / "metadata.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] | None = None
+    try:
+        loaded = json.loads(source.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except (OSError, json.JSONDecodeError):
+        data = None
+    if data is None:
+        shutil.copyfile(source, target)
+        return target
+    if promoted:
+        by_orig: dict[str, str] = {}
+        for out in contract.outputs:
+            if out.kind != "figure":
+                continue
+            orig_name = Path(out.path).name
+            match = next(
+                (a for a in promoted if a.artifact == out.artifact), None
+            )
+            if match is not None:
+                by_orig[orig_name] = Path(match.path).name
+        for fig in data.get("figures") or []:
+            if isinstance(fig, dict) and fig.get("file") in by_orig:
+                fig["file"] = by_orig[fig["file"]]
+    target.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
     return target
 
 
@@ -242,6 +377,7 @@ def execute_and_record(
     confirmed_by: str | None = None,
     trigger_message_id: str | None = None,
     project_output_root: str | Path | None = None,
+    environment: dict[str, Any] | None = None,
 ) -> ExecutionOutcome:
     run_id = uuid.uuid4().hex[:12]
     workspaces_root = Path(data_dir) / "workspaces"
@@ -259,11 +395,21 @@ def execute_and_record(
 
     timeout = float(contract.timeout_hint) if contract.timeout_hint else 600.0
     try:
+        env_rscript = (
+            environment.get("rscript") if isinstance(environment, dict) else None
+        )
+        env_extra = (
+            environment.get("env") or environment.get("extra_env")
+            if isinstance(environment, dict)
+            else None
+        )
         result = run_skill(
             contract,
             inputs=inputs,
             params=params,
             workspace=run_workspace,
+            rscript=env_rscript,
+            extra_env=env_extra if isinstance(env_extra, dict) else None,
             timeout=timeout,
         )
     finally:
@@ -284,6 +430,12 @@ def execute_and_record(
         project_workspace=project_workspace,
         artifacts=result.artifacts,
         run_id=run_id,
+    )
+    _copy_visual_metadata(
+        contract,
+        run_workspace=run_workspace,
+        project_workspace=project_workspace,
+        promoted=promoted,
     )
     result = replace(result, artifacts=promoted)
 
@@ -306,6 +458,16 @@ def execute_and_record(
             )
         )
 
+    manifest_path = _write_run_manifest(
+        contract=contract,
+        task=task,
+        result=result,
+        run_id=run_id,
+        inputs=inputs,
+        project_workspace=project_workspace,
+        run_workspace=run_workspace,
+        environment=environment,
+    )
     payload: dict[str, Any] = {
         "skill": contract.name,
         "version": contract.version,
@@ -317,6 +479,11 @@ def execute_and_record(
         "ok": result.ok,
         "workspace": str(project_workspace.root),
         "run_workspace": str(run_workspace.root),
+        "manifest_path": str(manifest_path),
+        "environment": (
+            {k: v for k, v in environment.items() if k not in ("env", "extra_env")}
+            if isinstance(environment, dict) else None
+        ),
     }
     if confirmed_by is not None:
         payload["confirmed_by"] = confirmed_by

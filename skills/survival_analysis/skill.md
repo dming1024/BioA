@@ -78,9 +78,64 @@ params:
       description: "Significance level used when flagging results."
     palette:
       type: string
-      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito]
+      enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito, viridis, heat, set1, pastel, custom_blue_red]
       default: npg
       description: "SCI-grade discrete palette for KM group curve colors (default npg)."
+    style:
+      type: object
+      default: {}
+      description: >-
+        Visualization style overrides (all sub-fields optional; omitted fields
+        keep defaults or the previous run's style). Supports multi-turn
+        refinement such as "use Nature style", "larger font", "rotate labels".
+      properties:
+        theme:
+          type: string
+          enum: [classic, minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco]
+          default: classic
+          description: "Theme preset: classic (default), minimal, nature, lancet, cell, dark, nejm, jama, aaas, jco."
+        palette:
+          type: string
+          enum: [npg, lancet, nejm, jama, aaas, jco, okabe_ito, viridis, heat, set1, pastel, custom_blue_red]
+          description: "Discrete color palette (omit to use the legacy palette param or npg)."
+        font_size:
+          type: integer
+          default: 15
+          description: "Base font size for the theme (default 15)."
+        label_size:
+          type: number
+          default: 3
+          description: "Data-label / gene-annotation text size (default 3)."
+        label_rotation:
+          type: boolean
+          default: false
+          description: "Rotate x-axis labels by 45 degrees (or heatmap column labels)."
+        show_grid:
+          type: boolean
+          default: false
+          description: "Show major background grid lines."
+        background:
+          type: string
+          enum: [white, transparent, dark]
+          default: white
+          description: "Figure background: white (default), transparent, or dark."
+        font_family:
+          type: string
+          enum: [sans, serif]
+          default: sans
+          description: "Font family: sans (default) or serif."
+        width:
+          type: number
+          default: 6
+          description: "Figure width in inches (default 6)."
+        height:
+          type: number
+          default: 6
+          description: "Figure height in inches (default 6)."
+        dpi:
+          type: integer
+          default: 300
+          description: "Figure resolution in DPI (default 300)."
 outputs:
   - artifact: km_summary
     kind: table
@@ -127,6 +182,11 @@ outputs:
   - artifact: forest_plot
     kind: figure
     path: outputs/forest_plot.png
+environment:
+  profile: bioa-omics
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [survival, ggplot2, jsonlite]
 
@@ -172,3 +232,11 @@ dependencies:
 - 分组变量为多分类时，Cox 会输出相对参考组的多个 HR；KM 图最多展示 6 组，超过会截断并给出警告。
 - 连续 `feature_cols` 的 Cox 为每单位（或每 log 单位）HR；`split_method=median` 时额外按中位数二分组做 log-rank 并写入 summary 的 `feature_km`。
 - Cox 模型在完全分离、协变量共线或样本量不足时会失败/警告，结果中保留 NA 并在 summary 中记录 warnings。
+
+## 可视化样式与多轮调整
+
+- 所有图表支持 `style` 对象（可只传要修改的字段）：`theme` / `palette` / `font_size` / `label_size` / `label_rotation` / `show_grid` / `width` / `height` / `dpi`。
+- 主题预设：`classic`（默认）、`minimal`、`nature`、`lancet`、`nejm`、`jama`、`aaas`、`jco`。
+- 用户提出“换成 Nature 风格”“字体大一点”“旋转标签”“加网格”“换 Lancet 配色”“图调宽一点”等要求时，只修改对应的 `style` 字段，并沿用上次的输入与分析参数；统计分析结果保持不变。
+- 执行后的 summary JSON 会记录实际生效的 `style` 与 `figures` 元数据，下一轮可直接在此基础上继续微调。
+

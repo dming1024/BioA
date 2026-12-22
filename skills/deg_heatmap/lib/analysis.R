@@ -85,15 +85,17 @@
 
 .rda_draw_deg_heatmap <- function(mat, meta, caption, path,
                                   cluster_rows = TRUE, cluster_cols = TRUE,
-                                  palette = "npg") {
+                                  palette = "npg", params = NULL) {
+  style <- bioa_style_from_params(params)
+  pal_name <- if (!is.null(params)) style$palette else palette
   ann <- data.frame(group = as.character(meta$group), row.names = meta$sample,
                     stringsAsFactors = FALSE)
   groups <- sort(unique(as.character(meta$group)))
-  pal <- stats::setNames(bioa_palette(palette, length(groups)), groups)
+  pal <- stats::setNames(bioa_palette(pal_name, length(groups)), groups)
   ann_colors <- list(group = pal)
   heat_cols <- grDevices::colorRampPalette(c("#2166ac", "white", "#b2182b"))(100)
   if (requireNamespace("pheatmap", quietly = TRUE)) {
-    bioa_open_device(path)
+    if (is.null(params)) bioa_open_device(path) else bioa_open_device_from_params(path, params)
     ok <- tryCatch({
       pheatmap::pheatmap(
         mat,
@@ -104,11 +106,11 @@
         cluster_cols = isTRUE(cluster_cols),
         show_rownames = nrow(mat) <= 80L,
         show_colnames = ncol(mat) <= 80L,
-        fontsize = 12,
-        fontsize_row = 9,
-        fontsize_col = 10,
+        fontsize = style$font_size,
+        fontsize_row = max(6, style$label_size * 3),
+        fontsize_col = max(7, style$font_size - 2),
         border_color = NA,
-        angle_col = 45,
+        angle_col = if (isTRUE(style$label_rotation)) 45 else 0,
         main = caption,
         silent = FALSE
       )
@@ -117,7 +119,7 @@
     grDevices::dev.off()
     if (ok) return(invisible(TRUE))
   }
-  bioa_open_device(path)
+  if (is.null(params)) bioa_open_device(path) else bioa_open_device_from_params(path, params)
   on.exit(grDevices::dev.off(), add = TRUE)
   graphics::heatmap(
     mat,
@@ -127,8 +129,8 @@
     ColSideColors = pal[as.character(meta$group)][match(colnames(mat), meta$sample)],
     main = caption,
     margins = c(8, 8),
-    cexRow = 0.7,
-    cexCol = 0.8
+    cexRow = max(0.5, style$font_size / 20),
+    cexCol = max(0.5, style$font_size / 18)
   )
   grDevices::dev.off()
   on.exit()
@@ -212,7 +214,8 @@ run_deg_heatmap <- function(inputs, params, output_dir) {
                      if (scale_mode == "zscore") "row z-score" else "unscaled")
   .rda_draw_deg_heatmap(sub, meta, caption, file.path(output_dir, "deg_heatmap.png"),
                         cluster_rows = cluster_genes, cluster_cols = cluster_samples,
-                        palette = as.character(params$palette)[1])
+                        palette = as.character(params$palette)[1],
+                        params = params)
 
   summary_obj <- list(
     n_genes_input = nrow(counts_df),

@@ -98,7 +98,8 @@ run_sgrna_cut_efficiency <- function(inputs, params, output_dir) {
   )
   .rda_write_json(summary_obj, file.path(output_dir, "cut_efficiency_summary.json"))
 
-  sem <- bioa_semantic_colors()
+  style <- bioa_style_from_params(params)
+  sem <- bioa_semantic_colors(style$palette)
   plot_df <- data.frame(
     classification = factor(ce$classification, levels = ce$classification),
     n = as.numeric(ce$n),
@@ -112,13 +113,13 @@ run_sgrna_cut_efficiency <- function(inputs, params, output_dir) {
                                           modified = sem[["up"]])) +
     ggplot2::geom_text(ggplot2::aes(label = sprintf("%d (%.1f%%)",
                                                     n, 100 * fraction)),
-                       vjust = -0.4, size = 4) +
+                       vjust = -0.4, size = style$label_size + 1) +
     ggplot2::scale_y_continuous(expand = ggplot2::expansion(mult = c(0, 0.12))) +
     ggplot2::labs(x = "", y = "Reads",
                   title = sprintf("%s: modified rate = %.1f%%",
                                   project_id, 100 * modified_rate)) +
-    bioa_theme(15)
-  bioa_save(p, file.path(output_dir, "cut_efficiency.png"))
+    bioa_theme_from_params(params)
+  bioa_save_from_params(p, file.path(output_dir, "cut_efficiency.png"), params)
 
   cat(sprintf("[sgrna_cut_efficiency] %s total=%d modified=%d rate=%.3f\n",
               project_id, total_reads, modified_reads, modified_rate))

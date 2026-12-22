@@ -67,6 +67,12 @@ from bioa.agent.rules import (
     requests_file_inspection,
     rule_project_extraction,
 )
+from bioa.agent.style import (
+    is_clutter_request,
+    merge_highlight_genes,
+    merge_style,
+    parse_style_text,
+)
 from bioa.core.config import Settings
 from bioa.db.models import Artifact, Project, ProjectMessage, ProvenanceRecord, Task
 from bioa.execution.discovery import (
@@ -95,12 +101,19 @@ from bioa.execution.preflight import (
     validate_contrast_against_group,
 )
 from bioa.execution.runner import ExecutionError
+from bioa.execution.env_manager import EnvManager
 from bioa.execution.r_packages import (
     PackageInstallReport,
     detect_r_package_request,
     extract_missing_r_packages,
     format_install_report,
     install_r_packages,
+    package_status,
+    rscript_path,
+)
+from bioa.execution.r_runtime import (
+    detect_r_runtime_request,
+    reason_r_missing_message,
 )
 from bioa.execution.service import (
     ExecutionOutcome,
@@ -439,6 +452,12 @@ def _series_matrix_has_expression(path: str | Path) -> bool | None:
     return bool(meta.get("has_expression"))
 
 
+def _format_proposal_value(value: Any) -> str:
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return str(value)
+
+
 def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> str:
     suffix = f"（{description}）" if description else ""
     lines = [f"准备执行技能 {proposal['skill']}{suffix}。", "输入："]
@@ -448,13 +467,18 @@ def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> 
         lines.append("- （无）")
     lines.append("参数：")
     if proposal["params"]:
-        lines += [f"- {key}: {value}" for key, value in proposal["params"].items()]
+        lines += [
+            f"- {key}: {_format_proposal_value(value)}"
+            for key, value in proposal["params"].items()
+        ]
     else:
         lines.append("- （全部使用默认值）")
     if proposal["defaults_applied"]:
         defaults = proposal.get("defaults") or {}
         parts = [
-            f"{name}={defaults[name]}" if name in defaults else str(name)
+            f"{name}={_format_proposal_value(defaults[name])}"
+            if name in defaults
+            else str(name)
             for name in proposal["defaults_applied"]
         ]
         lines.append("默认项：" + "、".join(parts))
@@ -708,6 +732,26 @@ def _proposal_risk_warnings(
     return warnings
 
 
+def _contract_required_r_packages(contract: SkillContract) -> list[str]:
+    return [
+        str(pkg)
+        for pkg in ((contract.dependencies or {}).get("r_packages") or [])
+        if str(pkg).strip()
+    ]
+
+
+def _missing_contract_r_packages(contract: SkillContract) -> list[str]:
+    """Required R packages declared by the skill that are not currently loadable."""
+    required = _contract_required_r_packages(contract)
+    if not required or rscript_path() is None:
+        return []
+    status = package_status(required)
+    return [
+        name for name in required
+        if not bool((status.get(name) or {}).get("installed"))
+    ]
+
+
 def _proposal_from_context(
     db: Session,
     *,
@@ -754,6 +798,49 @@ def _proposal_from_context(
         risk_warnings = _proposal_risk_warnings(contract, proposal)
         if risk_warnings:
             proposal["warnings"] = risk_warnings
+        legacy_r = rscript_path()
+        required_r = _contract_required_r_packages(contract)
+        if legacy_r is None:
+            legacy_missing = list(required_r)
+        else:
+            legacy_missing = _missing_contract_r_packages(contract)
+        env_res = EnvManager(settings).resolve(
+            contract,
+            legacy_missing=legacy_missing,
+            legacy_rscript=legacy_r,
+        )
+        if env_res.backend == "mamba":
+            proposal["analysis_environment"] = env_res.to_dict()
+            if env_res.needs_create:
+                missing_txt = (
+                    "当前 R 环境缺少：" + "、".join(env_res.missing_packages)
+                    if env_res.missing_packages else ""
+                )
+                suffix = f"（{missing_txt}）" if missing_txt else ""
+                proposal["missing_r_packages"] = list(env_res.missing_packages)
+                proposal.setdefault("warnings", []).append(
+                    f"技能需要分析环境 profile={env_res.profile!r}{suffix}，"
+                    "当前尚未就绪。确认执行时将使用 mamba/conda 自动创建或补装"
+                    "（可能需要数分钟）；如不希望自动创建，可回复“取消”。"
+                )
+            elif not env_res.available:
+                proposal.setdefault("warnings", []).append(
+                    f"分析环境 profile={env_res.profile!r} 不可用：{env_res.reason}"
+                )
+        elif legacy_r is None:
+            proposal.setdefault("warnings", []).append(
+                "当前环境未检测到 R 运行时（Rscript），分析技能需要 R 才能执行。"
+                "请先在终端运行 `BioA --install-r` 安装 R（或手动安装），"
+                "安装后用 `BioA --doctor` 检查。"
+            )
+        elif legacy_missing:
+            proposal["missing_r_packages"] = legacy_missing
+            proposal.setdefault("warnings", []).append(
+                "当前缺少技能所需 R 包："
+                + "、".join(legacy_missing)
+                + "。确认执行时将自动尝试安装（优先 Conda，其次 CRAN/Bioconductor）；"
+                "如不希望自动安装，可回复“取消”。"
+            )
         candidates = _proposal_group_candidates(
             contract, readiness, proposal, adaptation
         )
@@ -843,6 +930,220 @@ def _resolve_input_patch_value(
         return None, f"input path not found: {value!r}"
     return str(candidate.resolve()), None
 
+
+def _ctx_value(rows: dict[str, Any], key: str) -> Any:
+    row = rows.get(key)
+    if row is None:
+        return None
+    payload = getattr(row, "value_json", None)
+    if isinstance(payload, dict):
+        return payload.get("value")
+    return None
+
+
+def _previous_style(
+    memory_ctx: dict[str, Any],
+    existing_ctx: dict[str, Any],
+    skill: str,
+) -> dict[str, Any]:
+    """Latest style for this skill/project (summary < param:style < params:skill)."""
+    merged: dict[str, Any] = {}
+    summary = _ctx_value(memory_ctx, f"summary:{skill}")
+    if isinstance(summary, dict) and isinstance(summary.get("style"), dict):
+        merged = merge_style(merged, summary["style"])
+    param_style = _ctx_value(memory_ctx, "param:style")
+    if isinstance(param_style, dict):
+        merged = merge_style(merged, param_style)
+    skill_params = _ctx_value(memory_ctx, f"params:{skill}")
+    if isinstance(skill_params, dict) and isinstance(skill_params.get("style"), dict):
+        merged = merge_style(merged, skill_params["style"])
+    existing = _ctx_value(existing_ctx, "style")
+    if isinstance(existing, dict):
+        merged = merge_style(merged, existing)
+    return merged
+
+
+def _previous_highlight(
+    memory_ctx: dict[str, Any],
+    existing_ctx: dict[str, Any],
+    skill: str,
+) -> str:
+    value = _ctx_value(existing_ctx, "highlight_genes")
+    if isinstance(value, str):
+        return value
+    skill_params = _ctx_value(memory_ctx, f"params:{skill}")
+    if isinstance(skill_params, dict) and isinstance(skill_params.get("highlight_genes"), str):
+        return skill_params["highlight_genes"]
+    value = _ctx_value(memory_ctx, "param:highlight_genes")
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def _apply_style_refinement(
+    db: Session,
+    *,
+    task: Task,
+    contract: SkillContract,
+    extraction: ProjectExtraction,
+    content: str | None,
+    memory_ctx: dict[str, Any],
+    notes: list[str],
+) -> None:
+    """Detect natural-language plotting style edits and merge them into extraction.
+
+    Deterministic wording (e.g. "字体太大" -> decrease, "换个 Nature 风格") is
+    authoritative over model guesses; previous style values are used as the
+    baseline for relative edits so multi-turn refinement only changes what the
+    user asked for.
+    """
+    if "style" not in contract.params and "highlight_genes" not in contract.params:
+        return
+    existing_ctx = get_context_map(db, task.id)
+    prev_style = _previous_style(memory_ctx, existing_ctx, contract.name)
+    rule_patch, rule_genes, clear = parse_style_text(content, current=prev_style)
+    clutter = is_clutter_request(content)
+    if clutter:
+        rule_patch.setdefault("show_grid", False)
+        rule_patch.setdefault("label_rotation", True)
+
+    kept: list[FieldPatch] = []
+    llm_style: dict[str, Any] | None = None
+    llm_highlight: FieldPatch | None = None
+    for patch in extraction.params:
+        if patch.key == "style":
+            if patch.source == "rule":
+                continue
+            if isinstance(patch.value, dict):
+                llm_style = merge_style(llm_style, patch.value)
+            continue
+        if patch.key == "highlight_genes":
+            if patch.source == "rule":
+                continue
+            llm_highlight = patch
+            continue
+        kept.append(patch)
+
+    final_style: dict[str, Any] = {}
+    if llm_style:
+        final_style = merge_style(final_style, llm_style)
+    if rule_patch:
+        final_style = merge_style(final_style, rule_patch)
+    if final_style and "style" in contract.params:
+        spec = contract.params["style"]
+        try:
+            check_param_value(spec, final_style)
+        except SkillContractError:
+            final_style = {
+                k: v for k, v in final_style.items() if k in spec.properties
+            }
+        if final_style:
+            kept.append(
+                FieldPatch(
+                    "style",
+                    final_style,
+                    "user_confirmed",
+                    "rule" if rule_patch else "llm",
+                    "visualization style request in user message",
+                )
+            )
+            notes.append(
+                "style refinement: "
+                + ", ".join(
+                    f"{k}={v}" for k, v in final_style.items()
+                )
+            )
+
+    if llm_highlight is not None and not (rule_genes is not None or clear):
+        value = llm_highlight.value
+        if isinstance(value, str) and value.strip():
+            tokens = [
+                t.strip().lower()
+                for t in re.split(r"[,，;；\s]+", value)
+                if t.strip()
+            ]
+            lowered_content = (content or "").lower()
+            if any(token in lowered_content for token in tokens):
+                llm_highlight = FieldPatch(
+                    "highlight_genes",
+                    value,
+                    "user_confirmed",
+                    llm_highlight.source,
+                    "highlight genes in user message",
+                )
+        kept.append(llm_highlight)
+    if "highlight_genes" in contract.params and (rule_genes is not None or clear):
+        prev_highlights = _previous_highlight(
+            memory_ctx, existing_ctx, contract.name
+        )
+        value = merge_highlight_genes(
+            prev_highlights, rule_genes, clear=clear, text=content
+        )
+        if value is not None:
+            kept.append(
+                FieldPatch(
+                    "highlight_genes",
+                    value,
+                    "user_confirmed",
+                    "rule",
+                    "highlight request in user message",
+                )
+            )
+            notes.append(
+                "highlight genes: " + (value if value else "(cleared)")
+            )
+
+    if clutter:
+        # "The figure is too cluttered" -> simplify existing annotations:
+        # cap top_n to 10 (when currently larger) and keep at most one
+        # highlighted gene from the previous style/highlight metadata.
+        if "top_n" in contract.params:
+            existing_top = _ctx_value(existing_ctx, "top_n")
+            if not isinstance(existing_top, (int, float)):
+                skill_params = _ctx_value(memory_ctx, f"params:{contract.name}")
+                if isinstance(skill_params, dict):
+                    existing_top = skill_params.get("top_n")
+            if not isinstance(existing_top, (int, float)):
+                spec = contract.params["top_n"]
+                existing_top = spec.default if isinstance(spec.default, (int, float)) else 20
+            new_top = int(existing_top)
+            if new_top > 10:
+                new_top = 10
+            else:
+                new_top = max(3, new_top)
+            if new_top != existing_top:
+                kept.append(
+                    FieldPatch(
+                        "top_n",
+                        new_top,
+                        "user_confirmed",
+                        "rule",
+                        "simplify cluttered figure: reduce top_n",
+                    )
+                )
+                notes.append(f"clutter simplification: top_n={new_top}")
+        if "highlight_genes" in contract.params and rule_genes is None and not clear:
+            prev_hl = _previous_highlight(memory_ctx, existing_ctx, contract.name)
+            tokens = [
+                t.strip()
+                for t in re.split(r"[,，;；\s]+", prev_hl or "")
+                if t.strip()
+            ]
+            if len(tokens) > 1:
+                kept.append(
+                    FieldPatch(
+                        "highlight_genes",
+                        tokens[0],
+                        "user_confirmed",
+                        "rule",
+                        "simplify cluttered figure: keep first highlighted gene",
+                    )
+                )
+                notes.append(
+                    f"clutter simplification: highlight_genes={tokens[0]}"
+                )
+        notes.append("clutter simplification: hide grid and rotate labels")
+    extraction.params = kept
 
 def _apply_extraction(
     db: Session,
@@ -1083,8 +1384,36 @@ def _inherit_project_context(
         existing = ctx_map.get(key)
         had_inferred = existing is not None and existing.status == "agent_inferred"
         if existing is not None and not had_inferred:
+            if spec.type == "object":
+                cur_val = (existing.value_json or {}).get("value")
+                prev_val = None
+                if key == "style":
+                    prev_val = _previous_style(memory_ctx, {}, contract.name)
+                else:
+                    prev_val = _ctx_value(memory_ctx, f"param:{key}")
+                if isinstance(cur_val, dict) and isinstance(prev_val, dict):
+                    merged = (
+                        merge_style(prev_val, cur_val)
+                        if key == "style"
+                        else {**prev_val, **cur_val}
+                    )
+                    if merged != cur_val:
+                        upsert_field(
+                            db,
+                            task_id=task.id,
+                            key=key,
+                            value=merged,
+                            status=existing.status,
+                            source=existing.source,
+                            evidence="merged with previous style",
+                            is_required=key in required,
+                        )
+                        notes.append(f"merged {key} with previous style")
             continue
         mem_row = memory_ctx.get(f"param:{key}")
+        mem_value_override = None
+        if mem_row is None and key == "style":
+            mem_value_override = _previous_style(memory_ctx, {}, contract.name)
         if mem_row is not None:
             value = (mem_row.value_json or {}).get("value")
             if value is not None and _param_ok(spec, value):
@@ -1101,6 +1430,18 @@ def _inherit_project_context(
                 continue
             if had_inferred:
                 continue
+        elif mem_value_override and _param_ok(spec, mem_value_override):
+            upsert_field(
+                db,
+                task_id=task.id,
+                key=key,
+                value=mem_value_override,
+                status="user_confirmed",
+                source="project_context",
+                evidence="inherited style from project context",
+                is_required=key in required,
+            )
+            continue
         elif had_inferred:
             continue
         sug_row = memory_ctx.get(f"suggested_param:{key}")
@@ -1407,7 +1748,7 @@ def _prepare_skill_handoffs(
 ) -> tuple[str, dict[str, Any]] | None:
     """Generic follow-up skill wiring declared via ``handoff`` in skill.md."""
     try:
-        registry = discover(settings.skills_dir)
+        registry = discover(settings.skills_dir, extra_dirs=[getattr(settings, "community_skills_dir", "")])
     except SkillContractError:
         return None
     source_name = outcome.result.skill
@@ -1679,6 +2020,164 @@ def _execute_task(
         dirname=settings.results_dirname,
         create=True,
     )
+    legacy_r = rscript_path()
+    required_r = _contract_required_r_packages(contract)
+    legacy_missing_pkgs = (
+        list(required_r) if legacy_r is None else _missing_contract_r_packages(contract)
+    )
+    env_manager = EnvManager(settings)
+    env_res = env_manager.resolve(
+        contract,
+        legacy_missing=legacy_missing_pkgs,
+        legacy_rscript=legacy_r,
+    )
+    if (
+        env_res.backend == "mamba"
+        and env_res.needs_create
+        and getattr(settings, "analysis_env_autocreate", True)
+    ):
+        try:
+            env_res = env_manager.ensure_env(
+                contract,
+                legacy_missing=legacy_missing_pkgs,
+                legacy_rscript=legacy_r,
+            )
+        except Exception as exc:
+            env_res.needs_create = False
+            env_res.available = False
+            env_res.reason = f"分析环境准备异常：{exc}"
+        if env_res.available:
+            note = _join_notes(
+                note,
+                f"analysis environment ready: profile={env_res.profile}",
+            )
+    if env_res.backend == "mamba" and not env_res.available:
+        task.state = "failed"
+        content = (
+            "执行失败：分析环境准备失败："
+            + (env_res.reason or "未知错误")
+            + "\n可运行 `BioA --doctor` 检查 mamba/conda、网络与镜像配置，"
+            "或设置 BIOA_ANALYSIS_ENV_BACKEND=legacy 使用当前 Rscript。"
+        )
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="error",
+            content=content,
+            payload={
+                "task_id": task.id,
+                "skill": contract.name,
+                "error": "analysis_environment_failed",
+                "analysis_environment": env_res.to_dict(),
+            },
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=task.state,
+            intent=intent,
+            action="confirm",
+            skill=contract.name,
+            task_id=task.id,
+            assistant=assistant,
+            context=list_project_context(db, project.id),
+            degraded=extraction_degraded,
+            note=_join_notes(note, "analysis environment failed"),
+        )
+    if env_res.backend == "legacy" and legacy_r is None:
+        task.state = "failed"
+        content = "执行失败：" + reason_r_missing_message()
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="error",
+            content=content,
+            payload={
+                "task_id": task.id,
+                "skill": contract.name,
+                "error": "r_runtime_missing",
+            },
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=task.state,
+            intent=intent,
+            action="confirm",
+            skill=contract.name,
+            task_id=task.id,
+            assistant=assistant,
+            context=list_project_context(db, project.id),
+            degraded=extraction_degraded,
+            note=_join_notes(note, "R runtime missing"),
+        )
+
+    preinstall_reports: list[PackageInstallReport] = []
+    if (
+        getattr(settings, "auto_install_r_packages", True)
+        and env_res.backend != "mamba"
+    ):
+        missing_r_packages = _missing_contract_r_packages(contract)
+        if missing_r_packages:
+            try:
+                pre_report = install_r_packages(
+                    missing_r_packages, backend=getattr(settings, "pkg_backend", "auto")
+                )
+            except Exception as exc:  # keep task state persisting cleanly
+                pre_report = PackageInstallReport(
+                    requested=list(missing_r_packages),
+                    failed=list(missing_r_packages),
+                    reasons={name: f"自动安装异常：{exc}" for name in missing_r_packages},
+                    error=f"自动安装异常：{exc}",
+                )
+            preinstall_reports.append(pre_report)
+            if not pre_report.ok:
+                task.state = "failed"
+                content = (
+                    "执行失败：缺少技能所需 R 包，自动安装未成功。\n"
+                    + format_install_report(pre_report)
+                )
+                assistant = add_project_message(
+                    db,
+                    project_id=project.id,
+                    task_id=task.id,
+                    role="agent",
+                    message_type="error",
+                    content=content,
+                    payload={
+                        "task_id": task.id,
+                        "skill": contract.name,
+                        "error": "r_package_install_failed",
+                    },
+                )
+                db.commit()
+                return ProjectChatResult(
+                    project_id=project.id,
+                    state=task.state,
+                    intent=intent,
+                    action="confirm",
+                    skill=contract.name,
+                    task_id=task.id,
+                    assistant=assistant,
+                    context=list_project_context(db, project.id),
+                    degraded=extraction_degraded,
+                    note=_join_notes(note, "R package auto-install failed"),
+                )
+            note = _join_notes(
+                note,
+                "auto-installed required R packages: "
+                + ", ".join(pre_report.installed or []),
+            )
+
+    def _install_missing_packages(pkgs: list[str]) -> PackageInstallReport:
+        return install_r_packages(
+            pkgs, backend=getattr(settings, "pkg_backend", "auto")
+        )
+
     try:
         outcome, install_reports = _execute_with_r_package_install(
             lambda: execute_and_record(
@@ -1691,7 +2190,9 @@ def _execute_task(
                 confirmed_by="user_turn",
                 trigger_message_id=user_msg.id,
                 project_output_root=output_root,
-            )
+                environment=env_res.to_dict(include_env=True),
+            ),
+            install=_install_missing_packages,
         )
     except (SkillContractError, ExecutionError) as exc:
         task.state = "failed"
@@ -1720,7 +2221,9 @@ def _execute_task(
 
     execution = _execution_payload(outcome, task.id)
     artifacts = _run_artifacts_payload(outcome)
-    install_notes = [format_install_report(r) for r in install_reports]
+    install_notes = [
+        format_install_report(r) for r in (*preinstall_reports, *install_reports)
+    ]
     if not outcome.result.ok:
         task.state = "failed"
         stderr_tail = (outcome.result.stderr or "").strip()[-500:]
@@ -1777,6 +2280,27 @@ def _execute_task(
         skill=contract.name,
         artifacts=outcome.result.artifacts,
         workspace=outcome.workspace,
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="last_run_id",
+        value=outcome.run_id,
+        status="file_verified",
+        source="execution",
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key=f"latest_run:{contract.name}",
+        value={
+            "run_id": outcome.run_id,
+            "task_id": task.id,
+            "skill": contract.name,
+            "params": outcome.result.params,
+        },
+        status="file_verified",
+        source="execution",
     )
     update_memory_after_run(
         db,
@@ -2217,6 +2741,53 @@ _FILE_REF_RE = re.compile(
 )
 
 
+def _handle_r_runtime_request(
+    db: Session,
+    project: Project,
+    *,
+    pending: dict[str, Any] | None,
+    content: str | None,
+) -> ProjectChatResult:
+    script = rscript_path()
+    if script:
+        from bioa.execution.r_runtime import detect_r_version
+
+        version = detect_r_version(script) or "R"
+        reply = (
+            f"当前环境已安装 R 运行时：{script}（{version}）。\n"
+            "如需安装分析所需的 R 包，可以说“帮我安装 R 包 xxx”，"
+            "或运行 `BioA --install-r-packages`。"
+        )
+        payload = {"intent": "r_runtime_help", "r_available": True}
+        note = "R runtime already available"
+    else:
+        reply = reason_r_missing_message()
+        payload = {"intent": "r_runtime_help", "r_available": False}
+        note = "R runtime missing; returned installation guidance"
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=pending["task_id"] if pending else None,
+        role="agent",
+        message_type="text",
+        content=reply,
+        payload=payload,
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state=pending["state"] if pending else "idle",
+        intent="r_runtime_help",
+        action="message",
+        skill=pending["skill"] if pending else None,
+        task_id=pending["task_id"] if pending else None,
+        assistant=assistant,
+        context=list_project_context(db, project.id),
+        degraded=False,
+        note=note,
+    )
+
+
 def _handle_r_package_install(
     db: Session,
     project: Project,
@@ -2393,7 +2964,7 @@ def handle_project_chat(
     if action not in VALID_ACTIONS:
         raise ValueError(f"invalid action {action!r}")
 
-    registry = discover(settings.skills_dir)
+    registry = discover(settings.skills_dir, extra_dirs=[getattr(settings, "community_skills_dir", "")])
     if explicit_skill is not None and explicit_skill not in registry:
         raise ValueError(
             f"未知技能 {explicit_skill!r}；可用技能：{', '.join(registry.names())}"
@@ -2476,6 +3047,15 @@ def handle_project_chat(
             assistant=assistant,
             context=list_project_context(db, project.id),
             degraded=False,
+        )
+
+    # --- explicit R runtime installation/help request --------------------
+    if action == "message" and content and detect_r_runtime_request(content):
+        return _handle_r_runtime_request(
+            db,
+            project,
+            pending=pending,
+            content=content,
         )
 
     # --- explicit R package installation request -------------------------
@@ -3241,6 +3821,15 @@ def handle_project_chat(
         db.flush()
 
     trusted, _ = _trusted_artifact_map(db, project.id)
+    _apply_style_refinement(
+        db,
+        task=task,
+        contract=contract,
+        extraction=extraction,
+        content=content,
+        memory_ctx=memory_ctx,
+        notes=notes,
+    )
     _apply_extraction(
         db,
         project=project,

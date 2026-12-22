@@ -107,6 +107,11 @@ handoff:
     when_outputs: [expression_files]
     inputs:
       source: expression_files
+environment:
+  profile: bioa-base
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [jsonlite]
 validation: {}

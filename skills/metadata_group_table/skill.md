@@ -68,6 +68,11 @@ handoff:
     inputs:
       counts: counts
       group: group
+environment:
+  profile: bioa-base
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [jsonlite]
 validation:

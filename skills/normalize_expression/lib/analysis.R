@@ -56,7 +56,8 @@
 }
 
 .rda_pca_plot <- function(expr, group_labels, top_n, path, title,
-                          palette = "npg") {
+                          palette = "npg", params = NULL) {
+  style <- bioa_style_from_params(params)
   if (nrow(expr) < 2L) stop("fewer than 2 genes available for PCA")
   gene_var <- apply(expr, 1L, stats::var)
   gene_var[!is.finite(gene_var)] <- 0
@@ -75,19 +76,20 @@
     PC1 = pc1, PC2 = pc2, sample = colnames(expr),
     group = factor(labs, levels = groups), stringsAsFactors = FALSE
   )
-  pal <- stats::setNames(bioa_palette(palette, length(groups)), groups)
+  pal_name <- if (!is.null(params)) style$palette else palette
+  pal <- stats::setNames(bioa_palette(pal_name, length(groups)), groups)
   p <- ggplot2::ggplot(pca_df,
                        ggplot2::aes(x = PC1, y = PC2, colour = group)) +
     ggplot2::geom_point(size = 3) +
-    ggplot2::geom_text(ggplot2::aes(label = sample), size = 2.5,
+    ggplot2::geom_text(ggplot2::aes(label = sample), size = style$label_size,
                        vjust = -0.7, show.legend = FALSE) +
     ggplot2::scale_colour_manual(values = pal, drop = FALSE) +
     ggplot2::labs(
       x = sprintf("PC1 (%.1f%%)", var_pct[1]),
       y = sprintf("PC2 (%.1f%%)", if (length(var_pct) >= 2) var_pct[2] else 0),
       colour = "Group", title = title) +
-    bioa_theme(15)
-  bioa_save(p, path)
+    (if (is.null(params)) bioa_theme(15) else bioa_theme_from_params(params))
+  if (is.null(params)) bioa_save(p, path) else bioa_save_from_params(p, path, params)
   list(pc1_var = as.numeric(var_pct[1]),
        pc2_var = as.numeric(if (length(var_pct) >= 2) var_pct[2] else 0),
        n_genes_used = length(keep))
@@ -213,7 +215,8 @@ run_normalize_expression <- function(inputs, params, output_dir) {
   pca_res <- .rda_pca_plot(log_expr, group_labels, top_var,
                            file.path(output_dir, "normalized_pca.png"),
                            sprintf("Normalized expression PCA (%s)", method),
-                           palette = as.character(params$palette)[1])
+                           palette = as.character(params$palette)[1],
+                           params = params)
 
   normalization_text <- switch(method,
     tmm_log2cpm = "TMM-normalized log2(CPM + 1)",

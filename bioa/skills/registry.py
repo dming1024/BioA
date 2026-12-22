@@ -34,23 +34,29 @@ class SkillRegistry:
         return len(self._skills)
 
 
-def discover(skills_dir: str | Path) -> SkillRegistry:
+def discover(
+    skills_dir: str | Path,
+    *,
+    extra_dirs: list[str | Path] | None = None,
+) -> SkillRegistry:
     root = Path(skills_dir)
     if not root.is_dir():
         raise SkillContractError(f"skills directory not found: {root}")
 
+    roots = [root] + [Path(d) for d in (extra_dirs or []) if Path(d).is_dir()]
     found: dict[str, SkillContract] = {}
-    for child in sorted(root.iterdir()):
-        if not child.is_dir():
-            continue
-        contract_file = find_contract_file(child)
-        if contract_file is None:
-            continue
-        contract = load_contract(contract_file)
-        if contract.name in found:
-            raise SkillContractError(
-                f"duplicate skill name {contract.name!r}: "
-                f"{found[contract.name].dir} and {contract.dir}"
-            )
-        found[contract.name] = contract
+    for base in roots:
+        for child in sorted(base.iterdir()):
+            if not child.is_dir():
+                continue
+            contract_file = find_contract_file(child)
+            if contract_file is None:
+                continue
+            contract = load_contract(contract_file)
+            if contract.name in found:
+                raise SkillContractError(
+                    f"duplicate skill name {contract.name!r}: "
+                    f"{found[contract.name].dir} and {contract.dir}"
+                )
+            found[contract.name] = contract
     return SkillRegistry(found)

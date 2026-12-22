@@ -79,14 +79,14 @@ params:
       description: "Whether per-sample files have a header row (auto detects headerless gene/value files such as *.htseq.counts)."
     fill_missing:
       type: string
-      enum: [zero, intersection, error]
+      enum: [zero, mean, median, intersection, error]
       default: zero
-      description: "How to handle genes missing from some per-sample files: fill with 0, keep only genes in all files, or error."
+      description: "How to handle genes missing from some per-sample files: fill with 0, row mean, row median, keep only genes in all files, or error."
     duplicate_gene_policy:
       type: string
-      enum: [sum, first]
+      enum: [sum, mean, max, first]
       default: sum
-      description: "How duplicated gene IDs are aggregated (sum rows or keep first)."
+      description: "How duplicated gene IDs are aggregated: sum, mean, max, or keep first."
 outputs:
   - artifact: counts
     kind: table
@@ -121,6 +121,11 @@ handoff:
     inputs:
       counts: counts
       group: group
+environment:
+  profile: bioa-base
+  r_version: ">=4.3"
+  auto_create: true
+
 dependencies:
   r_packages: [jsonlite]
 validation:

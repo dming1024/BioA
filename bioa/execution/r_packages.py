@@ -31,7 +31,31 @@ DEFAULT_CRAN_MIRRORS = (
     "https://cloud.r-project.org",
     "https://mirrors.tuna.tsinghua.edu.cn/CRAN",
     "https://mirrors.ustc.edu.cn/CRAN",
+    "https://mirrors.aliyun.com/CRAN",
 )
+
+# R package -> conda-forge/bioconda package name used when BioA runs inside a
+# Conda environment (or BIOA_CONDA_ENV/BIOA_CONDA_PREFIX is configured).
+CONDA_PACKAGE_MAP = {
+    "DESeq2": "bioconductor-deseq2",
+    "edgeR": "bioconductor-edger",
+    "limma": "bioconductor-limma",
+    "AnnotationDbi": "bioconductor-annotationdbi",
+    "org.Hs.eg.db": "bioconductor-org.hs.eg.db",
+    "GO.db": "bioconductor-go.db",
+    "WGCNA": "r-wgcna",
+    "fgsea": "bioconductor-fgsea",
+    "Seurat": "r-seurat",
+    "ggplot2": "r-ggplot2",
+    "jsonlite": "r-jsonlite",
+    "data.table": "r-data.table",
+    "gridExtra": "r-gridextra",
+    "pheatmap": "r-pheatmap",
+    "pROC": "r-proc",
+    "survival": "r-survival",
+    "igraph": "r-igraph",
+    "ggrepel": "r-ggrepel",
+}
 
 # ---------------------------------------------------------------------------
 # User-message parsing
@@ -290,6 +314,96 @@ def extract_missing_r_packages(output: str | None) -> list[str]:
 # ---------------------------------------------------------------------------
 # R package status / installation
 # ---------------------------------------------------------------------------
+
+def conda_package_name(package: str) -> str | None:
+    """Map a CRAN/Bioconductor R package name to its conda package name."""
+    name = package.split("/")[-1] if "/" in package else package
+    return CONDA_PACKAGE_MAP.get(name) or CONDA_PACKAGE_MAP.get(name.lower())
+
+
+def conda_environment() -> dict[str, str] | None:
+    """Return active/configured Conda environment info, or None.
+
+    Only used when BioA itself runs inside a Conda environment (``CONDA_PREFIX``
+    set) or the user explicitly configured ``BIOA_CONDA_PREFIX`` /
+    ``BIOA_CONDA_ENV``.  This avoids silently polluting an unrelated base env.
+    """
+    prefix = (
+        os.environ.get("BIOA_CONDA_PREFIX", "").strip()
+        or os.environ.get("CONDA_PREFIX", "").strip()
+    )
+    name = (
+        os.environ.get("BIOA_CONDA_ENV", "").strip()
+        or os.environ.get("CONDA_DEFAULT_ENV", "").strip()
+    )
+    if not prefix and not name:
+        return None
+    manager = os.environ.get("BIOA_CONDA_MANAGER", "").strip()
+    if not manager:
+        for candidate in ("mamba", "micromamba", "conda"):
+            found = shutil.which(candidate)
+            if found:
+                manager = found
+                break
+    if not manager:
+        conda_exe = os.environ.get("CONDA_EXE", "").strip()
+        if conda_exe and os.path.exists(conda_exe):
+            manager = conda_exe
+    if not manager:
+        return None
+    rscript = (
+        os.path.join(prefix, "bin", "Rscript")
+        if prefix and os.path.exists(os.path.join(prefix, "bin", "Rscript"))
+        else ""
+    )
+    return {
+        "manager": manager,
+        "prefix": prefix,
+        "name": name,
+        "rscript": rscript,
+    }
+
+
+def _run_conda(argv: list[str], *, timeout: float = 900.0) -> tuple[int, str, str]:
+    """Run a conda/mamba command; kept small for test monkeypatching."""
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"conda command timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return 127, "", str(exc)
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _conda_install_argv(
+    env: dict[str, str],
+    conda_packages: list[str],
+    *,
+    channels: list[str] | None = None,
+) -> list[str]:
+    argv = [env["manager"], "install"]
+    if env.get("prefix"):
+        argv += ["-p", env["prefix"]]
+    elif env.get("name"):
+        argv += ["-n", env["name"]]
+    for channel in (channels or ["conda-forge", "bioconda"]):
+        argv += ["-c", channel]
+    argv += ["-y", *conda_packages]
+    return argv
+
+
+def _verify_packages_installed(
+    packages: list[str], rscript: str
+) -> dict[str, dict[str, Any]]:
+    return package_status(packages, rscript=rscript)
+
 
 @dataclass
 class InstallAttempt:
@@ -631,6 +745,7 @@ def install_r_packages(
     rscript: str | None = None,
     mirrors: Iterable[str] | None = None,
     timeout: float = 900.0,
+    backend: str | None = None,
 ) -> PackageInstallReport:
     """Install R packages, verifying each attempt and trying multiple sources."""
     started = time.monotonic()
@@ -656,6 +771,14 @@ def install_r_packages(
         report.duration_s = time.monotonic() - started
         return report
 
+    backend_name = (
+        backend or os.environ.get("BIOA_PKG_BACKEND", "auto")
+    ).strip().lower()
+    if backend_name not in ("auto", "conda", "rscript"):
+        backend_name = "auto"
+    conda_env = conda_environment() if backend_name in ("auto", "conda") else None
+    if not rscript and conda_env and conda_env.get("rscript"):
+        rscript = conda_env["rscript"]
     rscript = rscript or rscript_path()
     if not rscript:
         failed = [n for n in valid]
@@ -680,6 +803,51 @@ def install_r_packages(
                 report.versions[name] = str(info["version"])
         else:
             pending.append(name)
+
+    # Lazy-install strategy: when BioA runs inside a Conda environment prefer
+    # conda-forge/bioconda packages (no compilation), then fall back to R's
+    # CRAN/Bioconductor installers for anything conda could not provide.
+    if conda_env and pending:
+        conda_map = {
+            name: conda_package_name(name)
+            for name in pending
+            if conda_package_name(name)
+        }
+        if conda_map:
+            conda_pkgs = _dedupe(list(conda_map.values()))
+            argv = _conda_install_argv(conda_env, conda_pkgs)
+            code, stdout, stderr = _run_conda(argv, timeout=timeout)
+            combined = "\n".join(part for part in (stdout, stderr) if part)
+            verified = _verify_packages_installed(
+                [_verify_name(n) for n in conda_map], rscript=rscript
+            )
+            for name in conda_map:
+                verify_name = _verify_name(name)
+                info = verified.get(verify_name, {})
+                ok = bool(info.get("installed")) and code == 0
+                report.attempts.append(
+                    InstallAttempt(
+                        package=name,
+                        strategy="conda",
+                        source=os.path.basename(conda_env["manager"])
+                        + (f" ({conda_env.get('name') or conda_env.get('prefix')})"),
+                        exit_code=code,
+                        ok=ok,
+                        detail="" if ok else (
+                            _reason_from_output(combined)
+                            if combined.strip()
+                            else f"conda exit code {code}"
+                        ),
+                    )
+                )
+                if ok:
+                    if name in pending:
+                        pending.remove(name)
+                    report.installed.append(name)
+                    if info.get("version"):
+                        report.versions[name] = str(info["version"])
+                elif combined.strip():
+                    report.reasons[name] = _reason_from_output(combined)
 
     for name in pending:
         ok, conflict, detail = _install_one(

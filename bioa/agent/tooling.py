@@ -24,7 +24,30 @@ _JSON_TYPES = {
     "number": "number",
     "integer": "integer",
     "boolean": "boolean",
+    "object": "object",
 }
+
+
+def _param_schema(spec) -> dict[str, Any]:
+    prop: dict[str, Any] = {
+        "type": _JSON_TYPES.get(spec.type, "string"),
+    }
+    if spec.description:
+        prop["description"] = spec.description
+    if spec.enum:
+        prop["enum"] = list(spec.enum)
+    if spec.pattern:
+        prop["pattern"] = spec.pattern
+    if spec.default is not None:
+        prop["default"] = spec.default
+    if spec.type == "object" and spec.properties:
+        prop["properties"] = {
+            key: _param_schema(sub) for key, sub in spec.properties.items()
+        }
+        # Nested fields are deliberately optional so the model can send only
+        # the style fields the user actually asked to change.
+        prop["additionalProperties"] = False
+    return prop
 
 MAX_TOOL_INSTRUCTIONS_CHARS = 4000
 
@@ -42,18 +65,7 @@ def skill_tool_schema(contract: SkillContract) -> dict[str, Any]:
             ),
         }
     for key, spec in contract.params.items():
-        prop: dict[str, Any] = {
-            "type": _JSON_TYPES.get(spec.type, "string"),
-        }
-        if spec.description:
-            prop["description"] = spec.description
-        if spec.enum:
-            prop["enum"] = list(spec.enum)
-        if spec.pattern:
-            prop["pattern"] = spec.pattern
-        if spec.default is not None:
-            prop["default"] = spec.default
-        properties[key] = prop
+        properties[key] = _param_schema(spec)
 
     description = contract.description.strip()
     if contract.instructions.strip():
@@ -229,6 +241,15 @@ TOOL_SYSTEM_PROMPT = (
     "with a concise clarifying question that references the discovered project "
     "files and lists the most relevant analysis options from the available skills. "
     "Do not guess a skill when intent is unclear.\n"
+    "- Visualization style/refinement: plotting skills accept a nested `style` "
+    "object (theme, palette, font_size, label_size, label_rotation, show_grid, "
+    "width, height, dpi) and some accept `highlight_genes`. When the user asks "
+    "to change appearance (e.g. '换个 Nature 风格', '字体大一点', '标签旋转', "
+    "'换 Lancet 配色', '把 TP53 标出来'), call the plotting skill tool (often the "
+    "last figure-producing skill from visual_metadata/previous turns) with ONLY "
+    "the changed style fields and/or highlight_genes. Keep the previous analysis "
+    "inputs/params unchanged and rely on inheritance; never claim statistics "
+    "changed. Use visual_metadata to see the current style of each figure.\n"
     "- For cancellation, call 'cancel_pending_analysis'.\n"
     "- If a previous analysis result is referenced (e.g. enrichment/plotting of "
     "the previous DE result), continue from that artifact.\n"

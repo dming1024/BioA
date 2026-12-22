@@ -24,7 +24,7 @@ from typing import Any
 import yaml
 
 SUPPORTED_LANGUAGES = ("r", "python")
-PARAM_TYPES = ("string", "number", "integer", "boolean")
+PARAM_TYPES = ("string", "number", "integer", "boolean", "object")
 OUTPUT_KINDS = ("table", "figure", "report", "log", "other")
 _NA_TOKENS = {"", "na", "nan", "null", "none"}
 
@@ -42,6 +42,7 @@ class ParamSpec:
     enum: tuple[Any, ...] | None = None
     pattern: str | None = None
     description: str | None = None
+    properties: dict[str, "ParamSpec"] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,16 @@ class HandoffSpec:
 
 
 @dataclass(frozen=True)
+class EnvironmentSpec:
+    profile: str = "bioa-base"
+    r_version: str | None = ">=4.3"
+    auto_create: bool = True
+    r_packages: tuple[str, ...] = ()
+    conda_packages: tuple[str, ...] = ()
+    python_packages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class SkillContract:
     name: str
     version: str
@@ -105,6 +116,7 @@ class SkillContract:
     instructions: str = ""
     timeout_hint: int | None = None
     handoff: tuple[HandoffSpec, ...] = ()
+    environment: EnvironmentSpec | None = None
 
     @property
     def dir(self) -> Path:
@@ -208,6 +220,7 @@ def load_contract(path: str | Path) -> SkillContract:
     outputs = _parse_outputs(data["outputs"])
     triggers = _parse_triggers(data.get("triggers"), what)
     handoff = _parse_handoff(data.get("handoff"), what)
+    environment = _parse_environment(data.get("environment"), what)
 
     timeout_hint = data.get("timeout_hint")
     if timeout_hint is not None:
@@ -233,6 +246,7 @@ def load_contract(path: str | Path) -> SkillContract:
         instructions=instructions,
         timeout_hint=timeout_hint,
         handoff=handoff,
+        environment=environment,
     )
 
 
@@ -279,12 +293,107 @@ def _parse_handoff(raw: Any, what: str = "skill contract") -> tuple[HandoffSpec,
     return tuple(specs)
 
 
+_PROFILE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
+
+
+def _str_list(value: Any, what: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(
+        isinstance(x, str) and x.strip() for x in value
+    ):
+        raise SkillContractError(f"{what} must be a list of non-empty strings")
+    return tuple(x.strip() for x in value)
+
+
+def _parse_environment(raw: Any, what: str = "skill contract") -> EnvironmentSpec | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise SkillContractError(f"{what} environment must be a mapping")
+    # Accept both `profile` (preferred) and legacy-style `name`.
+    profile = str(raw.get("profile") or raw.get("name") or "bioa-base").strip()
+    if not _PROFILE_RE.match(profile):
+        raise SkillContractError(
+            f"{what} environment.profile must match {_PROFILE_RE.pattern}: {profile!r}"
+        )
+    r_version = raw.get("r_version")
+    if r_version is not None and not isinstance(r_version, str):
+        raise SkillContractError(f"{what} environment.r_version must be a string")
+    auto_create = raw.get("auto_create", True)
+    if not isinstance(auto_create, bool):
+        raise SkillContractError(f"{what} environment.auto_create must be a boolean")
+    return EnvironmentSpec(
+        profile=profile,
+        r_version=r_version.strip() if isinstance(r_version, str) and r_version.strip() else None,
+        auto_create=auto_create,
+        r_packages=_str_list(raw.get("r_packages"), f"{what} environment.r_packages"),
+        conda_packages=_str_list(raw.get("conda_packages"), f"{what} environment.conda_packages"),
+        python_packages=_str_list(raw.get("python_packages"), f"{what} environment.python_packages"),
+    )
+
+
 def _parse_triggers(raw: Any, what: str = "skill contract") -> tuple[str, ...]:
     if raw is None:
         return ()
     if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
         raise SkillContractError(f"{what} triggers must be a list of non-empty strings")
     return tuple(x.strip() for x in raw)
+
+
+def _parse_param_spec(
+    key: str,
+    raw: Any,
+    *,
+    required: bool,
+    where: str,
+) -> ParamSpec:
+    spec = _require_mapping(raw, f"{where}.{key}")
+    ptype = str(spec.get("type", ""))
+    if ptype not in PARAM_TYPES:
+        raise SkillContractError(
+            f"param {key!r} has unsupported type {ptype!r}; expected {PARAM_TYPES}"
+        )
+    default = spec.get("default")
+    if default is not None:
+        _check_type(key, ptype, default)
+    enum = spec.get("enum")
+    if enum is not None and not isinstance(enum, list):
+        raise SkillContractError(f"param {key!r} enum must be a list")
+    nested: dict[str, ParamSpec] = {}
+    if ptype == "object":
+        raw_props = spec.get("properties")
+        if not isinstance(raw_props, dict) or not raw_props:
+            raise SkillContractError(
+                f"object param {key!r} requires a non-empty 'properties' mapping"
+            )
+        nested_required = set(spec.get("required") or [])
+        unknown_req = nested_required - set(raw_props)
+        if unknown_req:
+            raise SkillContractError(
+                f"param {key!r} required references unknown keys: {sorted(unknown_req)}"
+            )
+        for sub_key, sub_spec in raw_props.items():
+            nested[sub_key] = _parse_param_spec(
+                sub_key,
+                sub_spec,
+                required=sub_key in nested_required,
+                where=f"{where}.{key}.properties",
+            )
+    elif spec.get("properties") is not None:
+        raise SkillContractError(
+            f"param {key!r} only object params may declare nested properties"
+        )
+    return ParamSpec(
+        key=key,
+        type=ptype,
+        required=required,
+        default=default,
+        enum=tuple(enum) if enum else None,
+        pattern=spec.get("pattern"),
+        description=spec.get("description"),
+        properties=nested,
+    )
 
 
 def _parse_params(raw: Any) -> dict[str, ParamSpec]:
@@ -297,26 +406,8 @@ def _parse_params(raw: Any) -> dict[str, ParamSpec]:
 
     specs: dict[str, ParamSpec] = {}
     for key, spec in properties.items():
-        spec = _require_mapping(spec, f"params.properties.{key}")
-        ptype = str(spec.get("type", ""))
-        if ptype not in PARAM_TYPES:
-            raise SkillContractError(
-                f"param {key!r} has unsupported type {ptype!r}; expected {PARAM_TYPES}"
-            )
-        default = spec.get("default")
-        if default is not None:
-            _check_type(key, ptype, default)
-        enum = spec.get("enum")
-        if enum is not None and not isinstance(enum, list):
-            raise SkillContractError(f"param {key!r} enum must be a list")
-        specs[key] = ParamSpec(
-            key=key,
-            type=ptype,
-            required=key in required,
-            default=default,
-            enum=tuple(enum) if enum else None,
-            pattern=spec.get("pattern"),
-            description=spec.get("description"),
+        specs[key] = _parse_param_spec(
+            key, spec, required=key in required, where="params.properties"
         )
     return specs
 
@@ -422,13 +513,14 @@ def _check_type(key: str, ptype: str, value: Any) -> None:
         "number": isinstance(value, (int, float)) and not isinstance(value, bool),
         "integer": isinstance(value, int) and not isinstance(value, bool),
         "boolean": isinstance(value, bool),
+        "object": isinstance(value, dict),
     }[ptype]
     if not ok:
         raise SkillContractError(f"param {key!r} expected {ptype}, got {type(value).__name__}")
 
 
 def check_param_value(spec: ParamSpec, value: Any) -> None:
-    """Validate a single value against a param spec (type/enum/pattern)."""
+    """Validate a single value against a param spec (type/enum/pattern/object)."""
     _check_type(spec.key, spec.type, value)
     if spec.enum is not None and value not in spec.enum:
         raise SkillContractError(
@@ -438,6 +530,32 @@ def check_param_value(spec: ParamSpec, value: Any) -> None:
         raise SkillContractError(
             f"param {spec.key!r}={value!r} does not match pattern {spec.pattern!r}"
         )
+    if spec.type == "object" and isinstance(value, dict):
+        unknown = set(value) - set(spec.properties)
+        if unknown:
+            raise SkillContractError(
+                f"param {spec.key!r} has unknown key(s): {sorted(unknown)}"
+            )
+        for sub_key, sub_value in value.items():
+            check_param_value(spec.properties[sub_key], sub_value)
+
+
+def normalize_param_value(spec: ParamSpec, value: Any) -> Any:
+    """Validate + recursively fill defaults for object params."""
+    check_param_value(spec, value)
+    if spec.type != "object" or not isinstance(value, dict):
+        return value
+    resolved: dict[str, Any] = {}
+    for sub_key, sub_spec in spec.properties.items():
+        if sub_key in value:
+            resolved[sub_key] = normalize_param_value(sub_spec, value[sub_key])
+        elif sub_spec.default is not None:
+            resolved[sub_key] = normalize_param_value(sub_spec, sub_spec.default)
+        elif sub_spec.required:
+            raise SkillContractError(
+                f"param {spec.key!r} missing required key {sub_key!r}"
+            )
+    return resolved
 
 
 def validate_params(contract: SkillContract, supplied: dict[str, Any]) -> dict[str, Any]:
@@ -453,10 +571,9 @@ def validate_params(contract: SkillContract, supplied: dict[str, Any]) -> dict[s
     for key, spec in contract.params.items():
         if key in supplied:
             value = supplied[key]
-            check_param_value(spec, value)
-            resolved[key] = value
+            resolved[key] = normalize_param_value(spec, value)
         elif spec.default is not None:
-            resolved[key] = spec.default
+            resolved[key] = normalize_param_value(spec, spec.default)
         elif spec.required:
             missing.append(key)
         else:

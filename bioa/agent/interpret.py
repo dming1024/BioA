@@ -49,6 +49,9 @@ def deterministic_summary(
             f"显著 {s.get('n_significant')} 个（上调 {s.get('n_up')}，下调 {s.get('n_down')}；"
             f"padj < {s.get('padj_cutoff')} 且 |logFC| > {s.get('lfc_cutoff')}）。"
         )
+        style = s.get("style") if isinstance(s.get("style"), dict) else {}
+        if style:
+            text += f"当前图表样式：theme={style.get('theme')}，palette={style.get('palette')}。"
         warning_text = format_summary_warnings(s)
         if warning_text:
             text += warning_text + "。"
@@ -71,6 +74,18 @@ def deterministic_summary(
             f"差异结果可视化完成：共 {s.get('n_genes')} 个基因，显著 {s.get('n_significant')} 个"
             f"（上调 {s.get('n_up')}，下调 {s.get('n_down')}），绘制前 {s.get('n_plotted')} 个基因。"
         )
+        style = s.get("style") if isinstance(s.get("style"), dict) else {}
+        if style:
+            text += (
+                f"当前样式：theme={style.get('theme')}，palette={style.get('palette')}，"
+                f"font_size={style.get('font_size')}。"
+            )
+        matched = s.get("highlight_genes_matched") or []
+        if matched:
+            text += "已标注基因：" + "、".join(str(g) for g in matched) + "。"
+        missing = s.get("highlight_genes_missing") or []
+        if missing:
+            text += "未在 DE 结果中找到的标注基因：" + "、".join(str(g) for g in missing) + "。"
     elif skill == "gsea_prerank":
         text = (
             f"预排序基因集富集分析完成（排序指标 {s.get('ranking_metric')}，"
@@ -349,6 +364,10 @@ def deterministic_answer(
 ) -> str:
     text = (content or "").lower()
     lines: list[str] = []
+    style_query = any(
+        k in text
+        for k in ("风格", "样式", "主题", "配色", "style", "theme", "palette", "字体", "字号")
+    )
 
     def _add_summary(skill: str) -> bool:
         summary = memory.get(f"summary:{skill}")
@@ -364,7 +383,7 @@ def deterministic_answer(
         if not _add_summary("explore_data"):
             lines.append("项目中尚无数据探索/质控结果。可以说“先做数据质控探索”。")
     elif any(k in text for k in ("可视化", "画图", "图", "plot", "可视化结果")):
-        if not _add_summary("visualize_de"):
+        if not _add_summary("visualize_de") and not style_query:
             lines.append("项目中尚无差异结果可视化产物。可对已有差异结果说“画 top 基因图”。")
     elif any(
         k in text
@@ -396,6 +415,30 @@ def deterministic_answer(
                 actual_parts.append(f"推断类型={summary.get('inference_type')}")
             if actual_parts:
                 lines.append("实际运行结果：" + "、".join(actual_parts) + "。")
+
+    if style_query:
+        style_skill = None
+        style_value = None
+        for candidate in (
+            memory.get("last_skill"),
+            "visualize_de",
+            "differential_expression",
+        ):
+            if not isinstance(candidate, str):
+                continue
+            params = memory.get(f"params:{candidate}")
+            if isinstance(params, dict) and isinstance(params.get("style"), dict):
+                style_skill = candidate
+                style_value = params["style"]
+                break
+        if style_value:
+            lines.append(
+                f"上次 {style_skill} 的可视化样式："
+                + "、".join(f"{k}={v}" for k, v in style_value.items())
+                + "。可以直接说“换成 Nature 风格”“字体大一点”“旋转标签”等继续调整。"
+            )
+        else:
+            lines.append("项目中尚未记录可视化样式设置。")
 
     if any(k in text for k in ("文件", "产物", "结果在哪", "路径", "artifact", "产物路径", "图在哪")):
         arts = _artifact_lines(memory)

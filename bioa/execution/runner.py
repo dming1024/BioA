@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from bioa.execution.r_runtime import reason_r_missing_message
 from bioa.execution.workspace import TaskWorkspace, sha256_file
 from bioa.skills.contract import (
     ArtifactInfo,
@@ -67,9 +68,14 @@ def _glue_source(contract: SkillContract) -> str:
         "dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)\n"
         f"shared_plot <- {_r_str(str(Path(__file__).resolve().parent / 'plot_style.R'))}\n"
         "if (file.exists(shared_plot)) source(shared_plot)\n"
+        "bioa_seed <- suppressWarnings(as.integer(Sys.getenv('BIOA_RANDOM_SEED', '1')))\n"
+        "if (is.finite(bioa_seed)) set.seed(bioa_seed)\n"
         f"source(file.path(skill_dir, {_r_str(contract.entrypoint.file)}))\n"
         f"fn <- get({_r_str(contract.entrypoint.call)})\n"
         "res <- fn(inputs = spec$inputs, params = spec$params, output_dir = output_dir)\n"
+        "if (exists('bioa_finalize_outputs', mode = 'function')) {\n"
+        "  bioa_finalize_outputs(output_dir, spec$params, res)\n"
+        "}\n"
         f'cat("\\n[RDA] skill completed: " , {_r_str(contract.name)}, "\\n")\n'
     )
 
@@ -115,12 +121,22 @@ def _resolve_inputs(
             if dest.exists():
                 shutil.rmtree(dest)
             shutil.copytree(src, dest)
+            for copied in dest.rglob("*"):
+                if copied.is_file():
+                    try:
+                        copied.chmod(0o444)
+                    except OSError:
+                        pass
             resolved[key] = dest.relative_to(workspace.root).as_posix()
             hashes[key] = _sha256_tree(dest)
             continue
         dest_name = f"{key}{src.suffix}"
         dest = workspace.inputs / dest_name
         shutil.copyfile(src, dest)
+        try:
+            dest.chmod(0o444)  # copied inputs are read-only for the skill
+        except OSError:
+            pass
         resolved[key] = (workspace.inputs / dest_name).relative_to(workspace.root).as_posix()
         hashes[key] = sha256_file(dest)
     return resolved, hashes
@@ -132,7 +148,8 @@ def run_skill(
     inputs: dict[str, Path],
     params: dict[str, Any],
     workspace: TaskWorkspace,
-    rscript: str = "Rscript",
+    rscript: str | None = None,
+    extra_env: dict[str, str] | None = None,
     timeout: float = 600.0,
 ) -> RunResult:
     if contract.language != "r":
@@ -140,6 +157,7 @@ def run_skill(
             f"this runner executes R skills only; {contract.name!r} is {contract.language!r}"
         )
 
+    rscript = rscript or "Rscript"
     resolved_params = validate_params(contract, params)
     resolved_inputs, input_hashes = _resolve_inputs(contract, inputs, workspace)
 
@@ -158,6 +176,7 @@ def run_skill(
 
     env = {
         **_base_env(),
+        **(extra_env or {}),
         "BIOA_WORKSPACE": str(workspace_root),
         "BIOA_SKILL_DIR": str(contract.dir.resolve()),
     }
@@ -175,7 +194,9 @@ def run_skill(
             timeout=timeout,
         )
     except FileNotFoundError as exc:
-        raise ExecutionError(f"R interpreter not found: {rscript}") from exc
+        raise ExecutionError(
+            f"R interpreter not found: {rscript}\n{reason_r_missing_message()}"
+        ) from exc
     except subprocess.TimeoutExpired as exc:
         _write_log(workspace, contract, "", f"timed out after {timeout}s", None)
         raise ExecutionError(
@@ -208,6 +229,7 @@ def _base_env() -> dict[str, str]:
     from pathlib import Path as _Path
 
     env = dict(os.environ)
+    env.setdefault("BIOA_RANDOM_SEED", "1")
     # Deterministic, warning-free locale for reproducible R output.  Keep
     # LC_CTYPE UTF-8 when available so R can read/write UTF-8 data (e.g.
     # Chinese sample group names); numeric/time/collation stay C for

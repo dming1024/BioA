@@ -240,7 +240,8 @@ run_enrichment <- function(inputs, params, output_dir) {
     )
     plot_df <- plot_df[order(plot_df$score), , drop = FALSE]
     plot_df$pathway <- factor(plot_df$pathway, levels = unique(plot_df$pathway))
-    sem <- bioa_semantic_colors()
+    style <- bioa_style_from_params(params)
+    sem <- bioa_semantic_colors(style$palette)
     p <- ggplot2::ggplot(plot_df,
                          ggplot2::aes(x = score, y = pathway, fill = significant)) +
       ggplot2::geom_col(width = 0.7) +
@@ -251,13 +252,14 @@ run_enrichment <- function(inputs, params, output_dir) {
                     fill = NULL,
                     title = sprintf("Enrichment (%s, %d selected genes)",
                                     direction, n)) +
-      bioa_theme(15) +
+      bioa_theme_from_params(params) +
       ggplot2::theme(axis.text.y = ggplot2::element_text(size = 9))
   } else {
     p <- bioa_empty_plot("No gene sets tested",
-                         sprintf("%d selected genes; no overlap with gene sets", n))
+                         sprintf("%d selected genes; no overlap with gene sets", n),
+                         params = params)
   }
-  bioa_save(p, file.path(output_dir, "enrichment.png"))
+  bioa_save_from_params(p, file.path(output_dir, "enrichment.png"), params)
   cat(sprintf("[enrichment] direction=%s selected=%d sets_tested=%d significant=%d\n",
               direction, n, nrow(res), n_sig_pathway))
   invisible(summary_obj)

@@ -225,6 +225,19 @@
   FALSE
 }
 
+.rda_gene_id_type <- function(genes) {
+  g <- trimws(as.character(genes))
+  if (!length(g)) return("unknown")
+  ens <- mean(grepl("^ENS[A-Z]*G[0-9]{6,}(\\.[0-9]+)?$", g, ignore.case = TRUE))
+  entrez <- mean(grepl("^[0-9]+$", g))
+  symbol <- mean(grepl("^[A-Za-z][A-Za-z0-9_.-]*$", g) &
+                   !grepl("^ENS[A-Z]*G[0-9]", g, ignore.case = TRUE))
+  if (ens >= 0.6) return("ensembl")
+  if (entrez >= 0.6) return("entrez")
+  if (symbol >= 0.6) return("symbol")
+  "mixed"
+}
+
 .rda_aggregate <- function(genes, mat, policy) {
   genes <- as.character(genes)
   bad <- is.na(genes) | !nzchar(trimws(genes)) |
@@ -240,11 +253,20 @@
   n_deduped <- sum(dup)
   if (any(dup)) {
     ord <- unique(genes)
+    groups <- match(genes, ord)
     if (tolower(policy) == "first") {
       idx <- match(ord, genes)
       mat <- mat[idx, , drop = FALSE]
+    } else if (tolower(policy) %in% c("max", "mean")) {
+      fn <- if (tolower(policy) == "max") max else mean
+      rows <- lapply(split(seq_len(nrow(mat)), groups), function(idx) {
+        if (length(idx) == 1L) return(mat[idx, , drop = FALSE])
+        vals <- apply(mat[idx, , drop = FALSE], 2L, fn, na.rm = TRUE)
+        matrix(vals, nrow = 1L, dimnames = list(NULL, colnames(mat)))
+      })
+      mat <- do.call(rbind, unname(rows))
     } else {
-      mat <- rowsum(mat, group = match(genes, ord), reorder = FALSE)
+      mat <- rowsum(mat, group = groups, reorder = FALSE)
     }
     rownames(mat) <- ord
     genes <- ord
@@ -293,7 +315,8 @@
     "genename", "genetype", "genebiotype", "geneannotation", "description",
     "entrezgeneid", "entrezid", "entrez", "symbol", "genesymbol",
     "hgncsymbol", "ensemblgeneid", "ensemblid", "chromosome", "chr",
-    "start", "end", "strand", "length", "refseq", "transcriptid",
+    "start", "end", "strand", "length", "genelength", "effectivelength",
+    "exonlength", "cdslength", "genomiclength", "refseq", "transcriptid",
     "proteinid", "uniprotswissprot", "uniprot", "cytoband", "biotype"
   )
 }
@@ -397,7 +420,8 @@
         n_rows_input = cleaned$n_input, n_rows_output = length(cleaned$genes),
         dropped_missing_ids = as.integer(cleaned$n_dropped),
         deduped_ids = as.integer(cleaned$n_deduped),
-        duplicate_gene_policy = tolower(policy)
+        duplicate_gene_policy = tolower(policy),
+        gene_id_type = .rda_gene_id_type(cleaned$genes)
       ),
       dropped_annotation_columns = dropped_annotations,
       warnings = warnings
@@ -454,7 +478,8 @@
       n_rows_input = cleaned$n_input, n_rows_output = length(cleaned$genes),
       dropped_missing_ids = as.integer(cleaned$n_dropped),
       deduped_ids = as.integer(cleaned$n_deduped),
-      duplicate_gene_policy = tolower(policy)
+      duplicate_gene_policy = tolower(policy),
+      gene_id_type = .rda_gene_id_type(cleaned$genes)
     ),
     dropped_annotation_columns = dropped_annotations,
     warnings = warnings
@@ -525,6 +550,9 @@
     if (tolower(policy) == "first") {
       idx <- match(ord, genes)
       values <- values[idx]
+    } else if (tolower(policy) %in% c("max", "mean")) {
+      fn <- if (tolower(policy) == "max") max else mean
+      values <- as.numeric(tapply(values, match(genes, ord), fn, na.rm = TRUE))
     } else {
       values <- as.numeric(rowsum(matrix(values, ncol = 1L),
                                   group = match(genes, ord), reorder = FALSE))
@@ -869,6 +897,20 @@ run_expression_import <- function(inputs, params, output_dir) {
         stop(sprintf("%d gene(s) are missing in some per-sample files (fill_missing=error)", n_missing))
       } else if (fill_mode == "intersection") {
         stop("internal error: intersection mode left missing values")
+      } else if (fill_mode %in% c("mean", "median")) {
+        fn <- if (fill_mode == "mean") mean else stats::median
+        for (r in seq_len(nrow(mat))) {
+          miss <- is.na(mat[r, ])
+          if (!any(miss)) next
+          observed <- mat[r, !miss]
+          fill_val <- if (length(observed)) fn(observed, na.rm = TRUE) else 0
+          if (!is.finite(fill_val)) fill_val <- 0
+          mat[r, miss] <- fill_val
+        }
+        warnings <- c(warnings, sprintf(
+          "%d missing per-sample gene value(s) filled with row %s",
+          n_missing, fill_mode
+        ))
       } else {
         mat[is.na(mat)] <- 0
         warnings <- c(warnings, sprintf(
@@ -879,7 +921,8 @@ run_expression_import <- function(inputs, params, output_dir) {
     gene_cleaning <- list(
       n_rows_input = length(all_genes), n_rows_output = nrow(mat),
       dropped_missing_ids = 0L, deduped_ids = 0L,
-      duplicate_gene_policy = tolower(policy)
+      duplicate_gene_policy = tolower(policy),
+      gene_id_type = .rda_gene_id_type(genes_keep)
     )
     sample_metadata_source <- rel_paths
     if (n_files > length(sampled)) {
@@ -889,6 +932,10 @@ run_expression_import <- function(inputs, params, output_dir) {
     }
   }
 
+  if (identical(gene_cleaning$gene_id_type, "ensembl")) {
+    warnings <- c(warnings,
+      "gene IDs look like Ensembl IDs; consider gene_id_convert to map to symbols")
+  }
   samples <- colnames(mat)
   if (is.null(samples) || !length(samples)) stop("imported matrix has no samples")
   if (is.null(rownames(mat))) rownames(mat) <- paste0("gene_", seq_len(nrow(mat)))

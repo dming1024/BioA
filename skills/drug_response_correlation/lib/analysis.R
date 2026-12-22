@@ -261,7 +261,8 @@ run_drug_response_correlation <- function(inputs, params, output_dir) {
   res_plot$direction <- ifelse(res_plot$correlation >= 0, "Positive", "Negative")
   res_plot$label <- paste0(res_plot$drug, " | ", res_plot$feature)
   res_plot$label <- factor(res_plot$label, levels = rev(unique(res_plot$label)))
-  sem <- bioa_semantic_colors()
+  style <- bioa_style_from_params(params)
+  sem <- bioa_semantic_colors(style$palette)
   p <- ggplot2::ggplot(res_plot, ggplot2::aes(x = correlation, y = label, fill = direction)) +
     ggplot2::geom_col(width = 0.7) +
     ggplot2::scale_fill_manual(values = c(Positive = sem[["positive"]],
@@ -269,10 +270,10 @@ run_drug_response_correlation <- function(inputs, params, output_dir) {
     ggplot2::geom_vline(xintercept = 0, color = "grey40") +
     ggplot2::labs(x = paste0("Correlation (", method, ")"), y = "",
                   title = "Top drug-response correlations") +
-    bioa_theme(15) +
+    bioa_theme_from_params(params) +
     ggplot2::theme(axis.text.y = ggplot2::element_text(size = 8),
                    legend.title = ggplot2::element_blank())
-  bioa_save(p, file.path(output_dir, "top_correlations.png"))
+  bioa_save_from_params(p, file.path(output_dir, "top_correlations.png"), params)
 
   cat(sprintf("[drug_response_correlation] drugs=%d cells=%d features=%d significant=%d\n",
               summary_obj$n_drugs, summary_obj$n_cell_lines_matched,
