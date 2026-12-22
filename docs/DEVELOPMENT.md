@@ -269,8 +269,10 @@ Profile 定义在 `bioa/execution/env_manager.py`：
 ### 5.4 无 R / `--init` / 安装命令
 
 - `BioA --doctor`：检查 Python/技能库/数据目录/数据库/R 运行时/分析环境/必需包/可选包/LLM；
-- `BioA --install-r [--dry-run]`：按系统类型安装 R 及编译依赖；
-- `BioA --install-r-packages`：安装技能声明的必需 R 包（Conda 优先，回退 CRAN/Bioc）；
+  识别已有 `envs/<profile>/bin/Rscript`，有 mamba/conda 但未建环境时仅告警不失败；
+- `BioA --install-r [--dry-run]`：优先用 mamba/conda 创建 `bioa-base` 隔离环境（无需 sudo）；
+  仅无 mamba 或 `BIOA_ANALYSIS_ENV_BACKEND=legacy` 时回退系统包管理器；
+- `BioA --install-r-packages`：安装技能声明的必需 R 包（有 mamba 时按 profile 创建/补齐隔离环境，否则 CRAN/Bioc）；
 - `BioA --init [--write-home-rprofile]`：检测环境，生成 `data/config/Rprofile`
   （清华 CRAN/Bioc 镜像）与 `data/config/setup_conda_env.sh`；默认不改家目录；
 - `./install.sh` 默认 uv + `.venv`；`./install.sh --conda` 创建单 Conda 环境（Python+R）；

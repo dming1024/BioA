@@ -17,6 +17,7 @@ import argparse
 import json
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -109,10 +110,12 @@ def _print_projects(console: Console) -> None:
     console.print(table)
 
 
-def _r_package_status(packages: list[str]) -> dict[str, bool]:
+def _r_package_status(
+    packages: list[str], *, rscript: str | None = None
+) -> dict[str, bool]:
     if not packages:
         return {}
-    rscript = shutil.which("Rscript")
+    rscript = rscript or shutil.which("Rscript")
     if not rscript:
         return {p: False for p in packages}
     safe = [p for p in packages if p.replace(".", "").isalnum()]
@@ -139,28 +142,153 @@ def _r_package_status(packages: list[str]) -> dict[str, bool]:
     return installed
 
 
-def _run_install_r(console: Console, *, dry_run: bool = False) -> int:
+def _r_version_text(rscript: str) -> str:
+    try:
+        proc = subprocess.run(
+            [rscript, "--version"], capture_output=True, text=True, timeout=10
+        )
+        text = proc.stdout or proc.stderr or ""
+        return text.splitlines()[0].strip() if text else ""
+    except Exception:
+        return ""
+
+
+def _run_install_r(
+    settings: Settings, console: Console, *, dry_run: bool = False
+) -> int:
+    """Install R: prefer a Mamba/conda profile env (dual-track), else system R."""
+    env_manager = EnvManager(settings)
+    manager = env_manager.manager()
+    path_rscript = shutil.which("Rscript")
+    use_mamba = bool(manager) and env_manager.backend() != "legacy" and (
+        not path_rscript or env_manager.backend() == "mamba"
+    )
+    if use_mamba:
+        profile = "bioa-base"
+        if dry_run:
+            argv = env_manager.preview_create_command(profile)
+            if not argv:
+                console.print(Text("无法生成 Mamba 创建命令。", style=R.ERROR))
+                return 1
+            console.print(f"将使用 {Path(manager).name} 创建隔离分析环境（无需系统 R）：")
+            console.print("  " + " ".join(shlex.quote(part) for part in argv))
+            console.print(f"  profile={profile} · env_root={settings.env_root}")
+            console.print("dry-run：仅展示命令，未实际执行。")
+            return 0
+        console.print(
+            f"使用 {Path(manager).name} 准备 BioA 隔离分析环境 {profile}"
+            f"（{env_manager.env_prefix(profile)}），无需系统级 R…"
+        )
+        res = env_manager.ensure_profile(
+            profile, progress=lambda msg: console.print(f"  · {msg}")
+        )
+        if res.available:
+            version = detect_r_version(res.rscript)
+            console.print(
+                Text(
+                    f"✔ BioA 隔离 R 环境就绪：{res.rscript}"
+                    + (f" · {version}" if version else "")
+                    + f"（profile={profile}）",
+                    style=R.SUCCESS,
+                )
+            )
+            console.print("提示：分析技能会自动复用该 profile；也可运行 BioA --install-r-packages 预先安装全部 R 包。")
+            return 0
+        console.print(
+            Text(
+                f"✖ 使用 {manager} 准备隔离分析环境失败：{res.reason}",
+                style=R.ERROR,
+            )
+        )
+        console.print(
+            "请检查网络/conda 镜像后重试；如只需使用系统 R，可设置 "
+            "BIOA_ANALYSIS_ENV_BACKEND=legacy 并手动安装系统级 R。"
+        )
+        return 1
+
+    if not manager:
+        console.print(
+            Text(
+                "未检测到 mamba/micromamba/conda，回退到系统包管理器安装 R（可能需要 sudo）。"
+                "推荐先安装 micromamba/Miniforge 再运行 BioA --install-r 使用隔离环境。",
+                style=R.WARNING,
+            )
+        )
     report = install_r_runtime(dry_run=dry_run)
-    if report.already_present:
-        console.print(f"✔ {format_r_install_report(report)}")
-        return 0
-    if report.ok:
+    if report.already_present or report.ok:
         console.print(f"✔ {format_r_install_report(report)}")
         return 0
     console.print(Text(format_r_install_report(report), style=R.ERROR))
     return 1
 
 
-def _run_install_r_packages(settings: Settings, console: Console) -> int:
-    rscript = shutil.which("Rscript")
-    if not rscript:
-        console.print(Text(reason_r_missing_message(), style=R.ERROR))
+def _install_r_packages_with_mamba(
+    env_manager: EnvManager,
+    registry: Any,
+    console: Console,
+) -> int:
+    """Provision each skill profile env with its declared R packages."""
+    manager = env_manager.manager()
+    if not manager:
         return 1
+    profile_packages: dict[str, list[str]] = {}
+    for name in registry.names():
+        contract = registry.get(name)
+        profile = env_manager.profile_for(contract)
+        try:
+            spec = env_manager.profile_spec(profile, contract)
+        except ValueError:
+            continue
+        bucket = profile_packages.setdefault(profile, [])
+        for pkg in spec.get("r_packages") or []:
+            pkg = str(pkg)
+            if pkg not in bucket:
+                bucket.append(pkg)
+    if not profile_packages:
+        console.print("没有声明需要安装的 R 包。")
+        return 0
+    console.print(
+        f"将通过 {Path(manager).name} 准备 {len(profile_packages)} 个分析环境 profile："
+        + ", ".join(sorted(profile_packages))
+    )
+    failed: list[str] = []
+    for profile in sorted(profile_packages):
+        contract = env_manager.profile_contract(
+            profile, extra_r_packages=profile_packages[profile]
+        )
+        console.print(f"· profile={profile}：{', '.join(profile_packages[profile])}")
+        res = env_manager.ensure_env(
+            contract,
+            progress=lambda msg: console.print(f"    {msg}"),
+            force=True,
+        )
+        if res.available:
+            console.print(f"  ✔ {res.rscript}")
+        else:
+            failed.append(profile)
+            console.print(Text(f"  ✖ {res.reason}", style=R.ERROR))
+    if failed:
+        console.print(
+            Text("以下 profile 未就绪：" + ", ".join(failed), style=R.ERROR)
+        )
+        return 1
+    console.print(Text("✔ 所有分析环境 profile 已就绪。", style=R.SUCCESS))
+    return 0
+
+
+def _run_install_r_packages(settings: Settings, console: Console) -> int:
     try:
         registry = discover(settings.skills_dir, extra_dirs=[getattr(settings, "community_skills_dir", "")])
     except SkillContractError as exc:
         console.print(f"错误：无法加载技能库：{exc}", style=R.ERROR)
         return 2
+    rscript = shutil.which("Rscript")
+    if not rscript:
+        env_manager = EnvManager(settings)
+        if env_manager.manager() and env_manager.backend() != "legacy":
+            return _install_r_packages_with_mamba(env_manager, registry, console)
+        console.print(Text(reason_r_missing_message(), style=R.ERROR))
+        return 1
     required: list[str] = []
     for name in registry.names():
         contract = registry.get(name)
@@ -295,25 +423,43 @@ def _run_doctor(settings: Settings, console: Console) -> int:
     else:
         add("数据库", "ok", settings.database_url)
 
-    rscript = shutil.which("Rscript")
-    if not rscript:
-        add("R 运行时", "fail", "未找到 Rscript（分析技能无法执行；可运行 BioA --install-r）")
-        problems.append("未找到 Rscript")
-    else:
-        version = ""
-        try:
-            proc = subprocess.run(
-                [rscript, "--version"], capture_output=True, text=True, timeout=10
-            )
-            version = (proc.stdout or proc.stderr).splitlines()[0] if (proc.stdout or proc.stderr) else ""
-        except Exception:
-            pass
-        add("R 运行时", "ok", f"{rscript} · {version}")
-
     env_manager = EnvManager(settings)
     env_manager_path = env_manager.manager()
     env_profiles = env_manager.list_profiles()
     existing_profiles = [p["profile"] for p in env_profiles if p["exists"]]
+
+    path_rscript = shutil.which("Rscript")
+    profile_hit = env_manager.existing_profile_rscript() if not path_rscript else None
+    rscript: str | None = path_rscript
+    if path_rscript:
+        add("R 运行时", "ok", f"{path_rscript} · {_r_version_text(path_rscript)}")
+    elif profile_hit:
+        rscript, runtime_profile = profile_hit
+        add(
+            "R 运行时",
+            "ok",
+            f"{runtime_profile} · {rscript} · {_r_version_text(rscript)}",
+        )
+    elif env_manager_path:
+        manager_name = Path(env_manager_path).name
+        add(
+            "R 运行时",
+            "warn",
+            f"尚未创建 R 环境；将使用 {manager_name} 在 {settings.env_root} 按需创建"
+            "（无需系统 R；可运行 BioA --install-r 预创建）",
+        )
+        warnings.append(
+            f"尚未创建 R 环境（将由 {manager_name} 按需创建；可运行 BioA --install-r）"
+        )
+    else:
+        add(
+            "R 运行时",
+            "fail",
+            "未找到 Rscript，也未检测到 mamba/conda"
+            "（请安装 micromamba/Miniforge 后运行 BioA --install-r）",
+        )
+        problems.append("未找到 Rscript（且未检测到 mamba/micromamba/conda）")
+
     add(
         "分析环境",
         "ok" if (env_manager_path or existing_profiles) else "warn",
@@ -334,10 +480,73 @@ def _run_doctor(settings: Settings, console: Console) -> int:
             for pkg in deps.get("r_optional", []) or []:
                 if pkg not in optional and pkg not in required:
                     optional.append(str(pkg))
-    status = _r_package_status(required + optional)
-    missing_required = [p for p in required if not status.get(p)]
-    missing_optional = [p for p in optional if not status.get(p)]
-    if rscript:
+
+    status: dict[str, bool] = {}
+    missing_required: list[str] = []
+    missing_optional: list[str] = []
+    profile_pkg_mode = False
+    use_profile_backend = (
+        env_manager.backend() != "legacy"
+        and bool(env_manager_path or profile_hit)
+    )
+    if use_profile_backend:
+        if path_rscript:
+            status = _r_package_status(required + optional, rscript=path_rscript)
+            missing_required = [p for p in required if not status.get(p)]
+            missing_optional = [p for p in optional if not status.get(p)]
+        if not path_rscript or missing_required:
+            profile_pkg_mode = True
+
+    if profile_pkg_mode:
+        profile_req: dict[str, list[str]] = {}
+        if registry is not None:
+            for name in registry.names():
+                contract = registry.get(name)
+                profile = env_manager.profile_for(contract)
+                try:
+                    spec = env_manager.profile_spec(profile, contract)
+                except ValueError:
+                    continue
+                bucket = profile_req.setdefault(profile, [])
+                for pkg in spec.get("r_packages") or []:
+                    pkg = str(pkg)
+                    if pkg not in bucket:
+                        bucket.append(pkg)
+        checked: list[str] = []
+        incomplete: list[tuple[str, list[str]]] = []
+        for profile in sorted(profile_req):
+            pr = env_manager.profile_rscript(profile)
+            if not pr:
+                continue
+            st = _r_package_status(profile_req[profile], rscript=pr)
+            missing = [p for p in profile_req[profile] if not st.get(p)]
+            checked.append(profile)
+            if missing:
+                incomplete.append((profile, missing))
+        if not checked:
+            add(
+                "R 必需包",
+                "warn",
+                "尚未创建 profile 环境；首次分析时按技能自动创建（无需系统 R）",
+            )
+            warnings.append(
+                "分析环境 profile 尚未创建（首次分析时自动创建；可运行 BioA --install-r）"
+            )
+        elif incomplete:
+            detail = "；".join(
+                f"{prof} 缺少 {', '.join(miss)}" for prof, miss in incomplete
+            )
+            add("R 必需包", "warn", detail + "（首次分析时自动补齐）")
+            warnings.append("部分 profile 环境缺少 R 包：" + detail)
+        else:
+            add("R 必需包", "ok", "profile 环境就绪: " + ", ".join(checked))
+        add("R 可选包", "ok", "由 profile 环境按技能声明管理")
+        missing_required = []
+        missing_optional = []
+    elif rscript:
+        status = status or _r_package_status(required + optional, rscript=rscript)
+        missing_required = [p for p in required if not status.get(p)]
+        missing_optional = [p for p in optional if not status.get(p)]
         if missing_required:
             add("R 必需包", "fail", "缺少: " + ", ".join(missing_required))
             problems.append("缺少 R 必需包: " + ", ".join(missing_required))
@@ -371,10 +580,10 @@ def _run_doctor(settings: Settings, console: Console) -> int:
         console.print(Text("存在问题：", style=f"bold {R.ERROR}"))
         for item in problems:
             console.print(Text(f"  ✖ {item}", style=R.ERROR))
-        if not rscript:
+        if not rscript and not env_manager_path:
             console.print()
             console.print(Text(reason_r_missing_message(), style=R.WARNING))
-        elif missing_required:
+        elif missing_required and not profile_pkg_mode:
             console.print(
                 Text(
                     "提示：可运行 `BioA --install-r-packages` 自动安装技能声明的 R 包。",
@@ -511,7 +720,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--install-r",
         action="store_true",
-        help="使用系统包管理器安装 R 运行时及常用编译依赖（需要 sudo/管理员权限）",
+        help="准备 R 运行时：优先用 mamba/conda 创建隔离分析环境（无需 sudo），无 mamba 时回退系统包管理器",
     )
     parser.add_argument(
         "--replay",
@@ -521,12 +730,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--install-r-packages",
         action="store_true",
-        help="安装所有技能声明的必需 R 包（需先有 R 运行时）",
+        help="安装所有技能声明的必需 R 包（有 mamba/conda 时按 profile 自动创建隔离环境）",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="仅配合 --install-r：展示将执行的安装命令，不实际安装",
+        help="仅配合 --install-r：展示将执行的 mamba 创建命令或系统安装命令，不实际安装",
     )
     parser.add_argument("--version", action="store_true", help="显示版本号")
     return parser
@@ -597,7 +806,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_doctor(settings, console)
 
     if args.install_r:
-        return _run_install_r(console, dry_run=args.dry_run)
+        return _run_install_r(settings, console, dry_run=args.dry_run)
 
     if args.install_r_packages:
         return _run_install_r_packages(settings, console)

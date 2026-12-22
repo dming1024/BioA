@@ -39,7 +39,7 @@ from bioa.execution.r_packages import (
     rscript_path,
 )
 from bioa.execution.r_runtime import detect_r_version
-from bioa.skills.contract import SkillContract
+from bioa.skills.contract import EnvironmentSpec, Entrypoint, SkillContract
 
 BASE_R_PACKAGES = (
     "ggplot2", "jsonlite", "data.table", "pheatmap", "gridExtra", "ggrepel",
@@ -162,6 +162,22 @@ class EnvManager:
         env = getattr(contract, "environment", None)
         return env.profile if env is not None else "bioa-base"
 
+    def profile_rscript(self, profile: str) -> str | None:
+        """Return the profile environment's ``Rscript`` path when it exists."""
+        path = self.env_prefix(profile) / "bin" / "Rscript"
+        return str(path) if path.is_file() else None
+
+    def existing_profile_rscript(
+        self, *, preferred: str = "bioa-base"
+    ) -> tuple[str, str] | None:
+        """Return ``(rscript, profile)`` for the first existing profile env."""
+        order = [preferred] + [p for p in _profile_names() if p != preferred]
+        for profile in order:
+            rscript = self.profile_rscript(profile)
+            if rscript:
+                return rscript, profile
+        return None
+
     def profile_manifest_path(self, profile: str) -> Path:
         return self.env_prefix(profile) / ".bioa_env.json"
 
@@ -174,6 +190,34 @@ class EnvManager:
             return data if isinstance(data, dict) else None
         except (OSError, json.JSONDecodeError):
             return None
+
+    def profile_contract(
+        self,
+        profile: str = "bioa-base",
+        *,
+        extra_r_packages: list[str] | None = None,
+    ) -> SkillContract:
+        """Build a synthetic contract for creating/verifying one profile."""
+        if profile not in ENV_PROFILES:
+            raise ValueError(
+                f"未知分析环境 profile {profile!r}；可用: {', '.join(_profile_names())}"
+            )
+        return SkillContract(
+            name=f"env:{profile}",
+            version="0",
+            language="r",
+            description=ENV_PROFILES[profile].get("description", ""),
+            entrypoint=Entrypoint(file="", call=""),
+            params={},
+            inputs={},
+            outputs=(),
+            dependencies={
+                "r_packages": [str(p) for p in (extra_r_packages or []) if str(p).strip()]
+            },
+            validation={},
+            path=Path(self.env_root()),
+            environment=EnvironmentSpec(profile=profile),
+        )
 
     # --- specs -----------------------------------------------------------
     def profile_spec(self, profile: str, contract: SkillContract | None = None) -> dict[str, Any]:
@@ -233,6 +277,32 @@ class EnvManager:
             "spec_hash": digest,
         }
 
+    def preview_create_command(
+        self,
+        profile: str = "bioa-base",
+        contract: SkillContract | None = None,
+    ) -> list[str] | None:
+        """Return the mamba/conda create command for a profile (or None)."""
+        if profile not in ENV_PROFILES:
+            raise ValueError(
+                f"未知分析环境 profile {profile!r}；可用: {', '.join(_profile_names())}"
+            )
+        manager = self.manager()
+        if not manager or self.backend() == "legacy":
+            return None
+        spec = self.profile_spec(profile, contract)
+        prefix = self.env_prefix(profile)
+        python_pkgs = list(spec["python_packages"])
+        python_spec = ["python>=3.11"] if python_pkgs else []
+        return [
+            manager, "create", "-y", "-p", str(prefix),
+            "-c", DEFAULT_CHANNELS[0], "-c", DEFAULT_CHANNELS[1],
+            f"r-base{spec['r_version']}",
+            *python_spec,
+            *spec["conda_packages"],
+            *python_pkgs,
+        ]
+
     # --- resolution ------------------------------------------------------
     def prefix_env(self, profile: str, prefix: Path) -> dict[str, str]:
         return {
@@ -283,6 +353,7 @@ class EnvManager:
         *,
         legacy_missing: list[str] | None = None,
         legacy_rscript: str | None = None,
+        force_profile: bool = False,
     ) -> EnvironmentResolution:
         profile = self.profile_for(contract)
         if profile not in ENV_PROFILES:
@@ -338,7 +409,12 @@ class EnvManager:
         if backend_name != "legacy":
             manager = self.manager()
             if manager:
-                if backend_name == "auto" and legacy_r and not legacy_missing:
+                if (
+                    backend_name == "auto"
+                    and legacy_r
+                    and not legacy_missing
+                    and not force_profile
+                ):
                     return EnvironmentResolution(
                         backend="legacy",
                         profile=profile,
@@ -499,6 +575,7 @@ class EnvManager:
             contract,
             legacy_missing=legacy_missing,
             legacy_rscript=legacy_rscript,
+            force_profile=force,
         )
         if resolution.available or not resolution.needs_create:
             return resolution
@@ -525,6 +602,7 @@ class EnvManager:
                     contract,
                     legacy_missing=legacy_missing,
                     legacy_rscript=legacy_rscript,
+                    force_profile=force,
                 )
 
             existing = (prefix / "bin" / "Rscript").is_file()
@@ -624,6 +702,20 @@ class EnvManager:
                 manifest=manifest,
                 reason="profile environment ready",
             )
+
+    def ensure_profile(
+        self,
+        profile: str = "bioa-base",
+        *,
+        progress: Callable[[str], None] | None = None,
+    ) -> EnvironmentResolution:
+        """Create/verify a profile environment without a concrete skill.
+
+        Used by ``BioA --install-r`` so the dual-track mamba backend can
+        provision an isolated R runtime instead of installing system R.
+        """
+        contract = self.profile_contract(profile)
+        return self.ensure_env(contract, progress=progress, force=True)
 
     def _failed_resolution(
         self,

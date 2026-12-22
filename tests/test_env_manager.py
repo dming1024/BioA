@@ -344,3 +344,164 @@ def test_chat_proposal_warns_and_confirm_creates_profile_env(tmp_path, monkeypat
     assert turn.state == "completed", turn.assistant
     assert created == [{"skill": "explore_data"}]
     assert "analysis environment ready: profile=bioa-base" in (turn.note or "")
+
+
+def test_existing_profile_rscript_and_preview_create_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        em.shutil, "which", lambda name: "/opt/bin/mamba" if name == "mamba" else None
+    )
+    manager = EnvManager(_settings(tmp_path))
+    assert manager.existing_profile_rscript() is None
+    argv = manager.preview_create_command("bioa-base")
+    assert argv is not None
+    assert argv[:2] == ["/opt/bin/mamba", "create"]
+    assert "-p" in argv and "conda-forge" in argv and "bioconda" in argv
+    assert "r-base>=4.3" in argv
+    assert "r-ggplot2" in argv
+
+    prefix = manager.env_prefix("bioa-base")
+    (prefix / "bin").mkdir(parents=True)
+    rscript = prefix / "bin" / "Rscript"
+    rscript.write_text("#!/bin/sh\n")
+    assert manager.profile_rscript("bioa-base") == str(rscript)
+    assert manager.existing_profile_rscript() == (str(rscript), "bioa-base")
+
+
+def test_ensure_profile_creates_base_env_with_fake_mamba(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        em.shutil, "which", lambda name: "/opt/bin/mamba" if name == "mamba" else None
+    )
+    monkeypatch.setattr(em, "rscript_path", lambda: None)
+    commands: list[list[str]] = []
+    state = {"created": False}
+
+    def fake_runner(argv, **kwargs):
+        commands.append(list(argv))
+        prefix = Path(argv[argv.index("-p") + 1])
+        (prefix / "bin").mkdir(parents=True, exist_ok=True)
+        (prefix / "bin" / "Rscript").write_text("#!/bin/sh\n")
+        state["created"] = True
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    def fake_status(pkgs, rscript=None):
+        return {
+            p: {"installed": bool(state["created"]), "version": "1.0"}
+            for p in pkgs
+        }
+
+    monkeypatch.setattr(em, "package_status", fake_status)
+    monkeypatch.setattr(em, "detect_r_version", lambda path=None: "Rscript 4.5.3")
+    manager = EnvManager(_settings(tmp_path), runner=fake_runner)
+    res = manager.ensure_profile("bioa-base")
+    assert res.available is True
+    assert res.profile == "bioa-base"
+    assert res.rscript == str(manager.env_prefix("bioa-base") / "bin" / "Rscript")
+    assert commands and commands[0][1] == "create"
+    assert "r-ggplot2" in commands[0]
+    manifest = json.loads(
+        (Path(res.prefix) / ".bioa_env.json").read_text(encoding="utf-8")
+    )
+    assert manifest["profile"] == "bioa-base"
+
+
+def test_cli_doctor_warns_not_fails_when_mamba_available_without_r(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    from bioa import cli
+
+    monkeypatch.setattr(
+        cli.shutil, "which", lambda name: "/opt/bin/mamba" if name == "mamba" else None
+    )
+    settings = _settings(tmp_path)
+    buf = io.StringIO()
+    console = Console(file=buf, no_color=True, width=240)
+    rc = cli._run_doctor(settings, console)
+    out = buf.getvalue()
+    assert rc == 0, out
+    assert "R 运行时" in out
+    assert "mamba" in out
+    assert "按需创建" in out or "懒创建" in out
+    assert "未找到 Rscript（且未检测到" not in out
+
+
+def test_cli_doctor_recognizes_profile_environment(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    from bioa import cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    settings = _settings(tmp_path)
+    manager = EnvManager(settings)
+    prefix = manager.env_prefix("bioa-base")
+    (prefix / "bin").mkdir(parents=True)
+    rscript = prefix / "bin" / "Rscript"
+    rscript.write_text('#!/bin/sh\necho "R version 4.5.3 (fake)"\n', encoding="utf-8")
+    rscript.chmod(0o755)
+    buf = io.StringIO()
+    console = Console(file=buf, no_color=True, width=240)
+    rc = cli._run_doctor(settings, console)
+    out = buf.getvalue()
+    assert rc == 0, out
+    assert "profile=bioa-base" in out or "bioa-base ·" in out
+
+
+def test_cli_install_r_prefers_mamba_dry_run(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    from bioa import cli
+
+    monkeypatch.setattr(
+        cli.shutil, "which", lambda name: "/opt/bin/mamba" if name == "mamba" else None
+    )
+    settings = _settings(tmp_path)
+    buf = io.StringIO()
+    console = Console(file=buf, no_color=True, width=240)
+    rc = cli._run_install_r(settings, console, dry_run=True)
+    out = buf.getvalue()
+    assert rc == 0, out
+    assert "/opt/bin/mamba create" in out
+    assert "r-base>=4.3" in out
+    assert "sudo dnf" not in out
+    assert "dry-run" in out
+
+
+def test_cli_install_r_packages_uses_mamba_profiles(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    from bioa import cli
+    from bioa.execution.env_manager import EnvironmentResolution
+
+    monkeypatch.setattr(
+        cli.shutil, "which", lambda name: "/opt/bin/mamba" if name == "mamba" else None
+    )
+    calls: list[tuple[str, list[str]]] = []
+
+    def fake_ensure(self, contract, **kwargs):
+        profile = contract.environment.profile
+        calls.append((profile, list(contract.dependencies.get("r_packages") or [])))
+        return EnvironmentResolution(
+            backend="mamba",
+            profile=profile,
+            rscript=f"/fake/{profile}/bin/Rscript",
+            available=True,
+            manager="/opt/bin/mamba",
+        )
+
+    monkeypatch.setattr(EnvManager, "ensure_env", fake_ensure)
+    settings = _settings(tmp_path)
+    buf = io.StringIO()
+    console = Console(file=buf, no_color=True, width=240)
+    rc = cli._run_install_r_packages(settings, console)
+    out = buf.getvalue()
+    assert rc == 0, out
+    profiles = {p for p, _pkgs in calls}
+    assert {"bioa-base", "bioa-transcriptomics", "bioa-omics"} <= profiles
+    assert "所有分析环境 profile 已就绪" in out

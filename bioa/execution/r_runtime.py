@@ -172,14 +172,16 @@ def reason_r_missing_message(family: str | None = None) -> str:
         "未检测到 R 运行时（Rscript）。BioA 的分析技能全部由预置 R 脚本执行，"
         "因此当前只能进行对话/规划，无法真正运行分析。\n"
         f"当前系统类型：{family}\n"
-        "处理方式（任选其一）：\n"
-        "  1) 在本终端运行 `BioA --install-r`，BioA 会尝试使用系统包管理器安装 R 及常用编译依赖；\n"
-        "  2) 手动执行对应平台的安装命令：\n"
+        "处理方式（推荐使用隔离环境，无需系统级 R）：\n"
+        "  1) 安装 conda/mamba/micromamba（如 Miniforge 或 micromamba，通常无需 sudo）；\n"
+        "     然后运行 `BioA --install-r`，BioA 会在隔离环境 env_root/<profile> 中安装 R；\n"
+        "  2) 运行 `BioA --doctor` 检查 R 运行时与 R 包；\n"
+        "  3) 运行 `BioA --install-r-packages` 按 profile 安装技能所需的 R 包"
+        "（或首次执行分析时由 BioA 自动创建环境并安装缺失包）；\n"
+        "  4) 也可使用 `./install.sh --conda` 创建带 R 的隔离环境；\n"
+        "  5) 如确实需要系统级 R，可手动执行对应平台的安装命令（可能需要 sudo/管理员权限）：\n"
         f"{cmd_lines}\n"
-        "  3) 安装完成后运行 `BioA --doctor` 检查 R 运行时与 R 包；\n"
-        "  4) 运行 `BioA --install-r-packages` 一次性安装技能所需的 R 包"
-        "（或首次执行分析时由 BioA 自动检测并安装缺失包）。\n"
-        "注意：安装系统软件可能需要 sudo/管理员权限，并需要可访问软件源/CRAN 的网络。"
+        "注意：系统安装需要可访问软件源/CRAN 的网络；优先推荐方式 1 以避免路径冲突与权限问题。"
     )
 
 
@@ -294,8 +296,10 @@ def format_r_install_report(report: RInstallReport) -> str:
         lines.append(f"- 结果：{report.detail or '安装成功'}")
     elif report.error:
         lines.append(f"- 安装失败：{report.error}")
-    lines.append("- 下一步：运行 `BioA --doctor` 检查；首次分析会自动安装缺失 R 包，"
-                 "也可运行 `BioA --install-r-packages`。")
+    lines.append(
+        "- 下一步：运行 `BioA --doctor` 检查；也可运行 `BioA --install-r-packages`。"
+        "推荐安装 micromamba/Miniforge 后使用 `BioA --install-r` 创建隔离 R 环境。"
+    )
     return "\n".join(lines)
 
 

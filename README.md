@@ -233,18 +233,21 @@ BioA 的 Python 部分只依赖 `uv`/Python ≥ 3.11；但所有分析技能都�
   ```bash
   BioA --doctor
   ```
-  会检查 Python、技能库、数据目录、数据库、R 运行时、技能声明的必需/可选 R 包和 LLM 配置。
-  若未找到 `Rscript`，会输出当前系统的安装命令与处理步骤。
+  会检查 Python、技能库、数据目录、数据库、R 运行时、分析环境 profile、技能声明的必需/可选 R 包和 LLM 配置。
+  推荐采用 **uv（Python）+ Mamba/Conda（R）双轨模式**：`--doctor` 会识别
+  `envs/<profile>/bin/Rscript` 已有隔离环境；若检测到 `mamba`/`micromamba`/`conda`
+  但尚未创建 R 环境，会提示将按需懒创建而不是报错；只有既无 R 也无 Mamba/conda 时才失败。
 
-- **自动安装 R 运行时**（新机器没有 R 时推荐）：
+- **准备 R 运行时**：
   ```bash
   BioA --install-r
-  # 只查看将执行的安装命令，不实际安装
+  # 只查看将执行的创建/安装命令，不实际安装
   BioA --install-r --dry-run
   ```
-  会按系统类型（Debian/Ubuntu、RHEL/CentOS/Alibaba Linux、Alpine、macOS、Windows）
-  调用可用的包管理器安装 R 及常用编译依赖；非 root 用户需要 sudo 权限。
-  若自动安装不可用，`BioA --doctor` 会给出可手动执行的命令。
+  优先使用 `mamba`/`micromamba`/`conda` 在 `env_root`（默认 `envs/`）下创建隔离的
+  `bioa-base` 环境（conda-forge/bioconda 提供 `r-base` 及常用 R 包，无需 sudo，也不污染系统环境）。
+  仅当未检测到 Mamba/conda 或显式设置 `BIOA_ANALYSIS_ENV_BACKEND=legacy` 时，才回退到
+  系统包管理器（Debian/Ubuntu、RHEL/CentOS/Alibaba Linux、Alpine、macOS、Windows，可能需要 sudo）。
 
 - **安装技能所需的 R 包**：
   ```bash
@@ -252,7 +255,9 @@ BioA 的 Python 部分只依赖 `uv`/Python ≥ 3.11；但所有分析技能都�
   ```
   读取技能契约中声明的必需包（如 `edgeR`、`limma`、`ggplot2`、`jsonlite`、`pheatmap`、
   `survival`、`pROC`、`igraph`、`data.table`、`gridExtra`、`WGCNA`、`AnnotationDbi`、
-  `org.Hs.eg.db`），依次尝试多个 CRAN 镜像与 Bioconductor，并逐个验证是否可加载。
+  `org.Hs.eg.db`）。检测到 Mamba/conda 时按技能所属 profile（`bioa-base`、
+  `bioa-transcriptomics`、`bioa-omics`、`bioa-singlecell`）创建/补齐隔离环境；
+  否则在现有 `Rscript` 环境中依次尝试多个 CRAN 镜像与 Bioconductor，并逐个验证是否可加载。
 
 - **首次运行自动补装**：即使没有提前安装 R 包，执行分析技能失败时 BioA 也会从错误
   信息中识别缺失包并自动尝试安装，然后重试分析；缺少系统编译依赖或 R 版本冲突时会

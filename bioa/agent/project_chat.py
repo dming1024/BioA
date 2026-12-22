@@ -2747,14 +2747,21 @@ def _handle_r_runtime_request(
     *,
     pending: dict[str, Any] | None,
     content: str | None,
+    settings: Settings | None = None,
 ) -> ProjectChatResult:
     script = rscript_path()
+    runtime_profile: str | None = None
+    if not script and settings is not None:
+        hit = EnvManager(settings).existing_profile_rscript()
+        if hit:
+            script, runtime_profile = hit
     if script:
         from bioa.execution.r_runtime import detect_r_version
 
         version = detect_r_version(script) or "R"
+        profile_note = f"，profile={runtime_profile}" if runtime_profile else ""
         reply = (
-            f"当前环境已安装 R 运行时：{script}（{version}）。\n"
+            f"当前环境已安装 R 运行时：{script}（{version}{profile_note}）。\n"
             "如需安装分析所需的 R 包，可以说“帮我安装 R 包 xxx”，"
             "或运行 `BioA --install-r-packages`。"
         )
@@ -3056,6 +3063,7 @@ def handle_project_chat(
             project,
             pending=pending,
             content=content,
+            settings=settings,
         )
 
     # --- explicit R package installation request -------------------------

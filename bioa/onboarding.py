@@ -16,6 +16,7 @@ from typing import Any
 
 from bioa import __version__
 from bioa.core.config import PROJECT_ROOT, Settings
+from bioa.execution.env_manager import EnvManager
 from bioa.execution.r_packages import PackageInstallReport, install_r_packages, package_status, rscript_path
 from bioa.execution.r_runtime import detect_r_version, install_commands, os_family
 from bioa.skills.registry import discover
@@ -142,10 +143,16 @@ def run_init(
             Path.home() / ".Rprofile", RPROFILE_MIRRORS
         )
 
+    env_manager = EnvManager(settings)
     rscript = rscript_path()
+    r_profile: str | None = None
+    if not rscript:
+        hit = env_manager.existing_profile_rscript()
+        if hit:
+            rscript, r_profile = hit
     r_version = detect_r_version(rscript) if rscript else None
     required = _required_packages(settings)
-    r_status = package_status(required) if rscript and required else {}
+    r_status = package_status(required, rscript=rscript) if rscript and required else {}
     missing_required = [
         p for p in required if not (r_status.get(p) or {}).get("installed", False)
     ]
@@ -167,6 +174,7 @@ def run_init(
             "r_present": bool(rscript),
             "rscript": rscript,
             "r_version": r_version,
+            "r_profile": r_profile,
             "conda_manager": manager,
             "conda_managers": managers,
         },
@@ -193,7 +201,14 @@ def run_init(
         "suggestions": [
             f"在终端使用 R 镜像配置：export R_PROFILE_USER={rprofile}",
             f"Conda 环境建议脚本：bash {conda_script}" if create_conda_script else "",
-            "运行 `BioA --doctor` 检查环境；缺少 R 时运行 `BioA --install-r`"
+            (
+                "运行 `BioA --doctor` 检查环境；缺少 R 时运行 `BioA --install-r`"
+                + (
+                    "（将优先使用 mamba/conda 创建隔离环境，无需 sudo）"
+                    if manager
+                    else "（建议先安装 micromamba/Miniforge 以使用隔离环境）"
+                )
+            )
             if not rscript else "环境就绪，可直接运行 BioA",
             "运行 `BioA --install-r-packages` 安装缺失的 R 包"
             if missing_required else "",

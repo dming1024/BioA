@@ -169,7 +169,8 @@ if ! command -v Rscript >/dev/null 2>&1 && [ "$BACKEND" != "conda" ]; then
   echo "⚠ 未检测到 R 运行时（Rscript）。BioA 的 Python 部分已安装，但分析技能需要 R。"
   .venv/bin/python -c "from bioa.execution.r_runtime import reason_r_missing_message; print(reason_r_missing_message())" || true
   echo
-  echo "可以运行：BioA --install-r    （尝试自动安装 R 及编译依赖，可能需要 sudo 权限）"
+  echo "可以运行：BioA --install-r    （已安装 mamba/conda 时自动创建隔离 R 环境；否则回退系统包管理器，可能需要 sudo）"
+  echo "推荐：安装 micromamba/Miniforge（无需 sudo）后再运行 BioA --install-r"
   echo "或手动安装 R 后运行：BioA --doctor / BioA --install-r-packages"
   echo "如已安装 Conda/Mamba，也可使用：./install.sh --conda 创建带 R 的隔离环境。"
 elif command -v Rscript >/dev/null 2>&1; then
