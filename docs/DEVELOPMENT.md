@@ -407,3 +407,36 @@ cd /root/r_agent/BioA
 - 尚无内核级文件沙箱；
 - 完整路线图状态见 `docs/ROADMAP_STATUS.md`，部署策略见 `docs/DEPLOYMENT.md`，
   变更记录见 `docs/dev_changes.md`。
+
+## 6. v1.0 新增模块（2026-12-22）
+
+在保持既有流程兼容的前提下，新增以下分层模块：
+
+- `bioa/data/`：DatasetSpec、Data Profile 注册表、DataProfiler、DataAdapter、
+  DataInterviewer（Phase 1，详见 `docs/DATA_STANDARD.md`）。
+- `bioa/skills/base.py`、`bioa/skills/executor.py`：BaseSkill / SkillResult /
+  SkillExecutor 生命周期（Phase 2，详见 `docs/SKILL_SPECIFICATION.md`）。
+- `bioa/validation/`：Pre/Post-analysis Scientific QC（Phase 3）。
+- `bioa/benchmark/` + `benchmarks/`：基准案例与运行器；`BioA --benchmark`。
+- `bioa/results/`：AnalysisResult、ArtifactStore、Provenance；
+  `execute_and_record` 每次运行额外写入 `dataset_spec.json`、结果索引与 result_id。
+- `bioa/presentation/`：StyleSpec、Renderer Registry（10 个 SVG Renderer）、
+  FigureManager、ResultInterpreter、ReportBuilder（Phase 5）。
+- `bioa/core/`：统一错误、TaskIntent/AnalysisPlan Schema、任务状态机、
+  ClarificationManager、分层 ContextManager、Plan Card、WorkflowEngine（Phase 6–7）。
+- CLI：`--benchmark`、`--inspect-data`。
+
+整体架构见 `docs/ARCHITECTURE.md`，任务清单见 `docs/DEVELOPMENT_BACKLOG.md`。
+
+### 对话主流程中的 DataInterviewer 与 Workflow
+
+- 数据访谈：`bioa/agent/dataset_flow.py::build_dataset_flow` 在
+  `_proposal_from_context` 中运行，构建 `DatasetSpec` 并调用 `DataInterviewer`。
+  需要澄清时把问题状态存入项目上下文 `data_interview:<task_id>`，用户下一条消息
+  由 `_handle_data_interview_answer_turn` 解析（尺度、分组、方法兼容性）并恢复提案。
+- 工作流：`_is_workflow_request` 识别请求 → `_handle_workflow_request` /
+  `_continue_workflow_planning` 基于主技能提案构建并保存 `WorkflowPlan` →
+  提案审批 → `_handle_workflow_confirm` / `_execute_workflow_plan` 用 `WorkflowEngine`
+  逐步调用 `execute_and_record`，解析 `@step_id:artifact` 上游产物引用，汇总结果并
+  记录 provenance（`workflow_run`）。失败后可通过“继续工作流”调用
+  `_handle_workflow_resume` 从 checkpoint 续跑（跳过已成功步骤）。

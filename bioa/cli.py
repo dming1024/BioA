@@ -628,6 +628,68 @@ def _launch_tui(settings: Settings, project: ProjectInfo) -> int:
         return ClassicCLI(settings=settings, project=project).run_repl()
 
 
+def _run_benchmark(
+    settings: Settings,
+    console: Console,
+    *,
+    selected: Sequence[str] | None = None,
+    run_skills: bool = False,
+    out_path: str | None = None,
+    json_output: bool = False,
+) -> int:
+    import tempfile
+    from pathlib import Path
+
+    from bioa.benchmark import CASES, CASES_BY_NAME, run_all
+
+    if selected:
+        unknown = [name for name in selected if name not in CASES_BY_NAME]
+        if unknown:
+            print(f"未知 benchmark 案例：{unknown}；可用：{sorted(CASES_BY_NAME)}", file=sys.stderr)
+            return 2
+        cases = [CASES_BY_NAME[name] for name in selected]
+    else:
+        cases = list(CASES)
+    with tempfile.TemporaryDirectory(prefix="bioa_benchmark_") as tmp:
+        report = run_all(Path(tmp), cases=cases, run_skills=run_skills)
+    target = Path(out_path) if out_path else Path(__file__).resolve().parents[1] / "benchmarks" / "reports" / "latest.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if json_output:
+        print(json.dumps(report.to_dict(), ensure_ascii=False))
+    else:
+        console.print(report.summary_text())
+        console.print(Text(f"报告已写入：{target}", style=R.SUCCESS))
+    return 0 if report.passed == report.total else 1
+
+
+def _run_inspect_data(console: Console, paths: Sequence[str], *, json_output: bool = False) -> int:
+    from pathlib import Path
+
+    from bioa.data.profiler import DataProfiler
+
+    profiler = DataProfiler()
+    results = []
+    for item in paths:
+        try:
+            results.append(profiler.inspect(Path(item)).model_dump())
+        except Exception as exc:
+            results.append({"path": item, "error": str(exc)})
+    if json_output:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        for res in results:
+            if "error" in res:
+                console.print(Text(f"{res['path']}: {res['error']}", style=R.ERROR))
+                continue
+            console.print(
+                f"{res['path']}: type={res.get('data_type')} orientation={res.get('orientation')} "
+                f"rows={res.get('n_rows')} cols={res.get('n_cols')} "
+                f"scale_hint={res.get('expression_scale_hint')} gene_id={res.get('gene_id_type')}"
+            )
+    return 0 if all("error" not in r for r in results) else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="BioA",
@@ -737,6 +799,28 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="仅配合 --install-r：展示将执行的 mamba 创建命令或系统安装命令，不实际安装",
     )
+    parser.add_argument(
+        "--benchmark",
+        nargs="*",
+        metavar="CASE",
+        help="运行内置科学基准测试（默认全部；可指定案例名）并输出报告",
+    )
+    parser.add_argument(
+        "--benchmark-run-skills",
+        action="store_true",
+        help="配合 --benchmark：额外执行真实 R 技能做科学一致性检查（较慢）",
+    )
+    parser.add_argument(
+        "--benchmark-out",
+        metavar="FILE",
+        help="配合 --benchmark：报告 JSON 输出路径（默认 benchmarks/reports/latest.json）",
+    )
+    parser.add_argument(
+        "--inspect-data",
+        nargs="+",
+        metavar="FILE",
+        help="对数据文件运行确定性 DataProfiler 并输出 JSON 画像",
+    )
     parser.add_argument("--version", action="store_true", help="显示版本号")
     return parser
 
@@ -801,6 +885,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             ref=args.skill_ref,
             force=args.skill_force,
         )
+
+    if args.benchmark is not None:
+        return _run_benchmark(
+            settings,
+            console,
+            selected=args.benchmark,
+            run_skills=args.benchmark_run_skills,
+            out_path=args.benchmark_out,
+            json_output=bool(args.json),
+        )
+
+    if args.inspect_data:
+        return _run_inspect_data(console, args.inspect_data, json_output=bool(args.json))
 
     if args.doctor:
         return _run_doctor(settings, console)

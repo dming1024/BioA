@@ -1,0 +1,7 @@
+sample,group,patient
+P1_ctrl,control,P1
+P1_trt,treated,P1
+P2_ctrl,control,P2
+P2_trt,treated,P2
+P3_ctrl,control,P3
+P3_trt,treated,P3

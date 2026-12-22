@@ -844,3 +844,30 @@ UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple ./install.sh
   非 TTY 或 `--classic` 自动回退纯文本模式。
 - **无网页/HTTP 接口**：这是 BioA 的有意取舍；需要自动化时使用 `BioA -m ... --json`。
 - **脚本中使用 .env 密钥**：`.env` 仅保存在本机且被忽略，请勿提交或分享。
+
+---
+
+## v1.0 架构升级（Phase 0–7）
+
+在保留原有 CLI/TUI 与 27 个内置技能的前提下，新增分层基础设施：
+
+- **数据标准化层 `bioa/data/`**：`DatasetSpec`（字段状态 user_provided / system_inferred /
+  user_confirmed / undetermined）、标准 Data Profile、确定性 `DataProfiler`、
+  `DataAdapter`（inspect/propose/transform/validate/materialize，原始文件只读）、
+  表格支持 CSV/TSV/TXT(.gz)/XLSX、`DataInterviewer`（分组/尺度/方法兼容性澄清）。
+- **技能契约与执行引擎 `bioa/skills/{base,executor}.py`**：`BaseSkill`、`SkillResult`、
+  生命周期状态机；契约新增 `preconditions`、`scientific_constraints`。
+- **科学 QC 与基准 `bioa/validation/`、`bioa/benchmark/`、`benchmarks/`**：
+  Pre/Post-analysis QC（BLOCKER/WARNING/INFO）与 Differential Expression 8 个标准案例。
+  `BioA --benchmark` 运行基准；`BioA --inspect-data FILE` 查看数据画像。
+- **统一结果层 `bioa/results/`**：`AnalysisResult`、`ArtifactRecord`、`ArtifactStore`、
+  Provenance；每次执行自动写入结果索引与 `dataset_spec.json`。
+- **展示层 `bioa/presentation/`**：10 个 SVG Renderer（volcano/heatmap/ma_plot/pca/
+  boxplot/survival_plot/roc_plot/enrichment_plot/gsea_plot/network_plot）、StyleSpec 主题、
+  多 Panel 组合（A/B/C）、结构化解读、Markdown/HTML 报告。改样式不重跑统计。
+- **编排与工作流 `bioa/core/`**：统一错误体系、TaskIntent/AnalysisPlan Schema、
+  任务状态机、ClarificationManager、分层 ContextManager、Analysis Plan Card、
+  WorkflowEngine（DAG、失败传播、条件跳过、断点续跑、取消）。
+
+文档：`docs/ARCHITECTURE.md`、`docs/DATA_STANDARD.md`、`docs/SKILL_SPECIFICATION.md`、
+`docs/DEVELOPMENT_BACKLOG.md`、`docs/AUDIT_REPORT.md`、`docs/TEST_BASELINE.md`。

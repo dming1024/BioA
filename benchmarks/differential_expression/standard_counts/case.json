@@ -1,0 +1,36 @@
+{
+  "name": "standard_counts",
+  "skill": "differential_expression",
+  "description": "Standard counts matrix with replicates and planted DE genes",
+  "prompt": "请对 treated 和 control 做差异分析，对比 treated_vs_control，方法用 limma",
+  "params": {
+    "contrast": "treated_vs_control",
+    "method": "limma",
+    "expression_type": "counts"
+  },
+  "inputs": [
+    "counts.csv",
+    "group.csv"
+  ],
+  "expected": {
+    "profile": {
+      "data_type": "counts_matrix",
+      "orientation": "features_x_samples",
+      "scale_hint_source": [
+        "counts_like"
+      ]
+    },
+    "adapter": {
+      "requires_confirmation": false
+    },
+    "qc_blockers": [],
+    "qc_warnings": [],
+    "qc_codes_present": [
+      "contrast_valid"
+    ],
+    "expected_skill": "differential_expression",
+    "expected_contrast": "treated_vs_control",
+    "expected_method": "limma",
+    "output_qc_ok": true
+  }
+}

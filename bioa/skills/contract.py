@@ -117,6 +117,10 @@ class SkillContract:
     timeout_hint: int | None = None
     handoff: tuple[HandoffSpec, ...] = ()
     environment: EnvironmentSpec | None = None
+    preconditions: dict[str, Any] = field(default_factory=dict)
+    scientific_constraints: tuple[str, ...] = ()
+    species: str | None = None
+    tier: str | None = None
 
     @property
     def dir(self) -> Path:
@@ -221,6 +225,10 @@ def load_contract(path: str | Path) -> SkillContract:
     triggers = _parse_triggers(data.get("triggers"), what)
     handoff = _parse_handoff(data.get("handoff"), what)
     environment = _parse_environment(data.get("environment"), what)
+    preconditions = _parse_preconditions(data.get("preconditions"), what)
+    scientific_constraints = _parse_scientific_constraints(
+        data.get("scientific_constraints"), what
+    )
 
     timeout_hint = data.get("timeout_hint")
     if timeout_hint is not None:
@@ -247,7 +255,53 @@ def load_contract(path: str | Path) -> SkillContract:
         timeout_hint=timeout_hint,
         handoff=handoff,
         environment=environment,
+        preconditions=preconditions,
+        scientific_constraints=scientific_constraints,
+        species=str(data["species"]) if data.get("species") else None,
+        tier=str(data["tier"]) if data.get("tier") else None,
     )
+
+
+def _parse_preconditions(raw: Any, what: str = "skill contract") -> dict[str, Any]:
+    """Parse optional declarative ``preconditions`` block."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise SkillContractError(f"{what} preconditions must be a mapping")
+    parsed: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key in ("min_samples", "min_rows", "min_genes", "min_events"):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise SkillContractError(f"{what} preconditions.{key} must be a non-negative integer")
+            parsed[key] = value
+        elif key == "require_valid_contrast":
+            parsed[key] = bool(value)
+        elif key == "require_confirmed_design":
+            parsed[key] = bool(value)
+        elif key == "allowed_scales":
+            parsed[key] = _str_list(value, f"{what} preconditions.allowed_scales")
+        else:
+            parsed[key] = value
+    return parsed
+
+
+def _parse_scientific_constraints(raw: Any, what: str = "skill contract") -> tuple[str, ...]:
+    """Parse optional ``scientific_constraints`` (list of strings or mapping)."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return (raw,)
+    if isinstance(raw, dict):
+        items: list[str] = []
+        for key, value in raw.items():
+            if isinstance(value, (list, tuple)):
+                items.extend(f"{key}: {v}" for v in value)
+            else:
+                items.append(f"{key}: {value}")
+        return tuple(items)
+    if isinstance(raw, list):
+        return tuple(str(item) for item in raw)
+    raise SkillContractError(f"{what} scientific_constraints must be a list, string or mapping")
 
 
 def _parse_handoff(raw: Any, what: str = "skill contract") -> tuple[HandoffSpec, ...]:

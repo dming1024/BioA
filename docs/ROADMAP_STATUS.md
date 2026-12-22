@@ -48,3 +48,37 @@
 - `tests/test_reproducibility_replay.py`：run_manifest 字段完备性、原数据修改后 replay 仍用归档输入并保持产物哈希一致。
 - `tests/test_visualization_style.py` 追加：杂乱图简化意图、红蓝配色映射。
 - `tests/test_env_manager.py`：profile 定义/解析、spec hash、legacy 与已有环境选择、Mamba 懒创建/补包/失败回退、聊天集成、doctor 展示。
+
+---
+
+## 2026-12-22 路线图 v1.0（reviewer_bioA_roadmap_1222）实施状态
+
+| Phase | 内容 | 状态 | 交付 |
+|---|---|---|---|
+| 0 | 审计与基线 | ✅ | `docs/{AUDIT_REPORT,CURRENT_ARCHITECTURE,MODULE_DEPENDENCY_MAP,EXISTING_FEATURES,REFACTORING_GAP_ANALYSIS,TEST_BASELINE,ARCHITECTURE,DATA_STANDARD,SKILL_SPECIFICATION,DEVELOPMENT_BACKLOG}.md` |
+| 1 | Data Standardization & Adapter Engine | ✅ | `bioa/data/`（profiles/dataset_spec/table_io/profiler/adapter/validator/interview），`tests/test_data_layer.py` 17 项 |
+| 2 | Skill Contract & Execution Engine | ✅ | 契约扩展 preconditions/scientific_constraints；`bioa/skills/{base,executor}.py`，`tests/test_skill_engine.py` 7 项 |
+| 3 | Scientific QC & Benchmark | ✅ | `bioa/validation/`、`bioa/benchmark/`、`benchmarks/differential_expression/*`、`BioA --benchmark`；修复 7 个基线 DESeq2 失败 |
+| 4 | AnalysisResult & Artifact Management | ✅ | `bioa/results/`（models/artifact_store/provenance）接入 `execute_and_record`；`tests/test_results_phase4.py` |
+| 5 | Presentation & Visualization Engine | ✅ | `bioa/presentation/` 10 个 Renderer、StyleSpec、FigureManager、ResultInterpreter、ReportBuilder；`tests/test_presentation_phase5.py` |
+| 6 | LLM Orchestration & UX | ✅ | `bioa/core/{errors,schemas,state,clarification,context,plan_card,orchestrator}.py`；Plan Card 接入提案；`tests/test_core_orchestration.py` |
+| 7 | Workflow Engine | ✅ | `bioa/core/workflow.py`（DAG/失败传播/条件/断点续跑/取消）；`tests/test_workflow_engine.py` |
+
+新增 CLI：`BioA --benchmark [CASE ...] [--benchmark-run-skills] [--benchmark-out FILE]`、
+`BioA --inspect-data FILE [FILE ...] [--json]`。
+
+详细待办与后续迭代项见 `docs/DEVELOPMENT_BACKLOG.md`。
+
+### 2026-12-22 后续：对话主流程全量接入
+
+- **DataInterviewer 全量接入**：`bioa/agent/dataset_flow.py` 在提案构建阶段生成/持久化
+  `DatasetSpec`（写入 `workspaces/<project>/datasets/<dataset_id>.json` 与项目上下文），
+  分组推断、表达尺度歧义（如整数小范围值）、非 counts + DESeq2/edgeR 方法兼容性问题
+  在对话中逐轮追问；回答写回任务参数并自动恢复提案/执行。提案文本与 payload 展示
+  `dataset_spec` 摘要与字段状态。
+- **Workflow 全量接入**：对话识别“完整流程/工作流/workflow/pipeline/全流程”等请求，
+  构建 bulk RNA-seq 工作流 DAG（explore → DE → enrichment / GSEA / visualization），
+  输出 Workflow Plan Card 提案；用户确认后按依赖顺序执行真实技能，上游产物通过
+  `@step:artifact` 自动衔接下游输入，逐步写入 AnalysisResult/记忆/产物，失败时停止下游、
+  保留已完成结果；支持“继续工作流”断点续跑与取消。
+- 新增 `tests/test_chat_integrations.py` 5 项集成测试覆盖上述流程。

@@ -1,0 +1,12 @@
+{
+  "method": "limma-voom",
+  "contrast": "treated_vs_control",
+  "expression_type": "counts",
+  "inference_type": "confirmatory",
+  "treatment": "treated",
+  "control": "control",
+  "n_tested": 24,
+  "n_significant": 10,
+  "n_up": 6,
+  "n_down": 4
+}

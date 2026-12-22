@@ -382,7 +382,12 @@ def pending_proposal(db: Session, project_id: str) -> dict[str, Any] | None:
         return None
     if task.state not in ("interview", "awaiting_execution_approval", "understanding"):
         return None
-    return {"task_id": task_id, "skill": skill, "state": task.state}
+    return {
+        "task_id": task_id,
+        "skill": skill,
+        "state": task.state,
+        "workflow": skill == "__workflow__",
+    }
 
 
 def clear_pending_proposal(db: Session, project_id: str) -> None:

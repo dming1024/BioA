@@ -53,6 +53,103 @@ class ExecutionOutcome:
     inference_type: str | None
     workspace: Path
     run_workspace: Path
+    result_id: str | None = None
+    analysis_result: Any = None
+    input_qc: Any = None
+    output_qc: Any = None
+    dataset_id: str | None = None
+
+
+def _dataset_id_from_hashes(input_hashes: dict[str, str]) -> str:
+    import hashlib
+    import json as _json
+
+    payload = _json.dumps(input_hashes, sort_keys=True).encode("utf-8")
+    return "ds-" + hashlib.sha256(payload).hexdigest()[:12]
+
+
+def _write_dataset_spec(
+    contract: SkillContract,
+    *,
+    inputs: dict[str, Path],
+    params: dict[str, Any],
+    dataset_id: str,
+    run_workspace: TaskWorkspace,
+) -> Path | None:
+    """Persist a lightweight DatasetSpec record next to the run archive."""
+    try:
+        from bioa.data.dataset_spec import DatasetFile, DatasetSpec
+        from bioa.execution.preflight import resolve_profile
+
+        spec = DatasetSpec(dataset_id=dataset_id)
+        for key, path in inputs.items():
+            input_spec = contract.inputs.get(key)
+            profile = resolve_profile(input_spec) if input_spec else None
+            spec.files.append(DatasetFile.from_path(path, role=profile or key))
+        data_type = None
+        for f in spec.files:
+            if f.role:
+                data_type = f.role
+                break
+        if data_type:
+            spec.set_inferred("data_type", data_type, source="contract", confidence=1.0)
+        expr_type = params.get("expression_type")
+        if expr_type:
+            spec.set_user_provided("expression_scale", str(expr_type), evidence="explicit skill parameter")
+        target = run_workspace.root / "dataset_spec.json"
+        spec.save(target)
+        return target
+    except Exception:
+        return None
+
+
+def _run_scientific_qc(
+    contract: SkillContract,
+    *,
+    inputs: dict[str, Path],
+    params: dict[str, Any],
+    result: Any,
+    summary: dict | None,
+    project_workspace: ProjectWorkspace,
+) -> tuple[Any, Any]:
+    """Run pre/post analysis QC defensively (never breaks execution)."""
+    from bioa.execution.preflight import resolve_profile
+    from bioa.validation.input_qc import run_input_qc
+    from bioa.validation.output_qc import run_output_qc
+
+    target_profiles = {}
+    for key, spec in contract.inputs.items():
+        prof = resolve_profile(spec)
+        if prof:
+            target_profiles[key] = prof
+    try:
+        input_qc = run_input_qc(
+            inputs,
+            target_profiles=target_profiles,
+            params=params,
+            expression_scale=str(params.get("expression_type") or "") or None,
+        )
+    except Exception:
+        input_qc = None
+    try:
+        artifact_paths = {}
+        for art in result.artifacts:
+            path = project_workspace.root / art.path
+            artifact_paths[art.artifact] = path
+        expected = {
+            o.artifact: o.path for o in contract.outputs
+            if getattr(o, "required", True)
+        }
+        output_qc = run_output_qc(
+            artifact_paths,
+            skill=contract.name,
+            params=params,
+            summary=summary,
+            expected_artifacts=expected,
+        )
+    except Exception:
+        output_qc = None
+    return input_qc, output_qc
 
 
 def read_summary(contract: SkillContract, workspace: Path) -> dict | None:
@@ -378,6 +475,9 @@ def execute_and_record(
     trigger_message_id: str | None = None,
     project_output_root: str | Path | None = None,
     environment: dict[str, Any] | None = None,
+    upstream_result_ids: list[str] | None = None,
+    llm_provider: str | None = None,
+    llm_model: str | None = None,
 ) -> ExecutionOutcome:
     run_id = uuid.uuid4().hex[:12]
     workspaces_root = Path(data_dir) / "workspaces"
@@ -439,6 +539,23 @@ def execute_and_record(
     )
     result = replace(result, artifacts=promoted)
 
+    dataset_id = _dataset_id_from_hashes(result.input_hashes)
+    _write_dataset_spec(
+        contract,
+        inputs=inputs,
+        params=params,
+        dataset_id=dataset_id,
+        run_workspace=run_workspace,
+    )
+    input_qc, output_qc = _run_scientific_qc(
+        contract,
+        inputs=inputs,
+        params=result.params,
+        result=result,
+        summary=summary,
+        project_workspace=project_workspace,
+    )
+
     for artifact in result.artifacts:
         abs_path = (project_workspace.root / artifact.path).resolve()
         db.add(
@@ -489,6 +606,105 @@ def execute_and_record(
         payload["confirmed_by"] = confirmed_by
     if trigger_message_id is not None:
         payload["trigger_message_id"] = trigger_message_id
+
+    # --- Phase 4: unified AnalysisResult + provenance + artifact store -----
+    analysis_result = None
+    try:
+        from bioa.results.artifact_store import ArtifactStore
+        from bioa.results.models import AnalysisResult, ArtifactRecord, new_result_id
+        from bioa.results.provenance import build_provenance
+        from bioa.skills.base import contract_hash
+
+        result_id = new_result_id()
+        artifact_records: list[ArtifactRecord] = []
+        output_schema = {o.artifact: o.schema for o in contract.outputs}
+        for artifact in result.artifacts:
+            abs_path = (project_workspace.root / artifact.path).resolve()
+            artifact_records.append(
+                ArtifactRecord.from_file(
+                    artifact.artifact,
+                    abs_path,
+                    kind=artifact.kind,
+                    parent_result_id=result_id,
+                    schema=output_schema.get(artifact.artifact) or {},
+                    metadata={"skill": contract.name, "run_id": run_id},
+                    checksum=artifact.sha256,
+                )
+            )
+        r_version = None
+        env_rscript = environment.get("rscript") if isinstance(environment, dict) else None
+        try:
+            r_version = detect_r_version(env_rscript)
+        except Exception:
+            r_version = None
+        try:
+            seed = int(os.environ.get("BIOA_RANDOM_SEED", "1"))
+        except ValueError:
+            seed = 1
+        manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        provenance = build_provenance(
+            skill_name=contract.name,
+            skill_version=contract.version,
+            contract_path=str(contract.path),
+            contract_sha256=contract_hash(contract),
+            params=result.params,
+            input_hashes=result.input_hashes,
+            input_paths={k: str(inputs.get(k, "")) for k in result.inputs},
+            output_hashes={a.artifact: a.sha256 for a in result.artifacts},
+            output_paths={a.artifact: str((project_workspace.root / a.path).resolve()) for a in result.artifacts},
+            r_version=r_version,
+            environment=environment,
+            llm_provider=llm_provider,
+            llm_model=llm_model,
+            adaptation_records=list(getattr(task, "_bioa_adaptation_records", []) or []),
+            upstream_result_ids=upstream_result_ids,
+            dataset_id=dataset_id,
+            random_seed=seed,
+            started_at=manifest_data.get("created_at"),
+            extra={
+                "run_id": run_id,
+                "task_id": task.id,
+                "project_id": task.project_id,
+                "manifest_path": str(manifest_path),
+                "run_workspace": str(run_workspace.root),
+                "workspace": str(project_workspace.root),
+                "exit_code": result.exit_code,
+            },
+        )
+        status = "SUCCESS" if result.ok else "FAILED"
+        if result.ok and output_qc is not None and not output_qc.ok:
+            status = "INVALID_RESULT"
+        validation: dict[str, Any] = {}
+        if input_qc is not None:
+            validation["input_qc"] = input_qc.to_dict()
+        if output_qc is not None:
+            validation["output_qc"] = output_qc.to_dict()
+        declared_outputs = {o.artifact: o.path for o in contract.outputs}
+        analysis_result = AnalysisResult(
+            result_id=result_id,
+            project_id=task.project_id,
+            task_id=task.id,
+            skill_name=contract.name,
+            skill_version=contract.version,
+            status=status,
+            dataset_id=dataset_id,
+            parameters=result.params,
+            summary=summary or {},
+            outputs=declared_outputs,
+            artifacts=artifact_records,
+            validation=validation,
+            provenance=provenance,
+            run_id=run_id,
+            upstream_result_ids=list(upstream_result_ids or []),
+        )
+        store = ArtifactStore(Path(data_dir) / "workspaces" / task.project_id)
+        store.save_result(analysis_result)
+        payload["result_id"] = result_id
+        payload["dataset_id"] = dataset_id
+    except Exception as exc:  # never fail execution because of result bookkeeping
+        analysis_result = None
+        payload["result_id_error"] = str(exc)
+
     db.add(
         ProvenanceRecord(
             task_id=task.id, record_type="skill_run", payload_json=payload
@@ -503,4 +719,9 @@ def execute_and_record(
         inference_type=inference_type,
         workspace=project_workspace.root,
         run_workspace=run_workspace.root,
+        result_id=analysis_result.result_id if analysis_result else None,
+        analysis_result=analysis_result,
+        input_qc=input_qc,
+        output_qc=output_qc,
+        dataset_id=dataset_id,
     )

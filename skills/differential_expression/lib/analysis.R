@@ -235,7 +235,31 @@ run_de <- function(inputs, params, output_dir) {
     col_data <- data.frame(group = groups, row.names = colnames(counts_f))
     dds <- DESeq2::DESeqDataSetFromMatrix(countData = round(counts_f),
                                           colData = col_data, design = ~ group)
-    dds <- DESeq2::DESeq(dds, quiet = TRUE)
+    dispersion_fallback <- FALSE
+    dds <- tryCatch(
+      DESeq2::DESeq(dds, quiet = TRUE),
+      error = function(e) {
+        msg <- conditionMessage(e)
+        if (grepl("dispersion", msg, ignore.case = TRUE) ||
+            grepl("fitType", msg, ignore.case = TRUE)) {
+          # DESeq2 自身建议的退化处理：使用 gene-wise dispersion 估计继续
+          dds <<- DESeq2::estimateSizeFactors(dds)
+          dds <<- DESeq2::estimateDispersionsGeneEst(dds)
+          DESeq2::dispersions(dds) <<- S4Vectors::mcols(dds)$dispGeneEst
+          dds <<- DESeq2::nbinomWaldTest(dds, quiet = TRUE)
+          dispersion_fallback <<- TRUE
+          return(dds)
+        }
+        stop(e)
+      }
+    )
+    if (isTRUE(dispersion_fallback)) {
+      warnings <- c(warnings, paste0(
+        "DESeq2 离散度拟合退化（所有 gene-wise dispersion 估计过于接近），",
+        "已按 DESeq2 官方建议改用 gene-wise dispersion 估计（dispGeneEst）继续 Wald 检验；",
+        "结果可用，但离散度模型不确定性较高，请谨慎解读。"
+      ))
+    }
     res <- DESeq2::results(dds, contrast = c("group", treatment, control))
     res_df <- data.frame(gene = rownames(res), logFC = res$log2FoldChange,
                          pvalue = res$pvalue, padj = res$padj,

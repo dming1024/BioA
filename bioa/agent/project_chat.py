@@ -44,6 +44,7 @@ from bioa.agent.memory import (
     artifact_catalog,
     clear_pending_proposal,
     delete_project_field,
+    get_project_value,
     list_project_artifacts,
     list_project_messages,
     list_project_context,
@@ -53,6 +54,14 @@ from bioa.agent.memory import (
     resolve_artifact_reference,
     update_memory_after_run,
     upsert_project_field,
+)
+from bioa.data.interview import DataInterviewer
+
+from bioa.agent.dataset_flow import (
+    build_dataset_flow,
+    format_question as format_data_question,
+    parse_method_compat_answer,
+    parse_scale_answer,
 )
 from bioa.agent.interview import (
     is_affirmative,
@@ -74,6 +83,11 @@ from bioa.agent.style import (
     parse_style_text,
 )
 from bioa.core.config import Settings
+from bioa.core.workflow import (
+    WorkflowEngine,
+    WorkflowPlan,
+    build_workflow_plan,
+)
 from bioa.db.models import Artifact, Project, ProjectMessage, ProvenanceRecord, Task
 from bioa.execution.discovery import (
     describe_file,
@@ -515,8 +529,28 @@ def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> 
                 if detail and detail not in seen_details:
                     lines.append(f"  · {detail}")
                     seen_details.add(detail)
+    ds = proposal.get("dataset_spec")
+    if isinstance(ds, dict):
+        scale_rec = (ds.get("fields") or {}).get("expression_scale") or {}
+        design = ds.get("experimental_design") or {}
+        groups = design.get("groups") if isinstance(design, dict) else None
+        group_text = (
+            "、".join(f"{k}({len(v) if isinstance(v, list) else v})" for k, v in groups.items())
+            if isinstance(groups, dict) and groups
+            else "NA"
+        )
+        lines.append(
+            f"数据集画像：dataset_spec {ds.get('dataset_id')}；"
+            f"data_type={ds.get('data_type')}；"
+            f"表达尺度={ds.get('expression_scale')}({scale_rec.get('status', 'unknown')})；"
+            f"分组={group_text}"
+        )
     for warning in proposal.get("warnings") or []:
         lines.append(f"⚠ 风险提示：{warning}")
+    plan_card = proposal.get("plan_card")
+    if isinstance(plan_card, str) and plan_card.strip():
+        lines.append("")
+        lines.append(plan_card)
     lines.append("确认无误请回复“确认/运行”，或点击确认按钮。")
     return "\n".join(lines)
 
@@ -752,6 +786,158 @@ def _missing_contract_r_packages(contract: SkillContract) -> list[str]:
     ]
 
 
+_WORKFLOW_SKILL_MARKER = "__workflow__"
+
+
+def _contract_ctx_values(
+    contract: SkillContract,
+    ctx_map: dict[str, Any],
+    readiness: Any,
+) -> tuple[dict[str, Any], dict[str, str], dict[str, str]]:
+    values: dict[str, Any] = {}
+    statuses: dict[str, str] = {}
+    sources: dict[str, str] = {}
+    for key in contract.params:
+        row = ctx_map.get(key)
+        if row is None:
+            continue
+        payload = getattr(row, "value_json", None)
+        if isinstance(payload, dict) and payload.get("value") is not None:
+            values[key] = payload["value"]
+            statuses[key] = str(getattr(row, "status", "") or "")
+            sources[key] = str(getattr(row, "source", "") or "")
+    for key, value in (getattr(readiness, "params", {}) or {}).items():
+        if key not in values and value is not None:
+            values[key] = value
+            statuses[key] = "default"
+            sources[key] = "default"
+    return values, statuses, sources
+
+
+def _evaluate_dataset_flow(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    readiness: Any,
+    ctx_map: dict[str, Any],
+    settings: Settings | None,
+    notes: list[str],
+) -> tuple[Any, str | None]:
+    """Build DatasetSpec + run DataInterviewer; returns (flow_result, question_text)."""
+    if not getattr(readiness, "ready", False) or not getattr(readiness, "inputs", None):
+        return None, None
+    param_values, param_statuses, param_sources = _contract_ctx_values(contract, ctx_map, readiness)
+    compat = get_project_value(db, project.id, f"data_compat:{task.id}")
+    design = get_project_value(db, project.id, f"data_design:{task.id}")
+    save_dir = (
+        Path(settings.data_dir) / "workspaces" / project.id
+        if settings is not None
+        else None
+    )
+    try:
+        flow = build_dataset_flow(
+            readiness.inputs,
+            contract=contract,
+            param_values=param_values,
+            param_statuses=param_statuses,
+            param_sources=param_sources,
+            method_compatibility=compat if isinstance(compat, str) else None,
+            design_override=design if isinstance(design, dict) else None,
+            save_dir=save_dir,
+            allow_questions="expression_type" in contract.params,
+        )
+    except Exception:  # dataset flow must never block the main pipeline
+        logger.exception("dataset flow evaluation failed")
+        return None, None
+    if flow is None:
+        return None, None
+    for note_text in flow.notes:
+        if note_text not in notes:
+            notes.append(note_text)
+    spec = flow.spec
+    summary = {
+        "dataset_id": spec.dataset_id,
+        "path": flow.saved_path,
+        "data_type": spec.data_type,
+        "expression_scale": spec.expression_scale,
+        "expression_scale_status": spec.field_status("expression_scale").value,
+        "experimental_design": {
+            "groups": {
+                k: (len(v) if isinstance(v, list) else v)
+                for k, v in ((spec.experimental_design or {}).get("groups") or {}).items()
+            }
+        } if isinstance(spec.experimental_design, dict) else {},
+        "field_status": {k: v.status.value for k, v in spec.fields.items()},
+        "requires_confirmation": spec.requires_confirmation(),
+    }
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="last_dataset_id",
+        value=spec.dataset_id,
+        status="file_verified",
+        source="dataset_flow",
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key=f"dataset_spec:{contract.name}",
+        value=summary,
+        status="file_verified",
+        source="dataset_flow",
+    )
+    if flow.question is None:
+        # Clear stale interview state once all data questions are resolved.
+        delete_project_field(db, project.id, f"data_interview:{task.id}")
+        return flow, None
+    state = {
+        "task_id": task.id,
+        "skill": contract.name,
+        "question_id": flow.question.id,
+        "field": flow.question.field,
+        "question": flow.question.question,
+        "reason": flow.question.reason,
+        "options": list(flow.question.options),
+        "dataset_id": spec.dataset_id,
+        "spec_path": flow.saved_path,
+    }
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key=f"data_interview:{task.id}",
+        value=state,
+        status="user_confirmed",
+        source="dataset_flow",
+    )
+    if _pending_workflow_task(db, project.id, task.id):
+        upsert_project_field(
+            db, project_id=project.id, key="pending_task_id", value=task.id,
+            status="user_confirmed", source="agent",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="pending_skill", value=_WORKFLOW_SKILL_MARKER,
+            status="user_confirmed", source="agent",
+        )
+    else:
+        upsert_project_field(
+            db, project_id=project.id, key="pending_task_id", value=task.id,
+            status="user_confirmed", source="agent",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="pending_skill", value=contract.name,
+            status="user_confirmed", source="agent",
+        )
+    task.state = "interview"
+    return flow, format_data_question(flow.question)
+
+
+def _pending_workflow_task(db: Session, project_id: str, task_id: str) -> bool:
+    req = get_project_value(db, project_id, f"workflow_request:{task_id}")
+    return isinstance(req, str) and bool(req.strip())
+
+
 def _proposal_from_context(
     db: Session,
     *,
@@ -783,6 +969,20 @@ def _proposal_from_context(
             notes=notes,
             provider=provider,
         )
+    data_flow = None
+    if readiness.ready and blocked_question is None:
+        data_flow, data_question = _evaluate_dataset_flow(
+            db,
+            project=project,
+            task=task,
+            contract=contract,
+            readiness=readiness,
+            ctx_map=ctx_map,
+            settings=settings,
+            notes=notes,
+        )
+        if data_question:
+            blocked_question = data_question
     if (
         readiness.ready
         and blocked_question is None
@@ -795,6 +995,9 @@ def _proposal_from_context(
     if proposal is not None:
         if adaptation:
             proposal["adaptation"] = adaptation
+        if data_flow is not None:
+            proposal["dataset_spec"] = data_flow.spec.model_dump(mode="json")
+            proposal["dataset_spec_id"] = data_flow.spec.dataset_id
         risk_warnings = _proposal_risk_warnings(contract, proposal)
         if risk_warnings:
             proposal["warnings"] = risk_warnings
@@ -846,6 +1049,16 @@ def _proposal_from_context(
         )
         if candidates:
             proposal["group_candidates"] = candidates
+        try:
+            from bioa.core.plan_card import plan_from_proposal
+
+            proposal["plan_card"] = plan_from_proposal(
+                contract,
+                proposal,
+                research_question=contract.description or contract.name,
+            ).render_card()
+        except Exception:
+            pass
     return readiness, proposal, blocked_question
 
 
@@ -1479,6 +1692,8 @@ def _cancel_pending(db: Session, project_id: str, pending: dict[str, Any] | None
         task = db.get(Task, pending["task_id"])
         if task is not None and task.state not in _TERMINAL_STATES:
             task.state = "cancelled"
+        delete_project_field(db, project_id, f"data_interview:{pending['task_id']}")
+        delete_project_field(db, project_id, f"workflow_request:{pending['task_id']}")
     clear_pending_proposal(db, project_id)
     db.flush()
 
@@ -2302,6 +2517,28 @@ def _execute_task(
         status="file_verified",
         source="execution",
     )
+    if getattr(outcome, "result_id", None):
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"latest_result_id:{contract.name}",
+            value=outcome.result_id,
+            status="file_verified",
+            source="execution",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"latest_result:{contract.name}",
+            value={
+                "result_id": outcome.result_id,
+                "dataset_id": getattr(outcome, "dataset_id", None),
+                "skill": contract.name,
+                "run_id": outcome.run_id,
+            },
+            status="file_verified",
+            source="execution",
+        )
     update_memory_after_run(
         db,
         project_id=project.id,
@@ -2492,6 +2729,22 @@ def _resume_task_after_data_root(
             assistant=assistant,
             question=question,
             context=list_project_context(db, project.id),
+        )
+    if pending.get("workflow") or pending.get("skill") == _WORKFLOW_SKILL_MARKER:
+        request_text = get_project_value(
+            db, project.id, f"workflow_request:{task.id}"
+        ) or (task.title or "")
+        return _continue_workflow_planning(
+            db,
+            project=project,
+            task=task,
+            registry=registry,
+            files=files,
+            roots=roots,
+            settings=settings or getattr(project, "_bioa_settings", None),
+            provider=provider,
+            request_text=request_text,
+            notes=[note] if note else [],
         )
     contract = registry.get(pending["skill"])
     task.state = "understanding"
@@ -2957,6 +3210,1359 @@ def _handle_question(
     )
 
 
+def _data_interview_state(
+    db: Session, project_id: str, pending: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    if not pending:
+        return None
+    state = get_project_value(db, project_id, f"data_interview:{pending['task_id']}")
+    if isinstance(state, dict) and state.get("question_id"):
+        return state
+    return None
+
+
+def _apply_data_interview_answer(
+    db: Session,
+    *,
+    project: Project,
+    state: dict[str, Any],
+    contract: SkillContract,
+    content: str,
+) -> tuple[bool, str | None, list[str]]:
+    """Record a user's answer to a DataInterviewer question into task context.
+
+    Returns ``(ok, retry_message, notes)``.
+    """
+    task_id = str(state.get("task_id"))
+    field = str(state.get("field") or state.get("question_id") or "")
+    qid = str(state.get("question_id") or field)
+    required = set(required_keys(contract))
+    notes: list[str] = []
+    if qid == "expression_scale" or field == "expression_scale":
+        scale = parse_scale_answer(content)
+        if scale is None:
+            return (
+                False,
+                "未能识别表达量尺度。请回复 counts / tpm / fpkm / logcpm / other（或“原始 counts”“TPM”等）。",
+                notes,
+            )
+        upsert_field(
+            db,
+            task_id=task_id,
+            key="expression_type",
+            value=scale,
+            status="user_confirmed",
+            source="data_interview",
+            evidence=f"user clarification: {content}",
+            is_required="expression_type" in required,
+        )
+        notes.append(f"data interview confirmed expression_type={scale}")
+        delete_project_field(db, project.id, f"data_interview:{task_id}")
+        return True, None, notes
+
+    if qid == "experimental_design" or field == "experimental_design":
+        design = DataInterviewer._parse_design(content)  # noqa: SLF001 - deterministic parser
+        if not design.get("parsed") or not design.get("groups"):
+            return (
+                False,
+                "请说明样本分组，例如：treated: S1,S2; control: S3,S4。",
+                notes,
+            )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"data_design:{task_id}",
+            value=design,
+            status="user_confirmed",
+            source="data_interview",
+            evidence=f"user clarification: {content}",
+        )
+        notes.append("data interview confirmed experimental_design")
+        delete_project_field(db, project.id, f"data_interview:{task_id}")
+        return True, None, notes
+
+    if qid == "method_compatibility" or field == "method_compatibility":
+        action = parse_method_compat_answer(content)
+        if action is None:
+            return (
+                False,
+                "请选择：改用 limma（推荐）/ 仍按原方法执行并标注探索性 / 修改表达尺度。",
+                notes,
+            )
+        if action == "switch_to_limma":
+            upsert_field(
+                db,
+                task_id=task_id,
+                key="method",
+                value="limma",
+                status="user_confirmed",
+                source="data_interview",
+                evidence="user chose limma after scale/method compatibility check",
+                is_required="method" in required,
+            )
+            compat_value = "switched_to_limma"
+            notes.append("data interview switched method to limma")
+        elif action == "continue_exploratory":
+            if "inference_type" in contract.params:
+                upsert_field(
+                    db,
+                    task_id=task_id,
+                    key="inference_type",
+                    value="exploratory",
+                    status="user_confirmed",
+                    source="data_interview",
+                    evidence="user kept count-based method on non-count input; marked exploratory",
+                    is_required="inference_type" in required,
+                )
+            compat_value = "exploratory_confirmed"
+            notes.append("data interview kept method as exploratory")
+        else:  # change_scale
+            upsert_field(
+                db,
+                task_id=task_id,
+                key="expression_type",
+                value=None,
+                status="missing",
+                source="data_interview",
+                evidence="user requested to change expression scale",
+                is_required="expression_type" in required,
+            )
+            delete_project_field(db, project.id, f"data_compat:{task_id}")
+            notes.append("data interview requested expression scale correction")
+            delete_project_field(db, project.id, f"data_interview:{task_id}")
+            return True, None, notes
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"data_compat:{task_id}",
+            value=compat_value,
+            status="user_confirmed",
+            source="data_interview",
+        )
+        delete_project_field(db, project.id, f"data_interview:{task_id}")
+        return True, None, notes
+
+    delete_project_field(db, project.id, f"data_interview:{task_id}")
+    return True, None, notes
+
+
+def _resume_task_after_data_interview(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    roots: list[str],
+    settings: Settings,
+    provider: LLMProvider | None,
+    notes: list[str] | None = None,
+) -> ProjectChatResult:
+    """Recompute readiness/proposal for a single-skill task after data clarification."""
+    task.state = "understanding"
+    task.analysis_type = contract.name
+    turn_notes: list[str] = list(notes or [])
+    trusted, _ = _trusted_artifact_map(db, project.id)
+    _maybe_infer_expression_type(
+        db,
+        task=task,
+        contract=contract,
+        roots=roots,
+        trusted=trusted,
+        notes=turn_notes,
+    )
+    ctx_map = get_context_map(db, task.id)
+    readiness, proposal, blocked_question = _proposal_from_context(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        ctx_map=ctx_map,
+        roots=roots,
+        trusted=trusted,
+        settings=settings,
+        notes=turn_notes,
+        provider=provider,
+    )
+    note = _join_notes(*turn_notes)
+    if blocked_question:
+        task.state = "interview"
+        upsert_project_field(db, project_id=project.id, key="pending_task_id", value=task.id,
+                             status="user_confirmed", source="agent")
+        upsert_project_field(db, project_id=project.id, key="pending_skill", value=contract.name,
+                             status="user_confirmed", source="agent")
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="question", content=blocked_question,
+            payload={"missing_fields": [], "adaptation_blocked": True},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state=task.state, intent="clarify_dataset",
+            action="message", skill=contract.name, task_id=task.id,
+            assistant=assistant, missing_fields=[], question=blocked_question,
+            context=list_project_context(db, project.id), note=note,
+        )
+    if readiness.ready and proposal is not None:
+        task.state = "awaiting_execution_approval"
+        upsert_project_field(db, project_id=project.id, key="pending_task_id", value=task.id,
+                             status="user_confirmed", source="agent")
+        upsert_project_field(db, project_id=project.id, key="pending_skill", value=contract.name,
+                             status="user_confirmed", source="agent")
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="approval_request",
+            content=_proposal_text(proposal, contract.description),
+            payload={"proposal": proposal},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state=task.state, intent="modify_analysis",
+            action="message", skill=contract.name, task_id=task.id,
+            assistant=assistant, proposal=proposal,
+            context=list_project_context(db, project.id), note=note,
+        )
+    task.state = "interview"
+    upsert_project_field(db, project_id=project.id, key="pending_task_id", value=task.id,
+                         status="user_confirmed", source="agent")
+    upsert_project_field(db, project_id=project.id, key="pending_skill", value=contract.name,
+                         status="user_confirmed", source="agent")
+    question = next_question(contract, readiness)
+    assistant = add_project_message(
+        db, project_id=project.id, task_id=task.id, role="agent",
+        message_type="question", content=question,
+        payload={"missing_fields": readiness.missing},
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id, state=task.state, intent="modify_analysis",
+        action="message", skill=contract.name, task_id=task.id,
+        assistant=assistant, missing_fields=list(readiness.missing),
+        question=question, context=list_project_context(db, project.id), note=note,
+    )
+
+
+def _handle_data_interview_answer_turn(
+    db: Session,
+    *,
+    project: Project,
+    pending: dict[str, Any],
+    state: dict[str, Any],
+    content: str,
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    roots: list[str],
+    artifacts: list[dict[str, Any]],
+    memory: dict[str, Any],
+    memory_ctx: dict[str, Any],
+    settings: Settings,
+    provider: LLMProvider | None,
+) -> ProjectChatResult:
+    import bioa.agent.project_chat as _self  # late-bound for test monkeypatching
+
+    task_id = str(state.get("task_id") or pending["task_id"])
+    task = db.get(Task, task_id)
+    if task is None:
+        delete_project_field(db, project.id, f"data_interview:{task_id}")
+        assistant = add_project_message(
+            db, project_id=project.id, role="agent", message_type="text",
+            content="待澄清的任务不存在，请重新描述你的分析需求。",
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="idle", intent="clarify_dataset", action="message",
+            skill=None, task_id=None, assistant=assistant,
+            context=list_project_context(db, project.id),
+        )
+    is_workflow = bool(pending.get("workflow")) or str(task.analysis_type or "").startswith("workflow_")
+    contract_name = "differential_expression" if is_workflow else pending["skill"]
+    contract = registry.get(contract_name)
+    ok, retry_message, notes = _apply_data_interview_answer(
+        db, project=project, state=state, contract=contract, content=content
+    )
+    if not ok:
+        question = _self.format_data_question_from_state(state)
+        prompt = f"{question}\n\n{retry_message}" if retry_message else question
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="question", content=prompt,
+            payload={"data_interview": True, "field": state.get("field")},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="interview", intent="clarify_dataset",
+            action="message", skill=contract_name, task_id=task.id,
+            assistant=assistant, question=prompt,
+            context=list_project_context(db, project.id),
+            note="data interview answer not understood; re-asked",
+        )
+    if is_workflow:
+        request_text = get_project_value(db, project.id, f"workflow_request:{task.id}")
+        if not isinstance(request_text, str) or not request_text.strip():
+            request_text = content
+        return _continue_workflow_planning(
+            db,
+            project=project,
+            task=task,
+            registry=registry,
+            files=files,
+            roots=roots,
+            settings=settings,
+            provider=provider,
+            request_text=f"{request_text}\n{content}",
+            notes=notes,
+        )
+    return _resume_task_after_data_interview(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        roots=roots,
+        settings=settings,
+        provider=provider,
+        notes=notes,
+    )
+
+
+def format_data_question_from_state(state: dict[str, Any]) -> str:
+    """Re-render a stored DataInterviewer question (used on unparsed answers)."""
+    from bioa.data.interview import ClarificationQuestion
+
+    question = ClarificationQuestion(
+        id=str(state.get("question_id") or ""),
+        field=str(state.get("field") or ""),
+        question=str(state.get("question") or "请确认数据信息。"),
+        options=list(state.get("options") or []),
+        reason=state.get("reason"),
+    )
+    return format_data_question(question)
+
+
+# ---------------------------------------------------------------------------
+# Workflow integration (Phase 7 in conversational main flow)
+# ---------------------------------------------------------------------------
+
+_WORKFLOW_LABEL = "workflow_bulk_rnaseq"
+
+
+def _is_workflow_request(content: str | None) -> bool:
+    text = (content or "").strip().lower()
+    if not text:
+        return False
+    if any(k in text for k in ("工作流", "workflow", "pipeline", "完整流程", "全流程", "标准流程", "一键分析")):
+        return True
+    if re.search(r"(完整|全|标准|一键).{0,20}流程", text):
+        return True
+    if "流程" in text and any(k in text for k in ("差异", "富集", "gsea", "bulk", "rna-seq", "rnaseq", "可视化")):
+        return True
+    return False
+
+
+def _is_workflow_resume_request(content: str | None) -> bool:
+    text = (content or "").strip().lower()
+    if not text:
+        return False
+    return any(
+        k in text
+        for k in ("继续工作流", "重试工作流", "恢复工作流", "继续执行工作流", "resume workflow", "retry workflow")
+    )
+
+
+def _workflow_state_dir(settings: Settings, project_id: str) -> Path:
+    return Path(settings.data_dir) / "workspaces" / project_id / "workflows"
+
+
+def _build_workflow_plan(
+    registry: SkillRegistry,
+    primary_proposal: dict[str, Any],
+    research_question: str,
+) -> WorkflowPlan | None:
+    if "differential_expression" not in registry:
+        return None
+    steps: list[dict[str, Any]] = []
+    primary_inputs = dict(primary_proposal.get("inputs") or {})
+    primary_params = dict(primary_proposal.get("params") or {})
+    for key, value in (primary_proposal.get("defaults") or {}).items():
+        primary_params.setdefault(key, value)
+
+    explore_added = False
+    if "explore_data" in registry:
+        explore_contract = registry.get("explore_data")
+        explore_inputs = {k: v for k, v in primary_inputs.items() if k in explore_contract.inputs}
+        if all(
+            not spec.required or key in explore_inputs
+            for key, spec in explore_contract.inputs.items()
+        ):
+            steps.append({
+                "step_id": "explore",
+                "skill": "explore_data",
+                "title": "Data exploration",
+                "inputs": explore_inputs,
+                "parameters": {},
+            })
+            explore_added = True
+
+    de_contract = registry.get("differential_expression")
+    de_inputs = {k: v for k, v in primary_inputs.items() if k in de_contract.inputs}
+    steps.append({
+        "step_id": "de",
+        "skill": "differential_expression",
+        "title": "Differential expression",
+        "depends_on": ["explore"] if explore_added else [],
+        "inputs": de_inputs,
+        "parameters": primary_params,
+    })
+
+    downstream = (
+        ("enrichment", "enrichment_analysis", "Enrichment analysis"),
+        ("gsea", "gsea_prerank", "GSEA"),
+        ("visualize", "visualize_de", "Visualization"),
+    )
+    for step_id, skill_name, title in downstream:
+        if skill_name not in registry:
+            continue
+        contract = registry.get(skill_name)
+        step_inputs: dict[str, str] = {}
+        ok = True
+        for key, spec in contract.inputs.items():
+            if not spec.required:
+                continue
+            if key == "de_result" or "de_result" in str(spec.format or ""):
+                step_inputs[key] = "@de:de_result"
+            else:
+                ok = False
+                break
+        if not ok:
+            continue
+        steps.append({
+            "step_id": step_id,
+            "skill": skill_name,
+            "title": title,
+            "depends_on": ["de"],
+            "inputs": step_inputs,
+            "parameters": {},
+        })
+    try:
+        return build_workflow_plan(
+            research_question=research_question or "Bulk RNA-seq workflow",
+            steps=steps,
+            context={"template": "bulk_rnaseq"},
+        )
+    except Exception:
+        logger.exception("failed to build bulk rnaseq workflow plan")
+        return None
+
+
+def _workflow_card_text(plan: WorkflowPlan, primary_proposal: dict[str, Any]) -> str:
+    lines = [
+        "BioA Workflow Plan",
+        "",
+        f"Task: {plan.research_question or 'Bulk RNA-seq workflow'}",
+        f"Selected Workflow: {_WORKFLOW_LABEL}",
+        "Steps:",
+    ]
+    for idx, step in enumerate(plan.steps, start=1):
+        dep = f"（depends on {', '.join(step.depends_on)}）" if step.depends_on else ""
+        lines.append(f"{idx}. {step.step_id}: {step.skill} — {step.title}{dep}")
+    primary_card = primary_proposal.get("plan_card")
+    if isinstance(primary_card, str) and primary_card.strip():
+        lines.append("")
+        lines.append("Primary step details (differential_expression):")
+        lines.append(primary_card)
+    return "\n".join(lines)
+
+
+def _format_workflow_proposal_text(
+    proposal: dict[str, Any], plan: WorkflowPlan, description: str | None = None
+) -> str:
+    return _proposal_text(proposal, description or "完整 bulk RNA-seq 工作流")
+
+
+def _workflow_plan_payload(plan: WorkflowPlan) -> dict[str, Any]:
+    return {
+        "template": "bulk_rnaseq",
+        "workflow_id": plan.workflow_id,
+        "research_question": plan.research_question,
+        "steps": [
+            {
+                "step_id": step.step_id,
+                "skill": step.skill,
+                "title": step.title,
+                "depends_on": list(step.depends_on),
+                "parameters": dict(step.parameters),
+                "inputs": dict(step.inputs),
+            }
+            for step in plan.steps
+        ],
+    }
+
+
+def _handle_workflow_request(
+    db: Session,
+    *,
+    project: Project,
+    content: str | None,
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    roots: list[str],
+    settings: Settings,
+    provider: LLMProvider | None,
+    pending: dict[str, Any] | None,
+    explicit_skill: str | None,
+) -> ProjectChatResult:
+    if explicit_skill is not None:
+        raise ValueError("workflow request cannot combine with explicit skill")
+    if "differential_expression" not in registry:
+        assistant = add_project_message(
+            db, project_id=project.id, role="agent", message_type="text",
+            content="当前技能库缺少 differential_expression，无法规划 bulk RNA-seq 工作流。",
+            payload={"intent": "run_workflow"},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="idle", intent="run_workflow", action="message",
+            skill=None, task_id=None, assistant=assistant,
+            context=list_project_context(db, project.id),
+        )
+    if pending is not None and not pending.get("workflow"):
+        _cancel_pending(db, project.id, pending)
+        pending = None
+    if pending is not None and pending.get("workflow"):
+        task = db.get(Task, pending["task_id"])
+        if task is None:
+            clear_pending_proposal(db, project.id)
+            pending = None
+    if pending is not None and pending.get("workflow"):
+        task = db.get(Task, pending["task_id"])
+        request_text = get_project_value(db, project.id, f"workflow_request:{task.id}") or content or ""
+        request_text = f"{request_text}\n{content or ''}".strip()
+    else:
+        task = Task(
+            project_id=project.id,
+            title=((content or "bulk RNA-seq workflow").strip()[:80] or "workflow"),
+            analysis_type=_WORKFLOW_LABEL,
+            state="understanding",
+        )
+        db.add(task)
+        db.flush()
+        db.refresh(task)
+        request_text = (content or "运行完整 bulk RNA-seq 工作流").strip()
+    return _continue_workflow_planning(
+        db,
+        project=project,
+        task=task,
+        registry=registry,
+        files=files,
+        roots=roots,
+        settings=settings,
+        provider=provider,
+        request_text=request_text,
+        notes=[],
+    )
+
+
+def _continue_workflow_planning(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    roots: list[str],
+    settings: Settings,
+    provider: LLMProvider | None,
+    request_text: str,
+    notes: list[str] | None = None,
+) -> ProjectChatResult:
+    notes = list(notes or [])
+    task.analysis_type = _WORKFLOW_LABEL
+    task.state = "understanding"
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key=f"workflow_request:{task.id}",
+        value=request_text,
+        status="user_confirmed",
+        source="workflow",
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="pending_task_id", value=task.id,
+        status="user_confirmed", source="agent",
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="pending_skill", value=_WORKFLOW_SKILL_MARKER,
+        status="user_confirmed", source="agent",
+    )
+    if "differential_expression" not in registry:
+        task.state = "failed"
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="error", content="当前技能库缺少 differential_expression，无法规划工作流。",
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state=task.state, intent="run_workflow", action="message",
+            skill=_WORKFLOW_LABEL, task_id=task.id, assistant=assistant,
+            context=list_project_context(db, project.id),
+        )
+    primary = registry.get("differential_expression")
+    trusted, _ = _trusted_artifact_map(db, project.id)
+    memory_ctx = {row.field_key: row for row in list_project_context(db, project.id)}
+    artifacts = artifact_catalog(db, project.id)
+    previous_skill = memory_ctx.get("last_skill")
+    last_skill = (
+        (previous_skill.value_json or {}).get("value")
+        if previous_skill is not None
+        else None
+    )
+
+    extraction = rule_project_extraction(
+        request_text,
+        registry=registry,
+        pending=None,
+        last_skill=last_skill,
+        files=files,
+        explicit_skill="differential_expression",
+    )
+    _apply_extraction(
+        db,
+        project=project,
+        task=task,
+        contract=primary,
+        extraction=extraction,
+        attachment_paths={},
+        roots=roots,
+        files=files,
+        notes=notes,
+        trusted=trusted,
+    )
+
+    required = set(required_keys(primary))
+    ctx_map = get_context_map(db, task.id)
+    for key, spec in primary.inputs.items():
+        row = ctx_map.get(key)
+        value = (row.value_json or {}).get("value") if row is not None else None
+        valid = (
+            row is not None
+            and row.status in ("file_verified", "user_confirmed")
+            and isinstance(value, str)
+            and path_matches_input_spec(spec, value)
+            and (path_is_allowed(value, roots) or value in trusted)
+        )
+        if valid:
+            continue
+        matched = match_inputs_from_files(primary, files, key=key)
+        if key not in matched:
+            continue
+        found = find_mentioned_file(files, matched[key])
+        ctx_map[key] = upsert_field(
+            db,
+            task_id=task.id,
+            key=key,
+            value=matched[key],
+            status="user_confirmed",
+            source="discovery",
+            evidence=found["rel_path"] if found else matched[key],
+            is_required=key in required,
+        )
+        notes.append(
+            f"workflow auto-discovered input {key}: {found['rel_path'] if found else matched[key]}"
+        )
+
+    _inherit_project_context(
+        db,
+        project=project,
+        task=task,
+        contract=primary,
+        roots=roots,
+        files=files,
+        artifacts=artifacts,
+        memory_ctx=memory_ctx,
+        notes=notes,
+    )
+    _maybe_infer_expression_type(
+        db, task=task, contract=primary, roots=roots, trusted=trusted, notes=notes
+    )
+    ctx_map = get_context_map(db, task.id)
+    readiness, proposal, blocked_question = _proposal_from_context(
+        db,
+        project=project,
+        task=task,
+        contract=primary,
+        ctx_map=ctx_map,
+        roots=roots,
+        trusted=trusted,
+        settings=settings,
+        notes=notes,
+        provider=provider,
+    )
+    note_text = _join_notes(*notes)
+    if blocked_question:
+        task.state = "interview"
+        upsert_project_field(
+            db, project_id=project.id, key="pending_task_id", value=task.id,
+            status="user_confirmed", source="agent",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="pending_skill", value=_WORKFLOW_SKILL_MARKER,
+            status="user_confirmed", source="agent",
+        )
+        data_state = _data_interview_state(
+            db, project.id, {"task_id": task.id, "skill": _WORKFLOW_SKILL_MARKER}
+        )
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="question",
+            content=blocked_question,
+            payload={
+                "missing_fields": [],
+                "adaptation_blocked": True,
+                "data_interview": data_state is not None,
+                "workflow": True,
+            },
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=task.state,
+            intent="run_workflow",
+            action="message",
+            skill=_WORKFLOW_LABEL,
+            task_id=task.id,
+            assistant=assistant,
+            missing_fields=[],
+            question=blocked_question,
+            context=list_project_context(db, project.id),
+            note=note_text,
+        )
+    if not (readiness.ready and proposal is not None):
+        task.state = "interview"
+        upsert_project_field(
+            db, project_id=project.id, key="pending_task_id", value=task.id,
+            status="user_confirmed", source="agent",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="pending_skill", value=_WORKFLOW_SKILL_MARKER,
+            status="user_confirmed", source="agent",
+        )
+        question = next_question(primary, readiness)
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="question",
+            content=question,
+            payload={"missing_fields": list(readiness.missing), "workflow": True},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=task.state,
+            intent="run_workflow",
+            action="message",
+            skill=_WORKFLOW_LABEL,
+            task_id=task.id,
+            assistant=assistant,
+            missing_fields=list(readiness.missing),
+            question=question,
+            context=list_project_context(db, project.id),
+            note=note_text,
+        )
+
+    plan = _build_workflow_plan(registry, proposal, request_text)
+    if plan is None:
+        task.state = "failed"
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="error", content="无法基于当前技能库与输入构建 bulk RNA-seq 工作流。",
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="failed", intent="run_workflow", action="message",
+            skill=_WORKFLOW_LABEL, task_id=task.id, assistant=assistant,
+            context=list_project_context(db, project.id), note=note_text,
+        )
+
+    wf_proposal = dict(proposal)
+    wf_proposal["skill"] = _WORKFLOW_LABEL
+    wf_proposal["workflow"] = _workflow_plan_payload(plan)
+    wf_proposal["plan_card"] = _workflow_card_text(plan, proposal)
+    wf_warnings = list(proposal.get("warnings") or [])
+    wf_warnings.append(
+        f"工作流包含 {len(plan.steps)} 个步骤（{' -> '.join(s.skill for s in plan.steps)}）；"
+        "任一步骤失败将停止其下游步骤，已完成步骤的结果会保留，可回复“继续工作流”从断点恢复。"
+    )
+    wf_proposal["warnings"] = wf_warnings
+
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key=f"pending_workflow_plan:{task.id}",
+        value=plan.model_dump(mode="json"),
+        status="file_verified",
+        source="workflow",
+    )
+    task.state = "awaiting_execution_approval"
+    upsert_project_field(
+        db, project_id=project.id, key="pending_task_id", value=task.id,
+        status="user_confirmed", source="agent",
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="pending_skill", value=_WORKFLOW_SKILL_MARKER,
+        status="user_confirmed", source="agent",
+    )
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=task.id,
+        role="agent",
+        message_type="approval_request",
+        content=_format_workflow_proposal_text(wf_proposal, plan),
+        payload={"proposal": wf_proposal, "workflow": plan.summary()},
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state=task.state,
+        intent="run_workflow",
+        action="message",
+        skill=_WORKFLOW_LABEL,
+        task_id=task.id,
+        assistant=assistant,
+        proposal=wf_proposal,
+        context=list_project_context(db, project.id),
+        note=note_text,
+    )
+
+
+def _resolve_workflow_step_environment(
+    settings: Settings, contract: SkillContract
+) -> tuple[dict[str, Any] | None, str | None]:
+    legacy_r = rscript_path()
+    required_r = _contract_required_r_packages(contract)
+    legacy_missing = list(required_r) if legacy_r is None else _missing_contract_r_packages(contract)
+    env_manager = EnvManager(settings)
+    env_res = env_manager.resolve(
+        contract, legacy_missing=legacy_missing, legacy_rscript=legacy_r
+    )
+    if (
+        env_res.backend == "mamba"
+        and env_res.needs_create
+        and getattr(settings, "analysis_env_autocreate", True)
+    ):
+        try:
+            env_res = env_manager.ensure_env(
+                contract, legacy_missing=legacy_missing, legacy_rscript=legacy_r
+            )
+        except Exception as exc:
+            env_res.available = False
+            env_res.needs_create = False
+            env_res.reason = f"分析环境准备异常：{exc}"
+    if env_res.backend == "mamba" and not env_res.available:
+        return None, f"分析环境 profile={env_res.profile!r} 不可用：{env_res.reason}"
+    if env_res.backend == "legacy" and legacy_r is None:
+        return None, reason_r_missing_message()
+    if env_res.backend == "mamba":
+        return env_res.to_dict(include_env=True), None
+    return None, None
+
+
+def _handle_workflow_confirm(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    pending: dict[str, Any],
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    roots: list[str],
+    settings: Settings,
+    provider: LLMProvider | None,
+    user_msg: ProjectMessage,
+) -> ProjectChatResult:
+    plan_payload = get_project_value(db, project.id, f"pending_workflow_plan:{task.id}")
+    if not isinstance(plan_payload, dict) or task.state != "awaiting_execution_approval":
+        request_text = get_project_value(db, project.id, f"workflow_request:{task.id}")
+        if not isinstance(request_text, str) or not request_text.strip():
+            request_text = task.title or "运行完整 bulk RNA-seq 工作流"
+        return _continue_workflow_planning(
+            db,
+            project=project,
+            task=task,
+            registry=registry,
+            files=files,
+            roots=roots,
+            settings=settings,
+            provider=provider,
+            request_text=request_text,
+            notes=[],
+        )
+    try:
+        plan = WorkflowPlan.model_validate(plan_payload)
+    except Exception as exc:
+        clear_pending_proposal(db, project.id)
+        task.state = "failed"
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="error", content=f"工作流计划损坏，无法执行：{exc}",
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="failed", intent="confirm", action="confirm",
+            skill=_WORKFLOW_LABEL, task_id=task.id, assistant=assistant,
+            context=list_project_context(db, project.id),
+        )
+    clear_pending_proposal(db, project.id)
+    delete_project_field(db, project.id, f"pending_workflow_plan:{task.id}")
+    task.state = "executing"
+    db.flush()
+    output_root = resolve_project_output_root(
+        project.data_root,
+        mode=settings.output_mode,
+        dirname=settings.results_dirname,
+        create=True,
+    )
+    return _execute_workflow_plan(
+        db,
+        project=project,
+        task=task,
+        plan=plan,
+        registry=registry,
+        settings=settings,
+        user_msg=user_msg,
+        output_root=output_root,
+        resume=False,
+    )
+
+
+def _execute_workflow_plan(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    plan: WorkflowPlan,
+    registry: SkillRegistry,
+    settings: Settings,
+    user_msg: ProjectMessage | None,
+    output_root: Path | None,
+    resume: bool = False,
+) -> ProjectChatResult:
+    step_outputs: dict[str, dict[str, str]] = {}
+    step_result_ids: dict[str, str] = {}
+    step_records: list[dict[str, Any]] = []
+    all_artifacts: list[dict[str, Any]] = []
+    execution_notes: list[str] = []
+    state_dir = _workflow_state_dir(settings, project.id)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    action = "confirm"
+
+    if resume:
+        # Restore artifact/result references of already succeeded steps so
+        # downstream steps can consume them after a checkpoint resume.
+        for step in plan.steps:
+            if step.status != "succeeded":
+                continue
+            metrics = (step.result_summary or {}).get("metrics") or {}
+            arts = metrics.get("artifacts") if isinstance(metrics, dict) else None
+            if isinstance(arts, dict):
+                step_outputs[step.step_id] = {str(k): str(v) for k, v in arts.items()}
+            rid = metrics.get("result_id") if isinstance(metrics, dict) else None
+            if rid:
+                step_result_ids[step.step_id] = str(rid)
+
+    def _exit_artifacts(outcome: ExecutionOutcome) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        for art in outcome.result.artifacts:
+            path = Path(art.path)
+            if not path.is_absolute():
+                path = Path(outcome.workspace) / path
+            mapping[art.artifact] = str(path.resolve())
+        return mapping
+
+    def step_runner(step: Any, current_plan: WorkflowPlan) -> dict[str, Any]:
+        contract = registry.get(step.skill)
+        inputs: dict[str, Path] = {}
+        for key, raw in (step.inputs or {}).items():
+            text = str(raw)
+            if text.startswith("@"):
+                ref = text[1:]
+                if ":" not in ref:
+                    return {"status": "failed", "error": f"invalid upstream reference {text!r}"}
+                upstream_step, artifact_name = ref.split(":", 1)
+                upstream_path = (step_outputs.get(upstream_step) or {}).get(artifact_name)
+                if not upstream_path or not Path(upstream_path).is_file():
+                    return {
+                        "status": "failed",
+                        "error": f"upstream artifact {upstream_step}:{artifact_name} is unavailable",
+                    }
+                inputs[key] = Path(upstream_path)
+            else:
+                path = Path(text)
+                if not path.exists():
+                    return {"status": "failed", "error": f"input {key!r} not found: {text}"}
+                inputs[key] = path
+        environment, env_error = _resolve_workflow_step_environment(settings, contract)
+        if env_error:
+            return {"status": "failed", "error": env_error}
+        task.state = "executing"
+        db.flush()
+        upstream_ids = [
+            step_result_ids[d] for d in step.depends_on if d in step_result_ids
+        ]
+
+        def _run() -> ExecutionOutcome:
+            return execute_and_record(
+                db,
+                task,
+                contract,
+                inputs,
+                dict(step.parameters or {}),
+                settings.data_dir,
+                confirmed_by="user_turn",
+                trigger_message_id=user_msg.id if user_msg is not None else None,
+                project_output_root=output_root,
+                environment=environment,
+                upstream_result_ids=upstream_ids or None,
+            )
+
+        try:
+            if getattr(settings, "auto_install_r_packages", True):
+                def _install(pkgs: list[str]) -> PackageInstallReport:
+                    return install_r_packages(
+                        pkgs, backend=getattr(settings, "pkg_backend", "auto")
+                    )
+
+                outcome, install_reports = _execute_with_r_package_install(
+                    _run, install=_install
+                )
+            else:
+                outcome, install_reports = _run(), []
+        except (SkillContractError, ExecutionError) as exc:
+            return {"status": "failed", "error": str(exc)}
+        except Exception as exc:  # contain step failure; downstream stops
+            logger.exception("workflow step %s failed", step.step_id)
+            return {"status": "failed", "error": str(exc)}
+
+        if not outcome.result.ok:
+            detail = (outcome.result.stderr or outcome.result.stdout or "").strip()[-600:]
+            return {
+                "status": "failed",
+                "error": detail or f"step {step.skill} failed (exit_code={outcome.result.exit_code})",
+                "summary": outcome.summary or {},
+            }
+        artifacts_payload = _run_artifacts_payload(outcome)
+        all_artifacts.extend(artifacts_payload)
+        recorded = record_run_artifacts_in_memory(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            skill=contract.name,
+            artifacts=outcome.result.artifacts,
+            workspace=outcome.workspace,
+        )
+        update_memory_after_run(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            skill=contract.name,
+            inputs={k: str(v) for k, v in inputs.items()},
+            raw_inputs={k: str(v) for k, v in inputs.items()},
+            params=outcome.result.params,
+            summary=outcome.summary,
+            artifacts=recorded,
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="last_run_id", value=outcome.run_id,
+            status="file_verified", source="workflow",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key=f"latest_run:{contract.name}",
+            value={
+                "run_id": outcome.run_id,
+                "task_id": task.id,
+                "skill": contract.name,
+                "params": outcome.result.params,
+            },
+            status="file_verified", source="workflow",
+        )
+        if outcome.result_id:
+            upsert_project_field(
+                db, project_id=project.id, key=f"latest_result_id:{contract.name}",
+                value=outcome.result_id, status="file_verified", source="workflow",
+            )
+            upsert_project_field(
+                db, project_id=project.id, key=f"latest_result:{contract.name}",
+                value={
+                    "result_id": outcome.result_id,
+                    "dataset_id": getattr(outcome, "dataset_id", None),
+                    "skill": contract.name,
+                    "run_id": outcome.run_id,
+                },
+                status="file_verified", source="workflow",
+            )
+        step_output_map = _exit_artifacts(outcome)
+        step_outputs[step.step_id] = step_output_map
+        if outcome.result_id:
+            step_result_ids[step.step_id] = outcome.result_id
+        step_records.append({
+            "step_id": step.step_id,
+            "skill": contract.name,
+            "status": "succeeded",
+            "run_id": outcome.run_id,
+            "result_id": outcome.result_id,
+            "artifacts": artifacts_payload,
+        })
+        for report in install_reports:
+            text = format_install_report(report)
+            if text:
+                execution_notes.append(text)
+        return {
+            "status": "succeeded",
+            "result_ref": outcome.result_id or outcome.run_id,
+            "summary": outcome.summary or {},
+            "metrics": {
+                "run_id": outcome.run_id,
+                "result_id": outcome.result_id,
+                "artifacts": step_output_map,
+            },
+        }
+
+    engine = WorkflowEngine(step_runner=step_runner)
+    try:
+        final_plan = engine.run(plan, state_dir=state_dir, resume=resume)
+    except Exception as exc:
+        task.state = "failed"
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="error", content=f"工作流执行异常：{exc}",
+            payload={"workflow_id": plan.workflow_id, "status": "failed"},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="failed", intent="run_workflow", action=action,
+            skill=_WORKFLOW_LABEL, task_id=task.id, assistant=assistant,
+            context=list_project_context(db, project.id),
+            note=_join_notes(*execution_notes),
+        )
+
+    workflow_succeeded = final_plan.status == "succeeded"
+    task.state = "completed" if workflow_succeeded else "failed"
+    result_ids = [
+        rid for sid in (s.step_id for s in final_plan.steps) if (rid := step_result_ids.get(sid))
+    ]
+    workflow_summary = {
+        **final_plan.summary(),
+        "template": "bulk_rnaseq",
+        "task_id": task.id,
+        "result_ids": result_ids,
+        "artifacts_count": len(all_artifacts),
+    }
+    try:
+        db.add(
+            ProvenanceRecord(
+                task_id=task.id,
+                record_type="workflow_run",
+                payload_json=workflow_summary,
+            )
+        )
+    except Exception:
+        logger.exception("failed to record workflow provenance")
+    upsert_project_field(
+        db, project_id=project.id, key="last_workflow_id", value=final_plan.workflow_id,
+        status="file_verified", source="workflow",
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="last_workflow_status", value=final_plan.status,
+        status="file_verified", source="workflow",
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="last_workflow_task_id", value=task.id,
+        status="file_verified", source="workflow",
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="last_workflow_summary", value=workflow_summary,
+        status="file_verified", source="workflow",
+    )
+
+    lines: list[str] = []
+    if workflow_succeeded:
+        lines.append(f"工作流执行完成：{_WORKFLOW_LABEL}（共 {len(final_plan.steps)} 个步骤）。")
+    elif final_plan.status == "partial":
+        lines.append(f"工作流部分完成：{_WORKFLOW_LABEL}（部分步骤失败/被跳过，已完成结果已保留）。")
+    elif final_plan.status == "cancelled":
+        lines.append(f"工作流已取消：{_WORKFLOW_LABEL}（已完成步骤结果已保留）。")
+    else:
+        lines.append(f"工作流执行失败：{_WORKFLOW_LABEL}。")
+    for step in final_plan.steps:
+        line = f"- [{step.status}] {step.skill}"
+        summary = step.result_summary or {}
+        if step.status == "succeeded" and summary:
+            detail_parts: list[str] = []
+            if summary.get("method"):
+                detail_parts.append(f"method={summary['method']}")
+            if summary.get("n_significant") is not None:
+                detail_parts.append(f"n_significant={summary['n_significant']}")
+            if summary.get("n_tested") is not None:
+                detail_parts.append(f"n_tested={summary['n_tested']}")
+            metrics = summary.get("metrics") if isinstance(summary.get("metrics"), dict) else {}
+            arts = metrics.get("artifacts") if isinstance(metrics, dict) else None
+            if isinstance(arts, dict) and arts:
+                detail_parts.append("artifacts=" + ",".join(sorted(arts)))
+            if detail_parts:
+                line += "（" + "；".join(detail_parts) + "）"
+        elif step.error:
+            line += f"：{step.error}"
+        lines.append(line)
+    if not workflow_succeeded:
+        lines.append("已完成步骤的结果与产物已保存；修复问题后可回复“继续工作流”从断点恢复。")
+    if execution_notes:
+        lines.append("")
+        lines.append("R 包自动安装记录：")
+        lines.extend(execution_notes)
+    content_text = "\n".join(lines)
+
+    results_payload = [
+        {
+            "step_id": step.step_id,
+            "skill": step.skill,
+            "status": step.status,
+            "result_id": step_result_ids.get(step.step_id),
+            "result_ref": step.result_ref,
+            "summary": step.result_summary,
+            "error": step.error,
+        }
+        for step in final_plan.steps
+    ]
+    execution_payload = {
+        "ok": workflow_succeeded,
+        "workflow": final_plan.summary(),
+        "summary": workflow_summary,
+        "workflow_id": final_plan.workflow_id,
+        "status": final_plan.status,
+        "results": results_payload,
+        "result_ids": result_ids,
+        "artifacts": all_artifacts,
+    }
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=task.id,
+        role="agent",
+        message_type="result" if final_plan.status in ("succeeded", "partial") else "error",
+        content=content_text,
+        payload={
+            "intent": "run_workflow",
+            "workflow_id": final_plan.workflow_id,
+            "status": final_plan.status,
+            "summary": workflow_summary,
+            "results": results_payload,
+            "artifacts": all_artifacts,
+            "result_ids": result_ids,
+        },
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state=task.state,
+        intent="run_workflow",
+        action=action,
+        skill=_WORKFLOW_LABEL,
+        task_id=task.id,
+        assistant=assistant,
+        context=list_project_context(db, project.id),
+        execution=execution_payload,
+        artifacts=all_artifacts,
+        note=_join_notes(
+            f"workflow {final_plan.workflow_id} status={final_plan.status}",
+            *execution_notes,
+        ),
+    )
+
+
+def _handle_workflow_resume(
+    db: Session,
+    *,
+    project: Project,
+    registry: SkillRegistry,
+    settings: Settings,
+    user_msg: ProjectMessage,
+) -> ProjectChatResult:
+    workflow_id = get_project_value(db, project.id, "last_workflow_id")
+    status = get_project_value(db, project.id, "last_workflow_status")
+    if not workflow_id or status not in ("partial", "failed", "cancelled"):
+        assistant = add_project_message(
+            db, project_id=project.id, role="agent", message_type="text",
+            content="当前没有可恢复的工作流（仅部分完成、失败或取消的工作流支持断点续跑）。",
+            payload={"intent": "run_workflow"},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="idle", intent="run_workflow", action="message",
+            skill=None, task_id=None, assistant=assistant,
+            context=list_project_context(db, project.id),
+        )
+    path = _workflow_state_dir(settings, project.id) / f"{workflow_id}.json"
+    if not path.is_file():
+        assistant = add_project_message(
+            db, project_id=project.id, role="agent", message_type="error",
+            content=f"找不到工作流 {workflow_id} 的断点文件：{path}",
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="failed", intent="run_workflow", action="message",
+            skill=_WORKFLOW_LABEL, task_id=None, assistant=assistant,
+            context=list_project_context(db, project.id),
+        )
+    try:
+        plan = WorkflowPlan.model_validate_json(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        assistant = add_project_message(
+            db, project_id=project.id, role="agent", message_type="error",
+            content=f"工作流断点文件损坏：{exc}",
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="failed", intent="run_workflow", action="message",
+            skill=_WORKFLOW_LABEL, task_id=None, assistant=assistant,
+            context=list_project_context(db, project.id),
+        )
+    task_id = get_project_value(db, project.id, "last_workflow_task_id")
+    task = db.get(Task, task_id) if task_id else None
+    if task is None:
+        task = Task(
+            project_id=project.id,
+            title=f"Resume workflow {workflow_id}",
+            analysis_type=_WORKFLOW_LABEL,
+            state="understanding",
+        )
+        db.add(task)
+        db.flush()
+        db.refresh(task)
+    task.state = "executing"
+    clear_pending_proposal(db, project.id)
+    db.flush()
+    output_root = resolve_project_output_root(
+        project.data_root,
+        mode=settings.output_mode,
+        dirname=settings.results_dirname,
+        create=True,
+    )
+    return _execute_workflow_plan(
+        db,
+        project=project,
+        task=task,
+        plan=plan,
+        registry=registry,
+        settings=settings,
+        user_msg=user_msg,
+        output_root=output_root,
+        resume=True,
+    )
+
+
 def handle_project_chat(
     db: Session,
     project: Project,
@@ -3049,7 +4655,7 @@ def handle_project_chat(
             state="cancelled" if pending else "idle",
             intent="cancel",
             action="cancel",
-            skill=pending["skill"] if pending else None,
+            skill=(None if pending.get("workflow") else pending["skill"]) if pending else None,
             task_id=pending["task_id"] if pending else None,
             assistant=assistant,
             context=list_project_context(db, project.id),
@@ -3100,6 +4706,28 @@ def handle_project_chat(
             path_prefix = f"已确认数据存储路径：{resolved}。\n"
             path_note = f"confirmed data_root: {resolved}"
             if path_only:
+                if pending is not None and pending.get("workflow"):
+                    wf_task = db.get(Task, pending["task_id"])
+                    if wf_task is not None:
+                        request_text = get_project_value(
+                            db, project.id, f"workflow_request:{wf_task.id}"
+                        ) or (content or "")
+                        return _continue_workflow_planning(
+                            db,
+                            project=project,
+                            task=wf_task,
+                            registry=registry,
+                            files=files,
+                            roots=roots,
+                            settings=settings,
+                            provider=(
+                                None
+                                if llm is None or isinstance(llm, DisabledProvider)
+                                else llm
+                            ),
+                            request_text=request_text,
+                            notes=[path_note] if path_note else [],
+                        )
                 if pending is not None:
                     return _resume_task_after_data_root(
                         db,
@@ -3248,6 +4876,84 @@ def handle_project_chat(
                 note=inspect_note,
             )
 
+    # --- DataInterviewer clarification answer in pending task -----------
+    if action == "message" and content and not attachments:
+        data_state = _data_interview_state(db, project.id, pending)
+        if data_state is not None:
+            return _handle_data_interview_answer_turn(
+                db,
+                project=project,
+                pending=pending,
+                state=data_state,
+                content=content,
+                registry=registry,
+                files=files,
+                roots=roots,
+                artifacts=artifacts,
+                memory=memory,
+                memory_ctx=memory_ctx,
+                settings=settings,
+                provider=(
+                    None
+                    if llm is None or isinstance(llm, DisabledProvider)
+                    else llm
+                ),
+            )
+
+    # --- workflow resume / planning triggers ----------------------------
+    workflow_provider = (
+        None if llm is None or isinstance(llm, DisabledProvider) else llm
+    )
+    if action == "message" and content and not attachments and explicit_skill is None:
+        if _is_workflow_resume_request(content):
+            return _handle_workflow_resume(
+                db,
+                project=project,
+                registry=registry,
+                settings=settings,
+                user_msg=user_msg,
+            )
+        if _is_workflow_request(content):
+            return _handle_workflow_request(
+                db,
+                project=project,
+                content=content,
+                registry=registry,
+                files=files,
+                roots=roots,
+                settings=settings,
+                provider=workflow_provider,
+                pending=pending,
+                explicit_skill=explicit_skill,
+            )
+    # Continue a pending workflow interview (e.g. missing contrast answer)
+    if (
+        action == "message"
+        and content
+        and not attachments
+        and pending is not None
+        and pending.get("workflow")
+        and not is_affirmative(content)
+        and not is_negative(content)
+    ):
+        wf_task = db.get(Task, pending["task_id"])
+        if wf_task is not None:
+            request_text = get_project_value(
+                db, project.id, f"workflow_request:{wf_task.id}"
+            ) or ""
+            return _continue_workflow_planning(
+                db,
+                project=project,
+                task=wf_task,
+                registry=registry,
+                files=files,
+                roots=roots,
+                settings=settings,
+                provider=workflow_provider,
+                request_text=f"{request_text}\n{content}".strip(),
+                notes=[],
+            )
+
     wants_reject = (
         action == "message"
         and not attachments
@@ -3259,6 +4965,23 @@ def handle_project_chat(
         if task is None:
             clear_pending_proposal(db, project.id)
             pending = None
+        elif pending.get("workflow"):
+            question = (
+                "请直接说明要修改的工作流内容或参数（例如“对比改为 treated_vs_control”），"
+                "或回复“取消”放弃当前方案。"
+            )
+            assistant = add_project_message(
+                db, project_id=project.id, task_id=task.id, role="agent",
+                message_type="question", content=question,
+                payload={"missing_fields": [], "workflow": True},
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id, state=task.state, intent="run_workflow",
+                action=action, skill=_WORKFLOW_LABEL, task_id=task.id,
+                assistant=assistant, question=question,
+                context=list_project_context(db, project.id),
+            )
         else:
             contract = registry.get(pending["skill"])
             trusted, _ = _trusted_artifact_map(db, project.id)
@@ -3364,6 +5087,23 @@ def handle_project_chat(
                 task_id=None,
                 assistant=assistant,
                 context=list_project_context(db, project.id),
+            )
+        if pending.get("workflow") or pending.get("skill") == _WORKFLOW_SKILL_MARKER:
+            return _handle_workflow_confirm(
+                db,
+                project=project,
+                task=task,
+                pending=pending,
+                registry=registry,
+                files=files,
+                roots=roots,
+                settings=settings,
+                provider=(
+                    None
+                    if llm is None or isinstance(llm, DisabledProvider)
+                    else llm
+                ),
+                user_msg=user_msg,
             )
         contract = registry.get(pending["skill"])
         trusted, _ = _trusted_artifact_map(db, project.id)

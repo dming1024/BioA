@@ -1,0 +1,30 @@
+{
+  "name": "non_counts",
+  "skill": "differential_expression",
+  "description": "Non-count expression matrix (TPM-like decimals); explicit counts method must be flagged",
+  "prompt": "请用 deseq2 对 treated 和 control 做差异分析，对比 treated_vs_control，表达类型为 tpm",
+  "params": {
+    "contrast": "treated_vs_control",
+    "method": "deseq2",
+    "expression_type": "tpm"
+  },
+  "inputs": [
+    "counts.csv",
+    "group.csv"
+  ],
+  "expected": {
+    "profile": {
+      "data_type_nonempty": true,
+      "orientation": "features_x_samples"
+    },
+    "adapter": {
+      "requires_confirmation": true
+    },
+    "qc_blockers": [
+      "scale_method_mismatch",
+      "non_count_for_count_method"
+    ],
+    "expected_skill": "differential_expression",
+    "expected_contrast": "treated_vs_control"
+  }
+}

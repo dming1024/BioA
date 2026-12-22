@@ -1,0 +1,29 @@
+{
+  "name": "missing_values",
+  "skill": "differential_expression",
+  "description": "Counts matrix with missing cells",
+  "prompt": "请对 treated 和 control 做差异分析，对比 treated_vs_control，方法用 limma",
+  "params": {
+    "contrast": "treated_vs_control",
+    "method": "limma"
+  },
+  "inputs": [
+    "counts.csv",
+    "group.csv"
+  ],
+  "expected": {
+    "profile": {
+      "data_type": "counts_matrix",
+      "orientation": "features_x_samples"
+    },
+    "adapter": {
+      "requires_confirmation": false
+    },
+    "qc_warnings_include": [
+      "missing_values"
+    ],
+    "qc_blockers": [],
+    "expected_skill": "differential_expression",
+    "expected_contrast": "treated_vs_control"
+  }
+}
