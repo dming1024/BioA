@@ -151,3 +151,40 @@ def test_cli_unknown_project_use_and_doctor(tmp_path):
         for line in env_path.read_text().splitlines():
             if line.startswith("BIOA_LLM_API_KEY=") and line.split("=", 1)[1]:
                 assert line.split("=", 1)[1] not in doctor.stdout
+
+
+def test_cli_project_reset_and_delete_commands(tmp_path):
+    created = _run(tmp_path, ["--new", "junk"])
+    assert created.returncode == 0, created.stderr
+    assert "已创建项目" in created.stdout
+
+    # Preview only (no --yes): project is kept.
+    preview = _run(tmp_path, ["--reset-project", "junk"])
+    assert preview.returncode == 0, preview.stderr
+    assert "重置项目" in preview.stdout and "--yes" in preview.stdout
+    listed = _run(tmp_path, ["--list-projects"])
+    assert "junk" in listed.stdout
+
+    reset = _run(tmp_path, ["--reset-project", "junk", "--yes"])
+    assert reset.returncode == 0, reset.stderr
+    assert "已重置项目" in reset.stdout
+    listed = _run(tmp_path, ["--list-projects"])
+    assert "junk" in listed.stdout
+
+    delete_preview = _run(tmp_path, ["--delete-project", "junk"])
+    assert delete_preview.returncode == 0, delete_preview.stderr
+    assert "删除项目" in delete_preview.stdout and "--yes" in delete_preview.stdout
+    assert "junk" in _run(tmp_path, ["--list-projects"]).stdout
+
+    deleted = _run(tmp_path, ["--delete-project", "junk", "--yes"])
+    assert deleted.returncode == 0, deleted.stderr
+    assert "已删除项目" in deleted.stdout
+    assert "junk" not in _run(tmp_path, ["--list-projects"]).stdout
+
+    missing = _run(tmp_path, ["--delete-project", "junk", "--yes"])
+    assert missing.returncode == 2
+    assert "未找到项目" in missing.stderr
+
+    # --yes/--purge-results require a cleanup flag.
+    assert _run(tmp_path, ["--yes"]).returncode == 2
+    assert _run(tmp_path, ["--purge-results"]).returncode == 2

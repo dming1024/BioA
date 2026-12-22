@@ -20,7 +20,7 @@ import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy.orm import Session
 
@@ -33,7 +33,11 @@ from bioa.agent.context import (
     upsert_field,
 )
 from bioa.agent.extract import FieldPatch
-from bioa.agent.interpret import deterministic_answer, interpret_result
+from bioa.agent.interpret import (
+    deterministic_answer,
+    format_summary_warnings,
+    interpret_result,
+)
 from bioa.agent.llm import DisabledProvider, LLMProvider
 from bioa.agent.memory import (
     add_project_message,
@@ -91,6 +95,13 @@ from bioa.execution.preflight import (
     validate_contrast_against_group,
 )
 from bioa.execution.runner import ExecutionError
+from bioa.execution.r_packages import (
+    PackageInstallReport,
+    detect_r_package_request,
+    extract_missing_r_packages,
+    format_install_report,
+    install_r_packages,
+)
 from bioa.execution.service import (
     ExecutionOutcome,
     execute_and_record,
@@ -480,6 +491,8 @@ def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> 
                 if detail and detail not in seen_details:
                     lines.append(f"  · {detail}")
                     seen_details.add(detail)
+    for warning in proposal.get("warnings") or []:
+        lines.append(f"⚠ 风险提示：{warning}")
     lines.append("确认无误请回复“确认/运行”，或点击确认按钮。")
     return "\n".join(lines)
 
@@ -673,6 +686,28 @@ def _proposal_group_candidates(
     }
 
 
+def _proposal_risk_warnings(
+    contract: SkillContract, proposal: dict[str, Any]
+) -> list[str]:
+    """Surface risks when the user's explicit choices conflict with data assumptions."""
+    warnings: list[str] = []
+    if contract.name == "differential_expression":
+        params = proposal.get("params") or {}
+        method = str(params.get("method") or "").lower()
+        expression_type = str(params.get("expression_type") or "counts").lower()
+        if method in ("edger", "deseq2") and expression_type not in ("counts", ""):
+            detail = (
+                "输入矩阵被判定为非 counts"
+                f"（expression_type={expression_type}），但已按你的指定保留 "
+                f"method={method} 执行；该方法基于 counts 假设，"
+                "会对非整数表达值取整并标记为 exploratory，结果可能不可靠，请谨慎解读。"
+            )
+            if expression_type in ("logcpm", "log2cpm", "log2-cpm"):
+                detail += "输入疑似 log 尺度；若包含负值，该方法将无法运行并会明确报错。"
+            warnings.append(detail)
+    return warnings
+
+
 def _proposal_from_context(
     db: Session,
     *,
@@ -716,6 +751,9 @@ def _proposal_from_context(
     if proposal is not None:
         if adaptation:
             proposal["adaptation"] = adaptation
+        risk_warnings = _proposal_risk_warnings(contract, proposal)
+        if risk_warnings:
+            proposal["warnings"] = risk_warnings
         candidates = _proposal_group_candidates(
             contract, readiness, proposal, adaptation
         )
@@ -1491,8 +1529,9 @@ def _prepare_skill_handoffs(
             )
         if suggested.get("expression_type"):
             lines.append(
-                "已根据表达值分布推断 expression_type=other（非 counts，将走 limma-trend "
-                "并标记为 exploratory），会在提案参数中列出，确认前请留意。"
+                "已根据表达值分布推断 expression_type=other（非 counts，默认建议走 "
+                "limma-trend 并标记为 exploratory；若你明确指定 edgeR/DESeq2，"
+                "会按你的指定执行并提示风险），会在提案参数中列出，确认前请留意。"
             )
         try:
             roots = combined_roots(project.data_root, settings.allowed_root_list())
@@ -1516,6 +1555,40 @@ def _prepare_skill_handoffs(
         }
         return "\n".join(lines), info
     return None
+
+
+def _execute_with_r_package_install(
+    execute: Callable[[], ExecutionOutcome],
+    *,
+    install: Callable[[list[str]], PackageInstallReport] | None = None,
+    max_retries: int = 2,
+) -> tuple[ExecutionOutcome, list[PackageInstallReport]]:
+    """Run ``execute`` and auto-install missing R packages before retrying."""
+    installer = install or install_r_packages
+    reports: list[PackageInstallReport] = []
+    retries = 0
+    while True:
+        outcome = execute()
+        if outcome.result.ok or retries >= max_retries:
+            return outcome, reports
+        missing = extract_missing_r_packages(
+            "\n".join(
+                part
+                for part in (outcome.result.stderr, outcome.result.stdout)
+                if part
+            )
+        )
+        if not missing:
+            return outcome, reports
+        try:
+            report = installer(missing)
+        except Exception:
+            logger.exception("automatic R package installation failed")
+            return outcome, reports
+        reports.append(report)
+        if not report.ok:
+            return outcome, reports
+        retries += 1
 
 
 def _execute_task(
@@ -1607,16 +1680,18 @@ def _execute_task(
         create=True,
     )
     try:
-        outcome = execute_and_record(
-            db,
-            task,
-            contract,
-            inputs_resolved,
-            readiness.params,
-            settings.data_dir,
-            confirmed_by="user_turn",
-            trigger_message_id=user_msg.id,
-            project_output_root=output_root,
+        outcome, install_reports = _execute_with_r_package_install(
+            lambda: execute_and_record(
+                db,
+                task,
+                contract,
+                inputs_resolved,
+                readiness.params,
+                settings.data_dir,
+                confirmed_by="user_turn",
+                trigger_message_id=user_msg.id,
+                project_output_root=output_root,
+            )
         )
     except (SkillContractError, ExecutionError) as exc:
         task.state = "failed"
@@ -1645,6 +1720,7 @@ def _execute_task(
 
     execution = _execution_payload(outcome, task.id)
     artifacts = _run_artifacts_payload(outcome)
+    install_notes = [format_install_report(r) for r in install_reports]
     if not outcome.result.ok:
         task.state = "failed"
         stderr_tail = (outcome.result.stderr or "").strip()[-500:]
@@ -1658,6 +1734,13 @@ def _execute_task(
             + (f"错误信息：{detail}" if detail else "请检查输入或参数后重试。")
             + f" 日志：{log_path}"
         )
+        risk_warnings = _proposal_risk_warnings(contract, {"params": readiness.params})
+        if risk_warnings:
+            content += "\n\n" + "\n".join(
+                f"⚠ 风险提示：{warning}" for warning in risk_warnings
+            )
+        if install_notes:
+            content += "\n\nR 包自动安装尝试：\n" + "\n\n".join(install_notes)
         assistant = add_project_message(
             db,
             project_id=project.id,
@@ -1681,8 +1764,10 @@ def _execute_task(
             execution=execution,
             artifacts=artifacts,
             degraded=extraction_degraded,
-            note=note,
+            note=_join_notes(note, *install_notes),
         )
+    if install_notes:
+        note = _join_notes(note, *install_notes)
 
     task.state = "completed"
     recorded = record_run_artifacts_in_memory(
@@ -1716,6 +1801,10 @@ def _execute_task(
         user_message=user_content,
         skill_instructions=contract.instructions or None,
     )
+    if contract.name == "differential_expression":
+        warning_text = format_summary_warnings(outcome.summary)
+        if warning_text and warning_text not in text:
+            text = text.rstrip() + "\n\n" + warning_text + "。"
     followup_question: str | None = None
     followup_info: dict[str, Any] | None = None
     if contract.handoff:
@@ -1999,6 +2088,10 @@ def _resume_task_after_data_root(
     else:
         readiness = compute_readiness(contract, ctx_map, roots, trusted_paths=trusted)
         proposal = build_proposal(contract, readiness) if readiness.ready else None
+        if proposal is not None:
+            risk_warnings = _proposal_risk_warnings(contract, proposal)
+            if risk_warnings:
+                proposal["warnings"] = risk_warnings
         adaptation_blocked = None
     note_text = _join_notes(*notes)
 
@@ -2122,6 +2215,94 @@ _FILE_REF_RE = re.compile(
     r")(?![A-Za-z0-9_])",
     re.IGNORECASE,
 )
+
+
+def _handle_r_package_install(
+    db: Session,
+    project: Project,
+    *,
+    pending: dict[str, Any] | None,
+    packages: list[str],
+    note: str | None = None,
+) -> ProjectChatResult:
+    """Install requested R packages and persist the conversation outcome."""
+    requested = [str(p).strip() for p in packages if str(p).strip()]
+    if not requested:
+        question = (
+            "请告诉我要安装哪些 R 包（例如：安装 R 包 pROC，"
+            "或一次安装多个：安装 pROC 和 ggplot2）。"
+        )
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            role="agent",
+            message_type="question",
+            content=question,
+            payload={"intent": "install_r_package", "missing_fields": ["packages"]},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=pending["state"] if pending else "idle",
+            intent="install_r_package",
+            action="message",
+            skill=None,
+            task_id=None,
+            assistant=assistant,
+            missing_fields=["packages"],
+            question=question,
+            context=list_project_context(db, project.id),
+            degraded=False,
+            note=_join_notes(note, "no R package names provided"),
+        )
+
+    try:
+        report: PackageInstallReport = install_r_packages(requested)
+    except Exception as exc:  # keep the conversation alive on installer errors
+        logger.exception("R package installation failed unexpectedly")
+        report = PackageInstallReport(
+            requested=requested,
+            failed=list(requested),
+            reasons={name: f"安装过程异常：{exc}" for name in requested},
+            error=f"安装过程异常：{exc}",
+        )
+    text = format_install_report(report)
+    payload = {
+        "intent": "install_r_package",
+        "packages": requested,
+        "installed": report.installed,
+        "already_present": report.already_present,
+        "failed": report.failed,
+        "versions": report.versions,
+        "reasons": report.reasons,
+        "conflict": report.conflict,
+    }
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        role="agent",
+        message_type="text" if report.ok else "error",
+        content=text,
+        payload=payload,
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state=pending["state"] if pending else "idle",
+        intent="install_r_package",
+        action="message",
+        skill=None,
+        task_id=None,
+        assistant=assistant,
+        context=list_project_context(db, project.id),
+        degraded=False,
+        note=_join_notes(
+            note,
+            f"R package install ok={report.ok}: "
+            f"installed={report.installed}, already={report.already_present}, "
+            f"failed={report.failed}",
+        ),
+    )
 
 
 def _find_inspection_target(
@@ -2296,6 +2477,18 @@ def handle_project_chat(
             context=list_project_context(db, project.id),
             degraded=False,
         )
+
+    # --- explicit R package installation request -------------------------
+    if action == "message" and content:
+        detected_packages = detect_r_package_request(content)
+        if detected_packages is not None:
+            return _handle_r_package_install(
+                db,
+                project,
+                pending=pending,
+                packages=detected_packages,
+                note="deterministic R package install request",
+            )
 
     # --- conversational data-directory confirmation ---------------------
     data_root_candidate = (
@@ -2913,6 +3106,19 @@ def handle_project_chat(
             content=content,
             memory=memory,
             pending=pending,
+        )
+
+    if extraction.intent == "install_r_package":
+        packages = list(extraction.install_packages or [])
+        if not packages:
+            detected = detect_r_package_request(content)
+            packages = list(detected or [])
+        return _handle_r_package_install(
+            db,
+            project,
+            pending=pending,
+            packages=packages,
+            note=extraction.note,
         )
 
     if extraction.skill is None or extraction.skill not in registry:

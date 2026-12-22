@@ -5,6 +5,8 @@
     BioA -p demo                  open (or create) project "demo"
     BioA -m "比较 treated 和 control 做差异分析"   one-shot
     BioA --confirm / --cancel     confirm or cancel the pending proposal
+    BioA --delete-project NAME --yes   delete a project and its BioA records
+    BioA --reset-project [NAME] --yes  clear a project's history/tasks/artifacts
     BioA --classic                plain-text REPL instead of the TUI
     BioA --list-projects | --doctor | --version
 """
@@ -32,8 +34,11 @@ from bioa.services import (
     ProjectInfo,
     TurnResult,
     create_project,
+    delete_project,
     init_runtime,
     list_projects,
+    project_cleanup_preview,
+    reset_project,
     resolve_project,
     send_message,
     set_data_root,
@@ -313,6 +318,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--new", metavar="NAME", help="新建项目（可配合 --data-root）")
     parser.add_argument("--data-root", metavar="DIR", help="为项目绑定数据目录")
     parser.add_argument("--list-projects", action="store_true", help="列出项目后退出")
+    parser.add_argument(
+        "--delete-project",
+        metavar="NAME|ID",
+        help="删除项目及其 BioA 记录（需配合 --yes；原始数据目录保留）",
+    )
+    parser.add_argument(
+        "--reset-project",
+        nargs="?",
+        const="",
+        metavar="NAME|ID",
+        help="清空项目历史/上下文/任务/产物记录（保留项目；默认最近项目；需 --yes）",
+    )
+    parser.add_argument("--yes", "-y", action="store_true", help="确认删除/重置操作")
+    parser.add_argument(
+        "--purge-results",
+        action="store_true",
+        help="删除/重置项目时同时删除数据目录下的 BioA_results 结果目录",
+    )
     parser.add_argument("--classic", action="store_true", help="使用纯文本交互模式（不启动全屏 TUI）")
     parser.add_argument("--tui", action="store_true", help="强制启动全屏 TUI（需要终端）")
     parser.add_argument("--json", action="store_true", help="单次模式以 JSON 输出结果")
@@ -327,6 +350,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    cleanup_requested = (
+        args.delete_project is not None or args.reset_project is not None
+    )
+    if cleanup_requested:
+        if args.delete_project is not None and args.reset_project is not None:
+            parser.error("--delete-project 与 --reset-project 不能同时使用")
+        if (
+            args.prompt
+            or args.message
+            or args.project
+            or args.new
+            or args.confirm
+            or args.cancel
+            or args.action
+            or args.attach
+            or args.list_projects
+            or args.doctor
+            or args.classic
+            or args.tui
+            or args.no_llm
+            or args.skill
+            or args.json
+            or args.version
+        ):
+            parser.error(
+                "--delete-project/--reset-project 不能与其他操作参数同时使用"
+            )
+    elif args.purge_results:
+        parser.error("--purge-results 需要配合 --delete-project 或 --reset-project")
+    elif args.yes:
+        parser.error("--yes 仅用于 --delete-project 或 --reset-project")
+
     if args.version:
         print(f"BioA {__version__}")
         return 0
@@ -339,6 +394,59 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.doctor:
         return _run_doctor(settings, console)
+
+    if cleanup_requested:
+        init_runtime(settings)
+        cleanup_kind = "delete" if args.delete_project is not None else "reset"
+        raw_target = (
+            args.delete_project
+            if cleanup_kind == "delete"
+            else (args.reset_project or None)
+        )
+        try:
+            preview = project_cleanup_preview(raw_target, settings)
+        except LookupError as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 2
+        if not args.yes:
+            console.print(
+                R.cleanup_preview_renderable(
+                    preview,
+                    action=cleanup_kind,
+                    purge_results=args.purge_results,
+                )
+            )
+            flag = (
+                "--delete-project"
+                if cleanup_kind == "delete"
+                else "--reset-project"
+            )
+            hint = (
+                f"BioA {flag} {preview.name} --yes"
+                + (" --purge-results" if args.purge_results else "")
+            )
+            console.print(
+                Text(f"确认无误请再次执行：{hint}", style=R.WARNING)
+            )
+            return 0
+        try:
+            if cleanup_kind == "delete":
+                result = delete_project(
+                    preview.project_id,
+                    settings=settings,
+                    purge_results=args.purge_results,
+                )
+            else:
+                result = reset_project(
+                    preview.project_id,
+                    settings=settings,
+                    purge_results=args.purge_results,
+                )
+        except Exception as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 2
+        console.print(R.cleanup_result_text(result))
+        return 0
 
     if args.list_projects:
         init_runtime(settings)

@@ -209,8 +209,12 @@ def test_de_tolerates_na_and_duplicate_genes_and_space_labels(tmp_path):
     assert "dropped 2 row(s) with missing/NA gene IDs" in result.stderr
     assert "aggregated 1 duplicated gene ID row(s)" in result.stderr
     summary = json.loads((ws.outputs / "de_summary.json").read_text())
-    assert summary["method"] == "limma"
+    # Explicit method=edger is respected even though the matrix is non-counts,
+    # with a risk warning instead of silently switching to limma.
+    assert summary["method"] == "edger"
+    assert summary["requested_method"] == "edger"
     assert summary["inference_type"] == "exploratory"
+    assert any("非 counts" in w and "edger" in w for w in summary["warnings"])
     assert summary["treatment"] == "DCIS fibroblast"
     assert summary["control"] == "IDC fibroblast"
     assert summary["n_tested"] == 60
@@ -409,9 +413,18 @@ def test_extract_skill_with_counts_and_generic_handoff(tmp_path):
     assert turn.proposal["inputs"]["group"] == artifacts["group"]
     assert turn.proposal["params"]["contrast"] == "DCIS fibroblast_vs_IDC fibroblast"
     assert turn.proposal["params"]["expression_type"] == "other"
+    assert turn.proposal["params"]["method"] == "edger"
+    assert any(
+        "非 counts" in warning and "edger" in warning
+        for warning in turn.proposal.get("warnings", [])
+    )
+    assert "风险提示" in turn.assistant
 
     turn = send_message(project.id, content="确认", settings=settings)
     assert turn.state == "completed", turn.assistant
     assert turn.execution_ok is True
+    assert turn.execution["summary"]["method"] == "edger"
+    assert turn.execution["summary"]["requested_method"] == "edger"
     assert turn.execution["summary"]["n_tested"] == 60
     assert turn.execution["summary"]["inference_type"] == "exploratory"
+    assert "风险提示" in turn.assistant

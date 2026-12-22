@@ -34,12 +34,17 @@ from bioa.agent.tooling import (
     ANSWER_QUESTION_TOOL,
     CANCEL_PENDING_TOOL,
     DEFAULT_TOOL_TOP_K,
+    INSTALL_R_PACKAGE_TOOL,
     TOOL_SYSTEM_PROMPT,
     build_tool_definitions,
 )
 from bioa.execution.discovery import find_mentioned_file
 from bioa.execution.file_preview import preview_file
 from bioa.execution.preflight import profile_input, resolve_profile
+from bioa.execution.r_packages import (
+    detect_r_package_request,
+    normalize_package_names,
+)
 from bioa.skills.contract import (
     SkillContract,
     SkillContractError,
@@ -49,7 +54,8 @@ from bioa.skills.contract import (
 from bioa.skills.registry import SkillRegistry
 
 _ALLOWED_INTENTS = {
-    "run_analysis", "next_step", "modify_analysis", "question", "cancel", "unclear",
+    "run_analysis", "next_step", "modify_analysis", "question", "cancel",
+    "install_r_package", "unclear",
 }
 _ALLOWED_STATUSES = ("user_confirmed", "agent_inferred")
 _PLAN_ERRORS = (
@@ -66,12 +72,16 @@ SYSTEM_PROMPT = (
     "agent. Interpret the user's request using the project memory, recent "
     "conversation, discovered local files, upstream artifacts and available "
     "skills. Reply with STRICT JSON only (no prose, no fences) matching:\n"
-    '{"intent": "run_analysis"|"next_step"|"modify_analysis"|"question"|"cancel"|"unclear", '
+    '{"intent": "run_analysis"|"next_step"|"modify_analysis"|"question"|"cancel"|"install_r_package"|"unclear", '
     '"skill": <string|null>, '
+    '"r_packages": [<string>], '
     '"inputs": [{"key": <string>, "value": <string>, "status": "user_confirmed"|"agent_inferred", "evidence": <string>}], '
     '"params": [{"key": <string>, "value": <any>, "status": "user_confirmed"|"agent_inferred", "evidence": <string>}], '
     '"answer": <string|null>}\n'
     "Rules:\n"
+    "- If the user asks to install one or more R packages (e.g. '安装 R 包 pROC'), "
+    "use intent 'install_r_package', put the package names in 'r_packages', and "
+    "leave skill null.\n"
     "- Use only skill names and input/param keys present in the skills catalog.\n"
     "- Each skill includes an 'instructions' field from its skill.md; follow its "
     "trigger, clarification and parameter guidance when planning.\n"
@@ -604,6 +614,29 @@ def _plan_with_tools(
             llm_intent=True,
         )
 
+    if call.name == INSTALL_R_PACKAGE_TOOL:
+        raw_packages = (
+            call.arguments.get("packages")
+            or call.arguments.get("package")
+            or call.arguments.get("names")
+        )
+        packages = normalize_package_names(raw_packages)
+        if not packages:
+            detected = detect_r_package_request(content)
+            packages = list(detected or [])
+        if not packages:
+            raise ValueError(
+                "install_r_package tool call missing valid 'packages'"
+            )
+        return ProjectExtraction(
+            intent="install_r_package",
+            skill=None,
+            install_packages=packages,
+            degraded=False,
+            note="; ".join(notes) if notes else None,
+            llm_intent=True,
+        )
+
     has_project_results = bool(artifacts) or any(
         key.startswith(("latest_artifact:", "summary:", "last_summary"))
         for key in memory
@@ -802,6 +835,27 @@ def _plan_with_json(
         skill = None
     if explicit_skill and explicit_skill in registry:
         skill = explicit_skill
+
+    if intent == "install_r_package":
+        packages = normalize_package_names(
+            data.get("r_packages")
+            or data.get("packages")
+            or data.get("install_packages")
+        )
+        detected = detect_r_package_request(content)
+        if detected:
+            packages = list(detected)
+        answer = data.get("answer")
+        answer = answer if isinstance(answer, str) and answer.strip() else None
+        return ProjectExtraction(
+            intent="install_r_package",
+            skill=None,
+            answer=answer,
+            install_packages=packages,
+            degraded=False,
+            note="; ".join(notes) if notes else None,
+            llm_intent=True,
+        )
 
     if explicit_skill is None and is_informational_question(content):
         answer_value = data.get("answer")

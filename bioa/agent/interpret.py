@@ -22,6 +22,21 @@ INTERPRET_SYSTEM_PROMPT = (
 )
 
 
+def format_summary_warnings(summary: dict[str, Any] | None) -> str | None:
+    """Render a summary's warnings list as a single plain-text sentence."""
+    raw = (summary or {}).get("warnings")
+    if not raw:
+        return None
+    items = [
+        str(item).strip()
+        for item in (raw if isinstance(raw, list) else [raw])
+        if str(item).strip()
+    ]
+    if not items:
+        return None
+    return "风险提示：" + "；".join(items)
+
+
 def deterministic_summary(
     skill: str, summary: dict[str, Any] | None, artifact_names: list[str]
 ) -> str:
@@ -34,6 +49,9 @@ def deterministic_summary(
             f"显著 {s.get('n_significant')} 个（上调 {s.get('n_up')}，下调 {s.get('n_down')}；"
             f"padj < {s.get('padj_cutoff')} 且 |logFC| > {s.get('lfc_cutoff')}）。"
         )
+        warning_text = format_summary_warnings(s)
+        if warning_text:
+            text += warning_text + "。"
     elif skill == "explore_data":
         warnings = s.get("warnings") or []
         text = (

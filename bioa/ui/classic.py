@@ -16,8 +16,11 @@ from bioa.services import (
     ProjectInfo,
     TurnResult,
     create_project,
+    delete_project,
     list_projects,
+    project_cleanup_preview,
     project_view,
+    reset_project,
     resolve_project,
     send_message,
 )
@@ -28,6 +31,10 @@ CLASSIC_HELP = """可用命令：
   /new <名称> [数据目录]        新建并切换项目
   /use <名称或ID>               切换项目
   /projects                     列出项目
+  /delete <名称|ID> [--yes] [--purge-results]
+                                删除项目及记录（需 --yes 确认）
+  /reset [名称|ID] [--yes] [--purge-results]
+                                清空项目历史/任务/产物记录（保留项目）
   /files                        列出项目数据文件
   /context                      显示项目上下文记忆
   /artifacts                    列出项目产物
@@ -258,6 +265,8 @@ class ClassicCLI:
                 self._refresh()
             elif cmd == "/projects":
                 self.console.print(R.projects_renderable(list_projects(), self.project.id))
+            elif cmd in ("/delete", "/reset"):
+                self._cmd_cleanup(cmd, arg)
             elif cmd == "/files":
                 self._refresh()
                 self.console.print(R.files_renderable(self.view))
@@ -302,6 +311,77 @@ class ClassicCLI:
             raise
         except Exception as exc:
             self.console.print(Text(f"命令失败：{exc}", style=R.ERROR))
+
+    def _cmd_cleanup(self, cmd: str, arg: str) -> None:
+        flags = {"--yes", "-y", "--purge-results"}
+        try:
+            tokens = shlex.split(arg)
+        except ValueError as exc:
+            self.console.print(Text(f"参数解析失败：{exc}", style=R.ERROR))
+            return
+        unknown = [t for t in tokens if t.startswith("-") and t not in flags]
+        if unknown:
+            self.console.print(Text(f"未知选项：{', '.join(unknown)}", style=R.ERROR))
+            return
+        yes = any(t in ("--yes", "-y") for t in tokens)
+        purge = "--purge-results" in tokens
+        targets = [t for t in tokens if t not in flags]
+        if cmd == "/delete" and not targets:
+            self.console.print("用法: /delete <名称|ID> [--yes] [--purge-results]")
+            return
+        target = " ".join(targets).strip() or self.project.id
+        try:
+            preview = project_cleanup_preview(target, self.settings)
+        except Exception as exc:
+            self.console.print(Text(f"无法读取项目：{exc}", style=R.ERROR))
+            return
+        if not yes:
+            self.console.print(
+                R.cleanup_preview_renderable(
+                    preview, action="delete" if cmd == "/delete" else "reset",
+                    purge_results=purge,
+                )
+            )
+            confirm = (
+                f"{cmd} {target} --yes"
+                + (" --purge-results" if purge else "")
+            )
+            self.console.print(Text(f"确认无误请再次输入 {confirm}", style=R.WARNING))
+            return
+        is_current = preview.project_id == self.project.id
+        try:
+            if cmd == "/delete":
+                result = delete_project(
+                    preview.project_id, settings=self.settings,
+                    purge_results=purge,
+                )
+            else:
+                result = reset_project(
+                    preview.project_id, settings=self.settings,
+                    purge_results=purge,
+                )
+        except Exception as exc:
+            self.console.print(Text(f"操作失败：{exc}", style=R.ERROR))
+            return
+        self.console.print(R.cleanup_result_text(result))
+        if cmd == "/delete" and is_current:
+            remaining = list_projects()
+            self.project = remaining[0] if remaining else resolve_project(None)
+            self.attachments.clear()
+            self._refresh()
+            self._banner()
+            self.console.print(
+                Text(
+                    f"已切换到项目: {self.project.name} ({self.project.id})",
+                    style=R.SUCCESS,
+                )
+            )
+        elif cmd == "/reset" and is_current:
+            self.attachments.clear()
+            self._refresh()
+            self._banner()
+        elif cmd == "/reset":
+            self._refresh()
 
     def _act(self, action: str) -> None:
         if action in ("confirm", "cancel"):

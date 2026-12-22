@@ -8,6 +8,7 @@ and explicit approval cards before any analysis script is executed.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import shlex
 import time
@@ -33,13 +34,18 @@ from bioa.services import (
     ProjectInfo,
     TurnResult,
     create_project,
+    delete_project,
     history,
+    input_history_file,
     list_projects,
+    project_cleanup_preview,
     project_view,
+    reset_project,
     resolve_project,
     send_message,
 )
 from bioa.ui import render as R
+from bioa.ui.clipboard import copy_text, copy_to_system_clipboard
 from bioa.ui.widgets import (
     AssistantMessage,
     Composer,
@@ -64,6 +70,8 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/new", "<名称> [目录]", "新建并切换项目"),
     ("/use", "<名称|ID>", "切换或恢复已有项目"),
     ("/projects", "", "列出全部项目"),
+    ("/delete", "<名称|ID> [--yes]", "删除项目及记录（需 --yes 确认）"),
+    ("/reset", "[名称|ID] [--yes]", "清空项目历史/任务/产物记录（保留项目）"),
     ("/files", "", "列出当前项目的数据文件"),
     ("/context", "", "查看已确认的上下文记忆"),
     ("/artifacts", "", "列出分析产物"),
@@ -74,12 +82,14 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/cancel", "", "取消待确认方案"),
     ("/status", "", "显示项目、模型与运行状态"),
     ("/sidebar", "", "展开 / 收起项目侧栏"),
+    ("/copy", "[all|last]", "复制对话历史或最后一条回复到剪贴板"),
     ("/clear", "", "清空当前屏幕显示（保留历史）"),
     ("/exit", "", "退出 BioA"),
 ]
 _COMMAND_NAMES = {spec[0] for spec in COMMAND_SPECS}
 _ALIASES = {"/quit": "/exit", "/q": "/exit", "/info": "/status"}
 HISTORY_LIMIT = 60
+INPUT_HISTORY_LIMIT = 500
 
 
 def _usage(cmd: str) -> str:
@@ -87,6 +97,27 @@ def _usage(cmd: str) -> str:
         if name == cmd:
             return f"{name} {args}".strip() + f" — {desc}"
     return cmd
+
+
+_CLEANUP_FLAGS = {"--yes", "-y", "--purge-results"}
+
+
+def _parse_cleanup_args(arg: str) -> tuple[list[str], bool, bool]:
+    try:
+        tokens = shlex.split(arg)
+    except ValueError as exc:
+        raise ValueError(f"参数解析失败：{exc}") from exc
+    unknown = [
+        token
+        for token in tokens
+        if token.startswith("-") and token not in _CLEANUP_FLAGS
+    ]
+    if unknown:
+        raise ValueError(f"未知选项：{', '.join(unknown)}")
+    yes = any(token in ("--yes", "-y") for token in tokens)
+    purge = "--purge-results" in tokens
+    targets = [token for token in tokens if token not in _CLEANUP_FLAGS]
+    return targets, yes, purge
 
 
 class BioAApp(App):
@@ -99,6 +130,8 @@ class BioAApp(App):
         Binding("ctrl+b", "toggle_sidebar", "侧栏", show=False, priority=True),
         Binding("ctrl+l", "clear_screen", "清屏", show=False, priority=True),
         Binding("ctrl+c", "interrupt", "中断", show=False, priority=True),
+        Binding("ctrl+shift+c", "copy_selection", "复制选中", show=False, priority=True),
+        Binding("super+c", "copy_selection", "复制选中", show=False, priority=True),
         Binding("ctrl+d", "quit_app", "退出", show=False, priority=True),
         Binding("f1", "show_help", "帮助", show=False, priority=True),
     ]
@@ -133,6 +166,12 @@ class BioAApp(App):
         self._last_ctrl_c = 0.0
         self._sidebar_user_toggled = False
         self._mounted = False
+        # bash-like input history for the composer
+        self._input_history: list[str] = []
+        self._history_index: int | None = None
+        self._history_draft = ""
+        self._pending_programmatic_text: str | None = None
+        self._suppress_slash_until_edit: str | None = None
 
     # ------------------------------------------------------------------ compose
     def compose(self) -> ComposeResult:
@@ -155,6 +194,7 @@ class BioAApp(App):
         # Keep startup clean (Claude-style): the project sidebar is opt-in via
         # Ctrl+B or /sidebar and hidden by default at every terminal width.
         self._set_sidebar_visible(False)
+        self._load_input_history()
         self._refresh_chrome()
         await self._load_transcript()
         self.call_after_refresh(self.composer.focus)
@@ -169,6 +209,111 @@ class BioAApp(App):
             self.sidebar.display = visible
         except Exception:
             pass
+
+    # --------------------------------------------------------- input history
+    def _input_history_path(self) -> Path | None:
+        try:
+            return input_history_file(self.settings, str(self.project["id"]))
+        except Exception:
+            return None
+
+    def _load_input_history(self) -> None:
+        entries: list[str] = []
+        path = self._input_history_path()
+        if path is not None and path.is_file():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    entries = [
+                        str(item).strip()
+                        for item in raw
+                        if isinstance(item, str) and item.strip()
+                    ]
+            except (OSError, ValueError):
+                entries = []
+        if not entries:
+            try:
+                for entry in history(str(self.project["id"]), limit=None):
+                    text = (entry.content or "").strip()
+                    if entry.role != "user" or not text:
+                        continue
+                    if text in ("(confirm)", "(cancel)"):
+                        continue
+                    if not entries or entries[-1] != text:
+                        entries.append(text)
+            except Exception:
+                logger.exception("failed to seed input history from project messages")
+        self._input_history = entries[-INPUT_HISTORY_LIMIT:]
+        self._history_index = None
+        self._history_draft = ""
+        self._pending_programmatic_text = None
+        self._suppress_slash_until_edit = None
+
+    def _record_input_history(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if cleaned:
+            if not self._input_history or self._input_history[-1] != cleaned:
+                self._input_history.append(cleaned)
+            if len(self._input_history) > INPUT_HISTORY_LIMIT:
+                self._input_history = self._input_history[-INPUT_HISTORY_LIMIT:]
+            path = self._input_history_path()
+            if path is not None:
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(
+                        json.dumps(self._input_history, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    tmp.replace(path)
+                except OSError:
+                    logger.exception("failed to persist input history")
+        self._history_index = None
+        self._history_draft = ""
+        self._suppress_slash_until_edit = None
+
+    def _set_composer_from_history(self, value: str) -> None:
+        self._pending_programmatic_text = value
+        self._suppress_slash_until_edit = value
+        self.composer.load_text(value)
+        try:
+            lines = value.split("\n")
+            self.composer.move_cursor(
+                (len(lines) - 1, len(lines[-1])), select=False
+            )
+        except Exception:
+            pass
+        self._update_slash_menu()
+
+    def _navigate_history(self, direction: str) -> None:
+        if direction == "up":
+            if not self._input_history:
+                return
+            if self._history_index is None:
+                self._history_draft = self.composer.text
+                self._history_index = len(self._input_history) - 1
+            else:
+                self._history_index = max(0, self._history_index - 1)
+            self._set_composer_from_history(
+                self._input_history[self._history_index]
+            )
+            return
+        if self._history_index is None:
+            return
+        self._history_index += 1
+        if self._history_index >= len(self._input_history):
+            self._history_index = None
+            draft = self._history_draft
+            self._history_draft = ""
+            self._set_composer_from_history(draft)
+        else:
+            self._set_composer_from_history(
+                self._input_history[self._history_index]
+            )
+
+    @on(Composer.HistoryRequested)
+    def _on_history_requested(self, event: Composer.HistoryRequested) -> None:
+        self._navigate_history(event.direction)
 
     # ---------------------------------------------------------------- rendering
     async def _load_transcript(self) -> None:
@@ -312,6 +457,12 @@ class BioAApp(App):
 
     def _update_slash_menu(self) -> None:
         text = self.composer.text
+        if (
+            self._suppress_slash_until_edit is not None
+            and text == self._suppress_slash_until_edit
+        ):
+            self._hide_slash()
+            return
         if not (
             text.startswith("/") and " " not in text and "\n" not in text
         ):
@@ -378,7 +529,10 @@ class BioAApp(App):
 
     @on(Composer.NavRequested)
     def _on_nav_requested(self, event: Composer.NavRequested) -> None:
-        self._slash_move(event.direction)
+        if self.slash_menu.display:
+            self._slash_move(event.direction)
+        else:
+            self._navigate_history(event.direction)
 
     @on(Composer.DismissRequested)
     def _on_dismiss_requested(self) -> None:
@@ -386,6 +540,17 @@ class BioAApp(App):
 
     @on(TextArea.Changed, "#composer")
     def _on_composer_changed(self, event: TextArea.Changed) -> None:
+        if (
+            self._pending_programmatic_text is not None
+            and self.composer.text == self._pending_programmatic_text
+        ):
+            self._pending_programmatic_text = None
+        else:
+            self._pending_programmatic_text = None
+            self._suppress_slash_until_edit = None
+            if self._history_index is not None:
+                self._history_index = None
+                self._history_draft = ""
         self._update_slash_menu()
 
     # ------------------------------------------------------------------ sending
@@ -407,6 +572,7 @@ class BioAApp(App):
             self._slash_complete()
             return
         self._hide_slash()
+        self._record_input_history(text)
         self.composer.load_text("")
         if text.startswith("/"):
             await self._handle_command(text)
@@ -544,6 +710,10 @@ class BioAApp(App):
             self._show_system(
                 self._panel("项目列表", R.projects_renderable(projects, str(self.project["id"])))
             )
+        elif cmd == "/delete":
+            await self._cmd_delete(arg)
+        elif cmd == "/reset":
+            await self._cmd_reset(arg)
         elif cmd == "/files":
             self._refresh_view_data()
             self._show_system(self._panel("数据文件", R.files_renderable(self.view)))
@@ -576,6 +746,8 @@ class BioAApp(App):
             self._show_system(R.status_summary(self.project, self.view, self.settings))
         elif cmd == "/sidebar":
             self.action_toggle_sidebar()
+        elif cmd == "/copy":
+            await self._cmd_copy(arg)
         elif cmd == "/clear":
             await self._clear_screen()
         elif cmd == "/exit":
@@ -583,6 +755,32 @@ class BioAApp(App):
                 self._flash_status("分析运行中，完成后再退出")
                 return
             self.exit()
+
+    async def _cmd_copy(self, arg: str) -> None:
+        target = arg.strip().lower()
+        if target in ("last", "last-reply", "last_reply", "回复"):
+            text = self.conversation.last_assistant_text()
+            label = "最后一条回复"
+        elif target in ("", "all", "全部"):
+            text = self.conversation.transcript_text()
+            label = "对话历史"
+        else:
+            self._show_system(Text("用法: /copy [all|last]", style=R.WARNING))
+            return
+        if not text:
+            self._show_system(Text("当前没有可复制的内容。", style=R.MUTED))
+            return
+        try:
+            self.copy_to_clipboard(text)
+        except Exception:
+            pass
+        try:
+            await asyncio.to_thread(copy_to_system_clipboard, text)
+        except Exception:
+            pass
+        self._show_system(
+            Text(f"已复制{label}到剪贴板（{len(text)} 字符）。", style=R.SUCCESS)
+        )
 
     async def _cmd_new(self, arg: str) -> None:
         if not arg:
@@ -617,6 +815,121 @@ class BioAApp(App):
             self._show_system(Text(str(exc), style=R.ERROR))
             return
         await self._switch_project(info, notice=f"已切换到项目：{info.name}")
+
+    async def _cmd_delete(self, arg: str) -> None:
+        try:
+            targets, yes, purge = _parse_cleanup_args(arg)
+        except ValueError as exc:
+            self._show_system(Text(str(exc), style=R.ERROR))
+            return
+        if not targets:
+            self._show_system(
+                Text(
+                    "用法: /delete <名称|ID> [--yes] [--purge-results]",
+                    style=R.WARNING,
+                )
+            )
+            return
+        target = " ".join(targets).strip()
+        try:
+            preview = await asyncio.to_thread(
+                project_cleanup_preview, target, self.settings
+            )
+        except Exception as exc:
+            self._show_system(Text(f"无法读取项目：{exc}", style=R.ERROR))
+            return
+        if not yes:
+            self._show_system(
+                self._panel(
+                    "删除项目确认",
+                    R.cleanup_preview_renderable(
+                        preview, action="delete", purge_results=purge
+                    ),
+                )
+            )
+            confirm = f"/delete {target} --yes" + (
+                " --purge-results" if purge else ""
+            )
+            self._show_system(
+                Text(f"确认无误请再次输入 {confirm}", style=R.WARNING)
+            )
+            return
+        was_current = preview.project_id == str(self.project["id"])
+        try:
+            result = await asyncio.to_thread(
+                delete_project,
+                preview.project_id,
+                settings=self.settings,
+                purge_results=purge,
+            )
+        except Exception as exc:
+            self._show_system(Text(f"删除失败：{exc}", style=R.ERROR))
+            return
+        if was_current:
+            remaining = list_projects()
+            if remaining:
+                next_info = remaining[0]
+            else:
+                next_info = await asyncio.to_thread(resolve_project, None)
+            await self._switch_project(next_info)
+        self._show_system(R.cleanup_result_text(result))
+        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+
+    async def _cmd_reset(self, arg: str) -> None:
+        try:
+            targets, yes, purge = _parse_cleanup_args(arg)
+        except ValueError as exc:
+            self._show_system(Text(str(exc), style=R.ERROR))
+            return
+        target = " ".join(targets).strip() or str(self.project["id"])
+        try:
+            preview = await asyncio.to_thread(
+                project_cleanup_preview, target, self.settings
+            )
+        except Exception as exc:
+            self._show_system(Text(f"无法读取项目：{exc}", style=R.ERROR))
+            return
+        if not yes:
+            self._show_system(
+                self._panel(
+                    "重置项目确认",
+                    R.cleanup_preview_renderable(
+                        preview, action="reset", purge_results=purge
+                    ),
+                )
+            )
+            confirm = f"/reset {target} --yes" + (
+                " --purge-results" if purge else ""
+            )
+            self._show_system(
+                Text(f"确认无误请再次输入 {confirm}", style=R.WARNING)
+            )
+            return
+        is_current = preview.project_id == str(self.project["id"])
+        try:
+            result = await asyncio.to_thread(
+                reset_project,
+                preview.project_id,
+                settings=self.settings,
+                purge_results=purge,
+            )
+        except Exception as exc:
+            self._show_system(Text(f"重置失败：{exc}", style=R.ERROR))
+            return
+        if is_current:
+            self.pending_proposal = None
+            self.active_card = None
+            self.attachments.clear()
+            self.input_area.set_attachments(self.attachments)
+            self._load_input_history()
+            self._refresh_chrome()
+            await self._load_transcript()
+            self._update_status()
+            self._show_system(R.cleanup_result_text(result))
+            self.call_after_refresh(self.conversation.scroll_end, animate=False)
+            self.composer.focus()
+        else:
+            self._show_system(R.cleanup_result_text(result))
 
     def _cmd_attach(self, arg: str) -> None:
         if not arg or "=" not in arg:
@@ -682,6 +995,7 @@ class BioAApp(App):
         self.active_card = None
         self.attachments.clear()
         self.input_area.set_attachments(self.attachments)
+        self._load_input_history()
         self._refresh_view_data()
         self.topbar.update_bar(
             self.project, self.settings, pending=bool(self.pending_proposal)
@@ -725,13 +1039,59 @@ class BioAApp(App):
     async def action_show_help(self) -> None:
         self._show_system(R.help_renderable())
 
+    def _copy_active_selection(self) -> bool:
+        """Copy selected text from the composer or conversation transcript."""
+        try:
+            selected = self.composer.selected_text
+        except Exception:
+            selected = ""
+        if selected:
+            try:
+                copy_text(self, selected)
+            except Exception:
+                pass
+            try:
+                self.composer.move_cursor(self.composer.cursor_location)
+            except Exception:
+                pass
+            self._flash_status(f"已复制选中内容（{len(selected)} 字符）", R.SUCCESS)
+            return True
+        try:
+            screen_selected = self.screen.get_selected_text()
+        except Exception:
+            screen_selected = None
+        if screen_selected:
+            try:
+                copy_text(self, screen_selected)
+            except Exception:
+                pass
+            try:
+                self.screen.clear_selection()
+            except Exception:
+                pass
+            self._flash_status(
+                f"已复制选中内容（{len(screen_selected)} 字符）", R.SUCCESS
+            )
+            return True
+        return False
+
+    def action_copy_selection(self) -> None:
+        if not self._copy_active_selection():
+            self._flash_status(
+                "没有选中的文本；拖动可选中，或用 /copy 复制全部对话", R.MUTED
+            )
+
     def action_interrupt(self) -> None:
+        if self._copy_active_selection():
+            return
         if self.busy:
             self._flash_status("分析正在运行，请等待完成")
             return
         if self.composer.text:
             self.composer.load_text("")
             self._hide_slash()
+            self._history_index = None
+            self._history_draft = ""
             self.composer.focus()
             return
         now = time.monotonic()

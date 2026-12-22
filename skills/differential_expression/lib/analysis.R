@@ -181,14 +181,41 @@ run_de <- function(inputs, params, output_dir) {
     stop("fewer than 10 genes remain after filtering; check the expression matrix")
   }
 
-  method <- tolower(as.character(params$method)[1])
-  if (!is_counts) {
-    method <- "limma"
-  } else if (method %in% c("auto", "", "recommend")) {
-    method <- if (requireNamespace("DESeq2", quietly = TRUE)) "deseq2" else "edger"
+  requested_method <- tolower(as.character(params$method)[1])
+  method <- requested_method
+  if (method %in% c("auto", "", "recommend")) {
+    if (is_counts) {
+      method <- if (requireNamespace("DESeq2", quietly = TRUE)) "deseq2" else "edger"
+    } else {
+      # Default for non-counts data is limma-trend; an explicitly requested
+      # edgeR/DESeq2 method is respected below instead of being overridden.
+      method <- "limma"
+    }
   }
 
-  if (!is_counts) {
+  warnings <- character(0)
+  if (!is_counts && method %in% c("edger", "deseq2")) {
+    warnings <- c(warnings, sprintf(
+      paste0(
+        "输入表达矩阵被判定为非 counts（expression_type=%s），但已按你的指定保留 ",
+        "method=%s 执行；该方法基于 counts 假设，将对非整数表达值取整后运行，",
+        "结果仅作 exploratory 参考，请谨慎解读。"
+      ),
+      expression_type, method
+    ))
+    if (any(counts < 0, na.rm = TRUE)) {
+      stop(sprintf(
+        paste0(
+          "用户指定的 method=%s 需要非负 counts，但输入矩阵包含负值",
+          "（expression_type=%s，疑似 log 尺度）；BioA 未自动改用 limma。",
+          "请改用 method=limma，或提供非负的表达矩阵。"
+        ),
+        method, expression_type
+      ))
+    }
+  }
+
+  if (!is_counts && method == "limma") {
     if (!requireNamespace("limma", quietly = TRUE)) stop("package 'limma' is not installed")
     x <- if (is_log_scale) counts_f else log2(counts_f + 1)
     design <- stats::model.matrix(~ 0 + groups)
@@ -218,6 +245,8 @@ run_de <- function(inputs, params, output_dir) {
     y <- edgeR::DGEList(counts = round(counts_f), group = groups)
     y <- edgeR::calcNormFactors(y)
     design <- stats::model.matrix(~ groups)
+    # Sanitize coefficient names consistently (group labels may contain spaces).
+    colnames(design) <- make.names(colnames(design))
     y <- edgeR::estimateDisp(y, design)
     fit <- edgeR::glmQLFit(y, design)
     coef_name <- paste0("groups", make.names(treatment))
@@ -269,6 +298,7 @@ run_de <- function(inputs, params, output_dir) {
 
   summary_obj <- list(
     method = method,
+    requested_method = requested_method,
     contrast = contrast,
     expression_type = expression_type,
     inference_type = inference_type,
@@ -282,6 +312,7 @@ run_de <- function(inputs, params, output_dir) {
     n_up = as.integer(n_up),
     n_down = as.integer(n_down),
     n_filtered = as.integer(nrow(counts) - nrow(counts_f)),
+    warnings = as.list(warnings),
     software = list(
       r_version = paste(R.version$major, R.version$minor, sep = "."),
       packages = list(

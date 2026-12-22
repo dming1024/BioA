@@ -82,6 +82,8 @@ def help_renderable() -> Group:
         ("/new <名称> [数据目录]", "新建并切换项目"),
         ("/use <名称|ID>", "切换或恢复已有项目"),
         ("/projects", "列出全部项目"),
+        ("/delete <名称|ID> [--yes] [--purge-results]", "删除项目及 BioA 记录（需 --yes 确认）"),
+        ("/reset [名称|ID] [--yes] [--purge-results]", "清空项目历史/上下文/任务/产物记录（保留项目）"),
         ("/files", "列出当前项目的数据文件"),
         ("/context", "查看已确认的上下文记忆"),
         ("/artifacts", "列出分析产物"),
@@ -92,6 +94,7 @@ def help_renderable() -> Group:
         ("/cancel", "取消待确认的方案"),
         ("/status", "显示项目、模型与运行状态"),
         ("/sidebar", "展开 / 收起项目侧栏"),
+        ("/copy [all|last]", "复制全部对话历史或最后一条回复到剪贴板"),
         ("/clear", "清空当前屏幕显示（不删除项目历史）"),
         ("/exit, /quit", "退出 BioA"),
     ]
@@ -104,11 +107,13 @@ def help_renderable() -> Group:
     keys = [
         ("Enter", "发送消息；斜杠菜单打开时补全命令"),
         ("Ctrl+J / Alt+Enter", "输入框内换行"),
+        ("↑ / ↓", "回溯上一条 / 下一条历史输入（类似 bash）"),
         ("Tab", "补全当前斜杠命令"),
         ("确认 / y", "待确认方案时发送即执行（也可点击按钮或 /confirm）"),
         ("Ctrl+B", "展开 / 收起项目侧栏"),
         ("Ctrl+L", "清空对话显示"),
-        ("Ctrl+C", "清空输入；连续两次退出"),
+        ("Ctrl+C", "复制选中内容；无选中时清空输入；连续两次退出"),
+        ("Ctrl+Shift+C", "复制当前选中的文本（也可用 /copy 复制全部对话）"),
         ("Ctrl+D", "退出"),
     ]
     key_table = Table(show_header=True, box=None, padding=(0, 2), expand=True)
@@ -216,6 +221,11 @@ def proposal_renderable(proposal: dict[str, Any]) -> Group:
                 if detail and detail not in seen_details:
                     rows.append(f"    · {detail}\n", style=SUBTLE)
                     seen_details.add(detail)
+    warnings = proposal.get("warnings") or []
+    if warnings:
+        rows.append("风险提示\n", style=f"bold {WARNING}")
+        for warning in warnings:
+            rows.append(f"  ⚠ {warning}\n", style=WARNING)
     return Group(rows)
 
 
@@ -413,4 +423,87 @@ def meta_line(turn: dict[str, Any]) -> Text:
     if turn.get("execution") is not None and turn.get("execution_ok") is not None:
         bits.append("执行成功" if turn["execution_ok"] else "执行失败")
     t.append("  ·  ".join(bits), style=MUTED)
+    return t
+
+
+def cleanup_preview_renderable(
+    preview,
+    *,
+    action: str = "delete",
+    purge_results: bool = False,
+) -> Text:
+    """Preview what a project delete/reset operation will affect."""
+    delete_mode = action == "delete"
+    t = Text()
+    headline = "删除项目" if delete_mode else "重置项目（保留项目与数据目录）"
+    t.append(f"{headline}\n", style=f"bold {ACCENT_SOFT}")
+    t.append("项目  ", style=MUTED)
+    t.append(f"{preview.name}  ({preview.project_id})\n", style=f"bold {TEXT}")
+    t.append("数据  ", style=MUTED)
+    t.append(f"{preview.data_root or '（未设置）'}\n", style=SUBTLE)
+    t.append("将清理的 BioA 记录\n", style=f"bold {SUBTLE}")
+    t.append(
+        f"  · 对话消息 {preview.messages} 条 · 任务 {preview.tasks} 个 · "
+        f"产物记录 {preview.artifacts} 条 · 上下文 {preview.contexts} 条 · "
+        f"文件索引 {preview.project_files} 条\n",
+        style=SUBTLE,
+    )
+    if preview.pending:
+        t.append("  · 待确认方案：有（一并清除）\n", style=WARNING)
+    t.append("应用侧文件\n", style=f"bold {SUBTLE}")
+    if preview.input_history_path:
+        state = "存在" if preview.input_history_exists else "不存在"
+        t.append(f"  · 输入历史：{preview.input_history_path}（{state}）\n", style=SUBTLE)
+    if preview.workspace_path:
+        state = "存在" if preview.workspace_exists else "不存在"
+        t.append(f"  · 运行工作区：{preview.workspace_path}（{state}）\n", style=SUBTLE)
+    if preview.results_path:
+        if purge_results:
+            t.append(
+                f"  · 结果目录将被删除：{preview.results_path}\n",
+                style=WARNING,
+            )
+        elif preview.results_exists:
+            t.append(
+                f"  · 结果目录默认保留：{preview.results_path}"
+                "（加 --purge-results 可同时删除）\n",
+                style=SUBTLE,
+            )
+    t.append(
+        "原始数据目录不会被删除；仅 BioA 数据库记录与应用侧缓存/历史文件受影响。\n",
+        style=MUTED,
+    )
+    return t
+
+
+def cleanup_result_text(result) -> Text:
+    """Human-readable summary after a project delete/reset."""
+    t = Text()
+    verb = "已删除项目" if result.action == "delete" else "已重置项目"
+    t.append(
+        f"{verb}：{result.project_name} ({result.project_id})\n",
+        style=f"bold {SUCCESS}",
+    )
+    t.append(
+        f"清理记录：消息 {result.removed_messages} 条 · 任务 {result.removed_tasks} 个 · "
+        f"产物 {result.removed_artifacts} 条 · 上下文 {result.removed_contexts} 条 · "
+        f"文件索引 {result.removed_files} 条\n",
+        style=SUBTLE,
+    )
+    if result.removed_paths:
+        t.append("已删除应用侧文件：\n", style=SUBTLE)
+        for path in result.removed_paths:
+            t.append(f"  · {path}\n", style=MUTED)
+    if result.removed_results_dir:
+        t.append(f"已删除结果目录：{result.removed_results_dir}\n", style=WARNING)
+    elif result.preserved_results_dir:
+        t.append(
+            f"已保留结果目录：{result.preserved_results_dir}"
+            "（加 --purge-results 可同时删除）\n",
+            style=SUBTLE,
+        )
+    if result.data_root:
+        t.append(f"数据目录保持不变：{result.data_root}\n", style=MUTED)
+    for warning in result.warnings:
+        t.append(f"⚠ {warning}\n", style=WARNING)
     return t

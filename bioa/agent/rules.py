@@ -15,6 +15,7 @@ from typing import Any
 from bioa.agent.extract import FieldPatch
 from bioa.agent.interview import is_affirmative
 from bioa.execution.discovery import find_mentioned_file
+from bioa.execution.r_packages import detect_r_package_request
 from bioa.skills.contract import SkillContract, SkillContractError, check_param_value
 from bioa.skills.registry import SkillRegistry
 
@@ -140,6 +141,7 @@ class ProjectExtraction:
     degraded: bool = True
     note: str | None = None
     llm_intent: bool = False
+    install_packages: list[str] = field(default_factory=list)
 
 
 def strip_fence(text: str) -> str:
@@ -759,6 +761,15 @@ def rule_project_extraction(
     files: list[dict[str, Any]] | None,
     explicit_skill: str | None = None,
 ) -> ProjectExtraction:
+    if explicit_skill is None:
+        requested_packages = detect_r_package_request(content)
+        if requested_packages is not None:
+            return ProjectExtraction(
+                intent="install_r_package",
+                skill=None,
+                install_packages=requested_packages,
+                note="deterministic R package install request",
+            )
     intent, skill = classify_intent(
         content, registry=registry, pending=pending, last_skill=last_skill
     )

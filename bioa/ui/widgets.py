@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import time
 from typing import Any
 
-from rich.console import RenderableType
+from rich.console import Console, RenderableType
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -17,6 +18,46 @@ from textual.widgets.option_list import Option
 
 from bioa.services import shorten_path
 from bioa.ui import render as R
+
+
+def renderable_to_text(renderable: RenderableType, *, width: int = 120) -> str:
+    """Render a Rich renderable to plain text (used for copying transcripts)."""
+    stream = io.StringIO()
+    console = Console(
+        file=stream,
+        width=width,
+        force_terminal=False,
+        color_system=None,
+        highlight=False,
+    )
+    try:
+        console.print(renderable)
+    except Exception:
+        return str(renderable)
+    return stream.getvalue().rstrip()
+
+
+class CopyableStatic(Static):
+    """Static widget whose text can be extracted for mouse-selection copy.
+
+    Textual 8 wraps Rich renderables (Panel/Table/Group) in a ``RichVisual``
+    for which the default ``get_selection`` returns ``None``. We fall back to
+    rendering the original renderable at the widget width so every visible
+    message, proposal card and system panel is selectable and copyable.
+    """
+
+    def get_selection(self, selection):
+        try:
+            result = super().get_selection(selection)
+        except Exception:
+            result = None
+        if result is not None:
+            return result
+        width = self.size.width if self.size.width > 0 else 120
+        text = renderable_to_text(self.content, width=width)
+        if not text:
+            return None
+        return selection.extract(text), "\n"
 
 
 class TopBar(Horizontal):
@@ -56,17 +97,21 @@ class TopBar(Horizontal):
         self.query_one("#top-model", Static).update(model)
 
 
-class WelcomeBanner(Static):
+class WelcomeBanner(CopyableStatic):
     def __init__(self, project: dict[str, Any], view: dict[str, Any], **kwargs: Any) -> None:
         super().__init__(R.welcome_panel(project, view), **kwargs)
 
 
-class UserMessage(Static):
+class UserMessage(CopyableStatic):
     def __init__(self, content: str, **kwargs: Any) -> None:
+        self.content_text = content
         text = Text()
         text.append("❯ ", style=f"bold {R.ACCENT}")
         text.append(content, style=R.TEXT)
         super().__init__(text, **kwargs)
+
+    def plain_text(self) -> str:
+        return f"❯ {self.content_text}"
 
 
 class AssistantMessage(Vertical):
@@ -95,22 +140,37 @@ class AssistantMessage(Vertical):
     def compose(self) -> ComposeResult:
         label, color = self._LABELS.get(self._kind, self._LABELS["text"])
         header = Text(f"⏺ {label}", style=f"bold {color}")
-        yield Static(header, classes="msg-label")
+        yield CopyableStatic(header, classes="msg-label")
         if self._content.strip():
             if self._kind == "error":
-                yield Static(Text(self._content, style=R.ERROR), classes="msg-error")
+                yield CopyableStatic(Text(self._content, style=R.ERROR), classes="msg-error")
             else:
                 yield Markdown(self._content, classes="msg-markdown")
         if self._artifacts:
-            yield Static(R.artifact_table(self._artifacts), classes="artifact-table")
+            yield CopyableStatic(R.artifact_table(self._artifacts), classes="artifact-table")
         if self._meta:
-            yield Static(R.meta_line(self._meta), classes="meta-line")
+            yield CopyableStatic(R.meta_line(self._meta), classes="meta-line")
+
+    def plain_text(self) -> str:
+        label, _color = self._LABELS.get(self._kind, self._LABELS["text"])
+        parts = [f"⏺ {label}"]
+        if self._content.strip():
+            parts.append(self._content.strip())
+        if self._artifacts:
+            parts.append(renderable_to_text(R.artifact_table(self._artifacts)))
+        if self._meta:
+            parts.append(renderable_to_text(R.meta_line(self._meta)))
+        return "\n".join(part for part in parts if part.strip())
 
 
-class SystemMessage(Static):
+class SystemMessage(CopyableStatic):
     def __init__(self, renderable: RenderableType, **kwargs: Any) -> None:
+        self._renderable = renderable
         super().__init__(renderable, **kwargs)
         self.add_class("sys-message")
+
+    def plain_text(self) -> str:
+        return renderable_to_text(self._renderable)
 
 
 class ThinkingIndicator(Static):
@@ -161,6 +221,7 @@ class ProposalCard(Vertical):
         self.proposal = proposal
         self.active = active
         self.task_id = task_id
+        self._resolved_status: str | None = None
         self.add_class("proposal-card")
         if active:
             self.add_class("proposal-active")
@@ -170,8 +231,8 @@ class ProposalCard(Vertical):
         title.append("待确认分析方案", style=f"bold {R.ACCENT_SOFT}")
         if self.task_id:
             title.append(f"  ·  任务 {str(self.task_id)[:8]}", style=R.MUTED)
-        yield Static(title, classes="proposal-title")
-        yield Static(R.proposal_renderable(self.proposal), classes="proposal-body")
+        yield CopyableStatic(title, classes="proposal-title")
+        yield CopyableStatic(R.proposal_renderable(self.proposal), classes="proposal-body")
         if self.active:
             yield Horizontal(
                 Button("确认执行", id="proposal-confirm", variant="primary"),
@@ -183,9 +244,9 @@ class ProposalCard(Vertical):
                 "输入补充要求会继续修改方案。",
                 style=R.MUTED,
             )
-            yield Static(hint, classes="proposal-hint")
+            yield CopyableStatic(hint, classes="proposal-hint")
         else:
-            yield Static(
+            yield CopyableStatic(
                 Text("（此方案已处理）", style=f"italic {R.MUTED}"),
                 classes="proposal-resolved",
             )
@@ -207,6 +268,7 @@ class ProposalCard(Vertical):
         if not self.active:
             return
         self.active = False
+        self._resolved_status = status
         self.remove_class("proposal-active")
         try:
             await self.remove_children(".proposal-actions")
@@ -220,8 +282,22 @@ class ProposalCard(Vertical):
         }
         text, color = labels.get(status, labels["cancelled"])
         await self.mount(
-            Static(Text(text, style=f"bold {color}"), classes="proposal-resolved")
+            CopyableStatic(Text(text, style=f"bold {color}"), classes="proposal-resolved")
         )
+
+    def plain_text(self) -> str:
+        title = "待确认分析方案"
+        if self.task_id:
+            title += f" · 任务 {str(self.task_id)[:8]}"
+        parts = [title, renderable_to_text(R.proposal_renderable(self.proposal))]
+        if self._resolved_status:
+            resolved_labels = {
+                "confirmed": "✓ 已确认执行",
+                "cancelled": "✕ 已取消",
+                "superseded": "↻ 已被新方案替换",
+            }
+            parts.append(resolved_labels.get(self._resolved_status, self._resolved_status))
+        return "\n".join(part for part in parts if part.strip())
 
 
 class SlashMenu(OptionList):
@@ -234,6 +310,11 @@ class Composer(TextArea):
 
     class CompleteRequested(Message):
         pass
+
+    class HistoryRequested(Message):
+        def __init__(self, direction: str) -> None:
+            self.direction = direction
+            super().__init__()
 
     class NavRequested(Message):
         def __init__(self, direction: str, *, select: bool = False) -> None:
@@ -252,6 +333,17 @@ class Composer(TextArea):
         value = self.text
         return value.startswith("/") and " " not in value and "\n" not in value
 
+    def _history_allowed(self, key: str) -> bool:
+        """Up/Down navigate input history only at the first/last line."""
+        start, end = self.selection
+        if start != end:
+            return False
+        row = self.cursor_location[0]
+        if key == "up":
+            return row == 0
+        lines = self.document.lines
+        return row >= max(0, len(lines) - 1)
+
     async def _on_key(self, event: events.Key) -> None:
         key = event.key
         if key == "enter":
@@ -269,6 +361,11 @@ class Composer(TextArea):
             event.prevent_default()
             self.post_message(self.NavRequested(key))
             return
+        if key in ("up", "down") and self._history_allowed(key):
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.HistoryRequested(key))
+            return
         if key == "tab":
             event.stop()
             event.prevent_default()
@@ -284,7 +381,8 @@ class Composer(TextArea):
     def set_text(self, value: str) -> None:
         self.load_text(value)
         try:
-            self.move_cursor((0, len(value)), select=False)
+            lines = value.split("\n")
+            self.move_cursor((len(lines) - 1, len(lines[-1])), select=False)
         except Exception:
             pass
         self.focus()
@@ -308,12 +406,14 @@ class InputArea(Vertical):
         hint.append(" 发送  ·  ", style=R.MUTED)
         hint.append("Ctrl+J", style=f"bold {R.TEXT}")
         hint.append(" 换行  ·  ", style=R.MUTED)
+        hint.append("↑↓", style=f"bold {R.TEXT}")
+        hint.append(" 历史  ·  ", style=R.MUTED)
         hint.append("/", style=f"bold {R.TEXT}")
         hint.append(" 命令  ·  ", style=R.MUTED)
-        hint.append("Ctrl+B", style=f"bold {R.TEXT}")
-        hint.append(" 侧栏  ·  ", style=R.MUTED)
         hint.append("Ctrl+C", style=f"bold {R.TEXT}")
-        hint.append(" 退出", style=R.MUTED)
+        hint.append(" 复制/清空/退出  ·  ", style=R.MUTED)
+        hint.append("Ctrl+B", style=f"bold {R.TEXT}")
+        hint.append(" 侧栏", style=R.MUTED)
         self.query_one("#input-hint", Static).update(hint)
 
     def set_attachments(self, attachments: dict[str, str]) -> None:
@@ -353,6 +453,34 @@ class Conversation(VerticalScroll):
     def clear_all(self) -> None:
         for child in list(self.children):
             child.remove()
+
+    def transcript_text(self, *, include_welcome: bool = False) -> str:
+        """Plain-text copy of the visible conversation timeline."""
+        chunks: list[str] = []
+        for child in self.children:
+            if not include_welcome and isinstance(child, WelcomeBanner):
+                continue
+            plain = getattr(child, "plain_text", None)
+            if not callable(plain):
+                continue
+            try:
+                text = plain()
+            except Exception:
+                continue
+            if text and text.strip():
+                chunks.append(text.rstrip())
+        return "\n\n".join(chunks).strip()
+
+    def last_assistant_text(self) -> str | None:
+        for child in reversed(self.children):
+            if isinstance(child, AssistantMessage):
+                try:
+                    text = child.plain_text()
+                except Exception:
+                    continue
+                if text.strip():
+                    return text
+        return None
 
 
 class StatusBar(Horizontal):

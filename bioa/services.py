@@ -8,12 +8,13 @@ Returned objects are plain dictionaries/dataclasses, safe to hand to widgets.
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
 
 import bioa.db.models  # noqa: F401  register all tables
 from bioa.agent.llm import get_llm_provider
@@ -28,7 +29,24 @@ from bioa.core.config import Settings, get_settings
 from bioa.core.logging import setup_logging
 from bioa.db import base as db_base
 from bioa.db.base import Base, configure_database
-from bioa.db.models import Artifact, Project, Task
+from bioa.db.models import (
+    AnalysisPlan,
+    ApprovalRecord,
+    Artifact,
+    ContextRevision,
+    ConversationMessage,
+    DataInspection,
+    Execution,
+    ExecutionLog,
+    Project,
+    ProjectContext,
+    ProjectContextRevision,
+    ProjectFile,
+    ProjectMessage,
+    ProvenanceRecord,
+    ScientificContext,
+    Task,
+)
 from bioa.execution.discovery import discover_project_files
 from bioa.execution.paths import combined_roots
 
@@ -460,3 +478,330 @@ def shorten_path(path: str | None, width: int = 60) -> str:
     if len(parts) <= 2:
         return "…" + path[-(width - 1) :]
     return str(Path(parts[0]) / "…" / Path(*parts[-2:]))
+
+
+# ---------------------------------------------------------------------------
+# Project cleanup: delete / reset
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ProjectCleanupPreview:
+    project_id: str
+    name: str
+    data_root: str | None
+    messages: int
+    tasks: int
+    artifacts: int
+    contexts: int
+    project_files: int
+    pending: bool
+    workspace_path: str | None
+    workspace_exists: bool
+    input_history_path: str | None
+    input_history_exists: bool
+    results_path: str | None
+    results_exists: bool
+
+
+@dataclass
+class ProjectCleanupResult:
+    action: str
+    project_id: str
+    project_name: str
+    data_root: str | None
+    removed_messages: int = 0
+    removed_tasks: int = 0
+    removed_artifacts: int = 0
+    removed_contexts: int = 0
+    removed_files: int = 0
+    removed_paths: list[str] = field(default_factory=list)
+    removed_results_dir: str | None = None
+    preserved_results_dir: str | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+def _safe_project_token(project_id: str) -> str:
+    return "".join(ch for ch in str(project_id) if ch.isalnum() or ch in "-_")
+
+
+def input_history_file(settings: Settings, project_id: str) -> Path | None:
+    """Location of the per-project composer input history JSON file."""
+    safe = _safe_project_token(project_id)
+    if not safe:
+        return None
+    return Path(settings.data_dir) / "input_history" / f"{safe}.json"
+
+
+def _project_workspace_dir(settings: Settings, project_id: str) -> Path | None:
+    safe = _safe_project_token(project_id)
+    if not safe:
+        return None
+    try:
+        base = (Path(settings.data_dir) / "workspaces").resolve()
+        target = (base / safe).resolve()
+    except OSError:
+        return None
+    if target == base:
+        return None
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return None
+    return target
+
+
+def _project_results_dir(settings: Settings, data_root: str | None) -> Path | None:
+    if not data_root:
+        return None
+    try:
+        root = Path(data_root).expanduser().resolve()
+        results = (root / settings.results_dirname).resolve()
+    except OSError:
+        return None
+    if results == root:
+        return None
+    try:
+        results.relative_to(root)
+    except ValueError:
+        return None
+    return results
+
+
+def _resolve_cleanup_project(db, key: str | None) -> Project:
+    if key:
+        project = _find_project(db, key)
+        if project is None:
+            raise LookupError(f"未找到项目: {key}")
+        return project
+    project = db.execute(
+        select(Project).order_by(Project.updated_at.desc()).limit(1)
+    ).scalar_one_or_none()
+    if project is None:
+        raise LookupError("尚未创建任何项目")
+    return project
+
+
+def _preview_cleanup(db, project: Project, settings: Settings) -> ProjectCleanupPreview:
+    task_ids = [
+        tid
+        for (tid,) in db.execute(
+            select(Task.id).where(Task.project_id == project.id)
+        ).all()
+    ]
+    messages = db.scalar(
+        select(func.count())
+        .select_from(ProjectMessage)
+        .where(ProjectMessage.project_id == project.id)
+    ) or 0
+    tasks = len(task_ids)
+    artifacts = 0
+    if task_ids:
+        artifacts = db.scalar(
+            select(func.count())
+            .select_from(Artifact)
+            .where(Artifact.task_id.in_(task_ids))
+        ) or 0
+    contexts = db.scalar(
+        select(func.count())
+        .select_from(ProjectContext)
+        .where(ProjectContext.project_id == project.id)
+    ) or 0
+    project_files = db.scalar(
+        select(func.count())
+        .select_from(ProjectFile)
+        .where(ProjectFile.project_id == project.id)
+    ) or 0
+    workspace = _project_workspace_dir(settings, project.id)
+    history = input_history_file(settings, project.id)
+    results = _project_results_dir(settings, project.data_root)
+    return ProjectCleanupPreview(
+        project_id=project.id,
+        name=project.name,
+        data_root=project.data_root,
+        messages=int(messages),
+        tasks=int(tasks),
+        artifacts=int(artifacts),
+        contexts=int(contexts),
+        project_files=int(project_files),
+        pending=bool(pending_proposal(db, project.id)),
+        workspace_path=str(workspace) if workspace is not None else None,
+        workspace_exists=bool(workspace is not None and workspace.exists()),
+        input_history_path=str(history) if history is not None else None,
+        input_history_exists=bool(history is not None and history.is_file()),
+        results_path=str(results) if results is not None else None,
+        results_exists=bool(results is not None and results.exists()),
+    )
+
+
+def project_cleanup_preview(
+    key: str | None = None,
+    settings: Settings | None = None,
+) -> ProjectCleanupPreview:
+    """Return counts and filesystem paths that a delete/reset would affect."""
+    cfg = settings or get_settings()
+    with db_base.SessionLocal() as db:
+        project = _resolve_cleanup_project(db, key)
+        return _preview_cleanup(db, project, cfg)
+
+
+def _delete_project_records(db, project_id: str, *, keep_project: bool) -> None:
+    task_ids = [
+        tid
+        for (tid,) in db.execute(
+            select(Task.id).where(Task.project_id == project_id)
+        ).all()
+    ]
+    if task_ids:
+        execution_ids = select(Execution.id).where(Execution.task_id.in_(task_ids))
+        db.execute(
+            delete(ExecutionLog).where(ExecutionLog.execution_id.in_(execution_ids))
+        )
+        for model in (
+            ProvenanceRecord,
+            Artifact,
+            Execution,
+            ApprovalRecord,
+            AnalysisPlan,
+            ConversationMessage,
+            ContextRevision,
+            ScientificContext,
+            DataInspection,
+        ):
+            db.execute(delete(model).where(model.task_id.in_(task_ids)))
+    db.execute(
+        delete(ProjectMessage).where(ProjectMessage.project_id == project_id)
+    )
+    db.execute(
+        delete(ProjectContextRevision).where(
+            ProjectContextRevision.project_id == project_id
+        )
+    )
+    db.execute(
+        delete(ProjectContext).where(ProjectContext.project_id == project_id)
+    )
+    db.execute(delete(ProjectFile).where(ProjectFile.project_id == project_id))
+    db.execute(delete(Task).where(Task.project_id == project_id))
+    if not keep_project:
+        db.execute(delete(Project).where(Project.id == project_id))
+
+
+def _remove_path(path: Path, result: ProjectCleanupResult) -> bool:
+    """Remove a file/directory created by BioA, recording warnings on failure."""
+    if not path.exists() and not path.is_symlink():
+        return False
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        else:
+            shutil.rmtree(path)
+        result.removed_paths.append(str(path))
+        return True
+    except OSError as exc:
+        result.warnings.append(f"无法删除 {path}: {exc}")
+        return False
+
+
+def _cleanup_app_files(
+    preview: ProjectCleanupPreview,
+    settings: Settings,
+    result: ProjectCleanupResult,
+    *,
+    purge_results: bool,
+) -> None:
+    if preview.input_history_path:
+        _remove_path(Path(preview.input_history_path), result)
+    if preview.workspace_path:
+        _remove_path(Path(preview.workspace_path), result)
+    results = _project_results_dir(settings, preview.data_root)
+    if results is not None and results.exists():
+        if purge_results:
+            before = len(result.removed_paths)
+            if _remove_path(results, result):
+                result.removed_results_dir = str(results)
+                if len(result.removed_paths) > before:
+                    result.removed_paths.pop()
+        else:
+            result.preserved_results_dir = str(results)
+
+
+def delete_project(
+    key: str,
+    *,
+    settings: Settings | None = None,
+    purge_results: bool = False,
+) -> ProjectCleanupResult:
+    """Delete a project and all BioA records for it.
+
+    Original files in ``data_root`` are never touched. The generated
+    ``<data_root>/<results_dirname>`` directory is only removed when
+    ``purge_results=True``.
+    """
+    cfg = settings or get_settings()
+    with db_base.SessionLocal() as db:
+        project = _resolve_cleanup_project(db, key)
+        preview = _preview_cleanup(db, project, cfg)
+        _delete_project_records(db, project.id, keep_project=False)
+        db.commit()
+    result = ProjectCleanupResult(
+        action="delete",
+        project_id=preview.project_id,
+        project_name=preview.name,
+        data_root=preview.data_root,
+        removed_messages=preview.messages,
+        removed_tasks=preview.tasks,
+        removed_artifacts=preview.artifacts,
+        removed_contexts=preview.contexts,
+        removed_files=preview.project_files,
+    )
+    _cleanup_app_files(preview, cfg, result, purge_results=purge_results)
+    return result
+
+
+def reset_project(
+    key: str | None = None,
+    *,
+    settings: Settings | None = None,
+    purge_results: bool = False,
+) -> ProjectCleanupResult:
+    """Clear a project's history, context, tasks and artifacts records.
+
+    The project itself and its bound ``data_root`` are preserved. Original
+    data files are never touched; generated results are kept unless
+    ``purge_results=True``.
+    """
+    cfg = settings or get_settings()
+    with db_base.SessionLocal() as db:
+        project = _resolve_cleanup_project(db, key)
+        preview = _preview_cleanup(db, project, cfg)
+        project_id = project.id
+        data_root = project.data_root
+        _delete_project_records(db, project_id, keep_project=True)
+        if data_root:
+            upsert_project_field(
+                db,
+                project_id=project_id,
+                key="data_root",
+                value=data_root,
+                status="user_confirmed",
+                source="project_reset",
+                evidence=data_root,
+            )
+        db.execute(
+            update(Project)
+            .where(Project.id == project_id)
+            .values(updated_at=datetime.now(timezone.utc))
+        )
+        db.commit()
+    result = ProjectCleanupResult(
+        action="reset",
+        project_id=preview.project_id,
+        project_name=preview.name,
+        data_root=preview.data_root,
+        removed_messages=preview.messages,
+        removed_tasks=preview.tasks,
+        removed_artifacts=preview.artifacts,
+        removed_contexts=preview.contexts,
+        removed_files=preview.project_files,
+    )
+    _cleanup_app_files(preview, cfg, result, purge_results=purge_results)
+    return result

@@ -16,6 +16,7 @@ from bioa.skills.registry import SkillRegistry
 
 ANSWER_QUESTION_TOOL = "answer_question"
 CANCEL_PENDING_TOOL = "cancel_pending_analysis"
+INSTALL_R_PACKAGE_TOOL = "install_r_package"
 DEFAULT_TOOL_TOP_K = 12
 
 _JSON_TYPES = {
@@ -122,6 +123,31 @@ def builtin_tool_schemas() -> list[dict[str, Any]]:
                 },
             },
         },
+        {
+            "type": "function",
+            "function": {
+                "name": INSTALL_R_PACKAGE_TOOL,
+                "description": (
+                    "Install one or more R packages (from CRAN, Bioconductor or "
+                    "GitHub specs like owner/repo) when the user asks to install, "
+                    "add or fix missing R packages. The installer verifies and "
+                    "retries multiple sources until the packages load."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "packages": {
+                            "type": "string",
+                            "description": (
+                                "Comma-separated R package names to install, "
+                                "e.g. 'pROC, ggplot2'."
+                            ),
+                        }
+                    },
+                    "required": ["packages"],
+                },
+            },
+        },
     ]
 
 
@@ -150,10 +176,14 @@ def build_tool_definitions(
 TOOL_SYSTEM_PROMPT = (
     "You are the planning component of a conversational scientific data-analysis "
     "agent with native tools. You have one tool per analysis skill plus "
-    "'answer_question' and 'cancel_pending_analysis'.\n"
+    "'answer_question', 'cancel_pending_analysis' and 'install_r_package'.\n"
     "Rules:\n"
     "- Call exactly ONE tool per turn when the user wants an analysis, asks a "
-    "question, or asks to cancel.\n"
+    "question, asks to cancel, or asks to install R packages.\n"
+    "- When the user asks to install/install/add R packages (e.g. '安装 R 包 "
+    "pROC', 'install ggplot2 and limma', '缺少 WGCNA 包帮我装上'), call "
+    "'install_r_package' with the requested package names instead of an "
+    "analysis skill or answer_question.\n"
     "- Distinguish pure questions about existing results from requests to run "
     "an analysis or QC. If the user asks to check/run QC or an analysis (e.g. "
     "'看看数据质量', '帮我看看数据质量怎么样', '做一下质控', '比较 A 和 B 做差异分析') "

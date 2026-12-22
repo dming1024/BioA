@@ -130,7 +130,7 @@ BioA -p my_rnaseq --confirm
 │  ╰────────────────────────────────────────────────╯                        │
 └─────────────────────────────────────────────────────────────────────────────┘
 ┌ 输入框（/ 弹出命令补全） ───────────────────────────────────────────────────┐
-│ Enter 发送 · Ctrl+J 换行 · / 命令 · Ctrl+B 侧栏（默认隐藏） · Ctrl+C 退出    │
+│ Enter 发送 · Ctrl+J 换行 · ↑↓ 历史 · / 命令 · Ctrl+B 侧栏 · Ctrl+C 复制/退出 │
 └─────────────────────────────────────────────────────────────────────────────┘
 ● 就绪                                                    demo     deepseek-flash
 ```
@@ -143,6 +143,10 @@ BioA -p my_rnaseq --confirm
   对话时间线和输入框；需要时用 `Ctrl+B` 或 `/sidebar` 展开项目面板，用 `/files`、
   `/artifacts`、`/context`、`/status` 按需查看项目信息。
 - 启动时自动加载当前项目最近 60 条历史记录；若退出时存在待确认方案，会恢复为可确认的卡片。
+- 输入框支持类似 bash 的历史回溯：`↑` / `↓` 切换此前发送过的输入（含斜杠命令），按项目持久化
+  到 `<data_dir>/input_history/`，重启后仍可用；按 `Esc` 可关闭斜杠补全菜单后继续回溯。
+- 全部可见对话内容（用户消息、Markdown 回复、方案卡片、系统面板等）均可复制：鼠标拖动选中后
+  按 `Ctrl+C` / `Ctrl+Shift+C`，或使用 `/copy` 复制整段对话历史、`/copy last` 复制最后一条回复。
 - 执行期间显示 `✻ BioA 正在思考… (秒)` 动画，界面保持可滚动。
 
 ### 3.2 待确认方案
@@ -167,6 +171,8 @@ BioA -p my_rnaseq --confirm
 | `/new <名称> [数据目录]` | 新建并切换项目 |
 | `/use <名称\|ID>` | 切换或恢复已有项目 |
 | `/projects` | 列出全部项目 |
+| `/delete <名称\|ID> [--yes] [--purge-results]` | 删除项目及其 BioA 记录（首次只显示预览，加 `--yes` 才执行；原始数据目录保留，`--purge-results` 同时删除 `BioA_results`） |
+| `/reset [名称\|ID] [--yes] [--purge-results]` | 清空项目历史/上下文/任务/产物记录（保留项目本身与数据目录；默认当前项目） |
 | `/files` | 列出当前项目发现的数据文件（角色、大小、列名） |
 | `/context` | 查看已确认的上下文记忆 |
 | `/artifacts` | 列出分析产物 |
@@ -176,6 +182,7 @@ BioA -p my_rnaseq --confirm
 | `/confirm` / `/cancel` | 确认执行 / 取消待确认方案 |
 | `/status` | 项目、模型、目录、统计与待确认状态 |
 | `/sidebar` | 展开 / 收起侧栏 |
+| `/copy [all\|last]` | 复制全部对话历史（默认）或最后一条助手回复到剪贴板 |
 | `/clear` | 清空当前屏幕显示（不删除项目历史） |
 | `/exit`（`/quit`） | 退出 |
 
@@ -185,11 +192,13 @@ BioA -p my_rnaseq --confirm
 |---|---|
 | `Enter` | 发送消息；斜杠菜单打开时补全命令 |
 | `Ctrl+J` / `Alt+Enter` | 输入框内换行 |
+| `↑` / `↓` | 回溯上一条 / 下一条历史输入（类似 bash） |
 | `Tab` | 补全斜杠命令 |
 | `Esc` | 关闭斜杠菜单 |
 | `Ctrl+B` | 展开 / 收起项目侧栏 |
 | `Ctrl+L` | 清空对话显示 |
-| `Ctrl+C` | 清空输入；输入为空时连续两次退出 |
+| `Ctrl+C` | 有选中内容时复制选中文本；无选中时清空输入；输入为空时连续两次退出 |
+| `Ctrl+Shift+C` / `Cmd+C` | 复制当前选中文本（对话区与输入框均可） |
 | `Ctrl+D` | 退出 |
 | `F1` | 帮助面板 |
 
@@ -206,6 +215,22 @@ BioA -p my_rnaseq --confirm
 ❯ 结果有哪些显著基因？
   （直接基于记忆与产物问答，不重跑分析）
 ```
+
+### 3.6 安装 R 包
+
+直接用自然语言提出即可，例如：
+
+```text
+❯ 帮我安装 R 包 pROC
+❯ 安装 ggplot2 和 limma
+❯ 缺少 WGCNA 包，帮我装上
+❯ install.packages("BiocManager")  # 也识别 install.packages(...) / BiocManager::install(...)
+```
+
+安装器会先检测已安装状态，再依次尝试多个 CRAN 镜像与 Bioconductor（以及 `owner/repo`
+形式的 GitHub 包），每次尝试后都会重新验证 `requireNamespace()`，直到安装成功；如果遇到
+明显的环境冲突（例如 R 版本不满足包要求、缺少系统编译库、R 库目录不可写）会停止重试并给出
+明确原因。若某个分析技能在执行时因缺少 R 包失败，BioA 也会自动尝试安装缺失包并重试执行。
 
 ---
 
@@ -250,7 +275,25 @@ BioA --new demo --data-root /path/to/data   # 仅创建（再输入 BioA -p demo
 BioA --list-projects
 BioA --doctor
 BioA --version
+
+# 清理项目（首次不带 --yes 只显示将清理的统计信息与路径）
+BioA --reset-project demo                 # 预览重置
+BioA --reset-project demo --yes           # 清空历史/任务/产物记录（保留项目与数据）
+BioA --reset-project --yes                # 重置最近项目
+BioA --delete-project demo                # 预览删除
+BioA --delete-project demo --yes          # 删除项目及 BioA 记录，保留原始数据与 BioA_results
+BioA --delete-project demo --yes --purge-results  # 同时删除数据目录下的 BioA_results
 ```
+
+清理语义：
+
+- `/reset` / `--reset-project`：清空该项目的对话消息、上下文记忆（保留已确认的数据目录）、
+  任务、产物、文件索引、输入历史和运行工作区；项目本身与 `data_root` 保持不变。
+- `/delete` / `--delete-project`：删除项目记录及上述 BioA 数据；正在查看的项目被删除后，
+  TUI 会自动切换到下一个项目（没有项目时重建 `default`）。
+- 两种操作都**不会删除 `data_root` 中的原始数据**；默认保留 `BioA_results/`，只有显式加上
+  `--purge-results` 才会删除该结果目录。
+- 首次执行不带 `--yes` 时只展示预览（消息/任务/产物数量、将清理的路径），不会修改任何数据。
 
 说明：
 
@@ -285,6 +328,7 @@ BioA --version
 | `BIOA_LOG_LEVEL` | `INFO` | 日志级别（写入 `<data_dir>/logs/bioa.log`，不污染 TUI） |
 | `BIOA_OUTPUT_MODE` | `project` | 结果输出位置：`project` 写入项目数据目录的 `BioA_results/`；`app` 使用安装目录 `data/workspaces/` 旧布局 |
 | `BIOA_RESULTS_DIRNAME` | `BioA_results` | 项目数据目录下的结果子目录名（仅 `output_mode=project` 生效） |
+| `BIOA_CRAN_MIRROR` | 空 | 优先尝试的 CRAN 镜像（未设置时依次使用 cloud.r-project.org、清华、中科大镜像） |
 
 LLM 未配置或调用失败时，所有编排自动降级到确定性规则模式，仍可离线完成常用流程。
 
@@ -387,7 +431,9 @@ BioA --doctor
   `intersection` 只保留所有文件共有基因或 `error` 报错。
 - 产物：`counts`（`expression_matrix.csv`）、可选 `group`（`group_table.csv`）、
   `sample_metadata.csv` 与 `import_summary.json`；非计数表达值会记入摘要，下游差异分析
-  自动建议 `expression_type=other`（limma-trend，exploratory）。
+  自动建议 `expression_type=other`（未指定方法时默认 limma-trend，exploratory）。
+  若你明确指定 edgeR/DESeq2，BioA 会尊重你的选择继续执行，不会擅自改为 limma，并在
+  提案与结果中提示“非 counts 输入可能不可靠”的风险（含负值的 log 尺度会明确报错）。
 
 ### TCGA 数据下载（`tcga_download`）
 
@@ -451,6 +497,7 @@ BioA/
 │   └── ui/
 │       ├── tui.py          # Textual 全屏应用
 │       ├── widgets.py      # 对话气泡、方案卡片、斜杠菜单、状态栏等
+│       ├── clipboard.py    # 选中文本 / 整段对话复制（OSC 52 + 系统剪贴板）
 │       ├── theme.tcss      # 主题样式
 │       ├── render.py       # Rich 渲染（欢迎页、表格、帮助、状态）
 │       └── classic.py      # 经典 REPL 与单次输出
@@ -459,6 +506,7 @@ BioA/
 ├── data/                   # 安装目录运行时数据（gitignored）
 │   ├── bioa.db             # 项目、消息、上下文、任务、产物、血缘
 │   ├── logs/bioa.log       # 轮转日志（5 × 10MB）
+│   ├── input_history/      # 各项目的输入框历史（↑/↓ 回溯）
 │   └── workspaces/<project_id>/
 │       ├── normalized/           # 输入适配后的规范化副本
 │       └── _runs/<run_id>/       # 每次运行的不可变归档
@@ -499,7 +547,9 @@ cd /root/r_agent/BioA
 - 服务层持续分析全流程（质控 → DE → 富集 → 问答 → 修改参数重跑）；
 - CLI 单次 / JSON / 管道经典模式 / 位置目录绑定 / doctor；
 - TUI Pilot 无头测试：斜杠补全、帮助、侧栏、方案取消与确认、R 执行、重启恢复、
-  历史重建、项目切换、附件与未知命令。
+  历史重建、项目切换、附件与未知命令、↑/↓ 输入历史与持久化、选中/整段对话复制；
+- R 包安装：自然语言/LLM 工具/规则意图识别、CRAN 多镜像与 Bioconductor 回退验证、
+  环境冲突早停、缺失包自动安装重试。
 
 调试 TUI 推荐使用 Textual Pilot 无头测试（见 `tests/test_tui.py`），或直接启动 `BioA`
 后用 `Ctrl+L` 清屏、`F1` 查看帮助。国内网络安装依赖时可指定镜像：
@@ -515,7 +565,8 @@ UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple ./install.sh
 - **核心统计仅来自技能库**：LLM 只做规划、参数抽取与结果解读；规则模式下完全离线可用。
 - **`geo_download` 需要访问 NCBI GEO HTTPS**：下载耗时取决于网络与文件大小；默认不下载
   `*_RAW.tar`；不提供断点续传，单文件受 `max_file_mb` 限制。
-- **当前宿主缺少 DESeq2**：`method=auto` 自动使用 edgeR；显式 `deseq2` 会执行失败并给出日志路径。
+- **R 包自动安装依赖网络与编译环境**：安装失败时会尝试多个 CRAN 镜像与 Bioconductor；
+  若与当前 R 版本或系统库存在不可调和冲突，会停止重试并明确报告原因。
 - **仍是单步提案执行**：一次确认执行一个技能；多步串联通过对话继承上游产物完成，尚无 DAG
   自动编排。
 - **运行中的 R 任务不可从 TUI 中断**：`Ctrl+C` 在分析执行期间只提示等待，不会终止 R 子进程；

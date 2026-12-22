@@ -8,11 +8,12 @@ import pytest
 from rich.console import Console
 
 from bioa.core.config import Settings
-from bioa.services import init_runtime, project_view, resolve_project
+from bioa.services import create_project, init_runtime, list_projects, project_view, resolve_project
 from bioa.ui.tui import BioAApp
 from bioa.ui.widgets import (
     AssistantMessage,
     ProposalCard,
+    SystemMessage,
     ThinkingIndicator,
     UserMessage,
     WelcomeBanner,
@@ -122,7 +123,7 @@ async def test_tui_welcome_slash_autocomplete_help_and_sidebar(tmp_path):
         app.composer.load_text("/")
         await pilot.pause(0.1)
         assert app.slash_menu.display is True
-        assert len(app._slash_ids) == 16
+        assert len(app._slash_ids) == 19
         await pilot.press("down", "down")
         await pilot.pause(0.05)
         assert app._slash_index == 2
@@ -270,3 +271,222 @@ async def test_tui_new_use_files_attach_and_unknown_command(tmp_path):
         await _submit(app, pilot, "/projects")
         sys_msgs = [c for c in app.conversation.children if c.__class__.__name__ == "SystemMessage"]
         assert "lab1" in _plain(sys_msgs[-1].content)
+
+
+@pytest.mark.asyncio
+async def test_tui_input_history_up_down_and_persistence(tmp_path):
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = resolve_project("history_demo")
+
+    app = BioAApp(settings=settings, project=project)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await _submit(app, pilot, "/help")
+        await _submit(app, pilot, "/status")
+        app.composer.focus()
+        app.composer.load_text("半截输入")
+        await pilot.pause(0.05)
+
+        await pilot.press("up")
+        await pilot.pause(0.05)
+        assert app.composer.text == "/status"
+        await pilot.press("up")
+        await pilot.pause(0.05)
+        assert app.composer.text == "/help"
+        await pilot.press("down")
+        await pilot.pause(0.05)
+        assert app.composer.text == "/status"
+        await pilot.press("down")
+        await pilot.pause(0.05)
+        assert app.composer.text == "半截输入"
+
+        # Editing a recalled entry resets navigation; Up starts from the end.
+        await pilot.press("up")
+        await pilot.pause(0.05)
+        await pilot.press("x")
+        await pilot.pause(0.05)
+        assert app.composer.text == "/statusx"
+        assert app._history_index is None
+        await pilot.press("up")
+        await pilot.pause(0.05)
+        assert app.composer.text == "/status"
+
+    # History persists across app restarts for the same project.
+    app2 = BioAApp(settings=settings, project=project)
+    async with app2.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app2.composer.focus()
+        await pilot.press("up")
+        await pilot.pause(0.05)
+        assert app2.composer.text == "/status"
+        await pilot.press("up")
+        await pilot.pause(0.05)
+        assert app2.composer.text == "/help"
+
+
+@pytest.mark.asyncio
+async def test_tui_copy_selection_and_slash_copy(tmp_path):
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = resolve_project("copy_demo")
+
+    app = BioAApp(settings=settings, project=project)
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        await _submit(app, pilot, "/help")
+        await app.conversation.mount(UserMessage("请复制我 hello-copy"))
+        await app.conversation.mount(
+            AssistantMessage(
+                "这是助手回复 assistant-copy",
+                kind="result",
+                artifacts=[
+                    {
+                        "kind": "report",
+                        "artifact": "demo_report",
+                        "path": "/tmp/demo_report.csv",
+                        "size_bytes": 10,
+                    }
+                ],
+                meta={"skill": "demo", "state": "completed"},
+            )
+        )
+        await app.conversation.mount(
+            ProposalCard(
+                {
+                    "skill": "demo",
+                    "inputs": {"counts": "/tmp/counts.csv"},
+                    "params": {"method": "edger"},
+                },
+                active=False,
+                task_id="abc12345",
+            )
+        )
+        await pilot.pause(0.15)
+
+        transcript = app.conversation.transcript_text()
+        for needle in (
+            "请复制我 hello-copy",
+            "assistant-copy",
+            "demo_report",
+            "待确认分析方案",
+            "counts",
+            "斜杠命令",
+        ):
+            assert needle in transcript
+
+        # Mouse/select-all selection + Ctrl+C copies selected text.
+        app.conversation.text_select_all()
+        await pilot.pause(0.05)
+        await pilot.press("ctrl+c")
+        await pilot.pause(0.05)
+        assert "请复制我 hello-copy" in app.clipboard
+        assert "assistant-copy" in app.clipboard
+        assert "待确认分析方案" in app.clipboard
+        assert "斜杠命令" in app.clipboard
+        assert not app.screen.selections
+
+        # Composer selection + Ctrl+C copies instead of clearing the input.
+        app.composer.focus()
+        app.composer.load_text("composer-copy")
+        app.composer.select_all()
+        await pilot.pause(0.05)
+        await pilot.press("ctrl+c")
+        await pilot.pause(0.05)
+        assert app.clipboard == "composer-copy"
+        assert app.composer.text == "composer-copy"
+
+        # With no selection, Ctrl+C still clears the composer.
+        await pilot.press("ctrl+c")
+        await pilot.pause(0.05)
+        assert app.composer.text == ""
+
+        # /copy copies the whole visible conversation history.
+        await _submit(app, pilot, "/copy")
+        assert "请复制我 hello-copy" in app.clipboard
+        assert "assistant-copy" in app.clipboard
+        assert "待确认分析方案" in app.clipboard
+        assert any(
+            isinstance(child, SystemMessage)
+            and "已复制对话历史到剪贴板" in _plain(child.content)
+            for child in app.conversation.children
+        )
+
+        # /copy last copies only the latest assistant reply.
+        await _submit(app, pilot, "/copy last")
+        assert "assistant-copy" in app.clipboard
+        assert "请复制我 hello-copy" not in app.clipboard
+
+
+@pytest.mark.asyncio
+async def test_tui_reset_and_delete_project_commands(tmp_path):
+    from bioa.db import base as db_base
+    from bioa.db.models import ProjectMessage
+
+    data_dir = tmp_path / "inputs"
+    _write_fixtures(data_dir)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    doomed = create_project("doomed", str(data_dir))
+    other = create_project("other", str(data_dir))
+    with db_base.SessionLocal() as db:
+        db.add(
+            ProjectMessage(
+                project_id=doomed.id,
+                role="user",
+                message_type="text",
+                content="历史消息应该被清理",
+            )
+        )
+        db.commit()
+
+    app = BioAApp(settings=settings, project=doomed)
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        assert any(isinstance(c, UserMessage) for c in app.conversation.children)
+
+        # /reset requires --yes and shows a preview first.
+        await _submit(app, pilot, "/reset")
+        sys_msgs = [
+            c for c in app.conversation.children if c.__class__.__name__ == "SystemMessage"
+        ]
+        assert any("重置项目确认" in _plain(m.content) for m in sys_msgs)
+        assert any(m.role == "user" for m in history_entries(doomed.id))
+        assert app.project["name"] == "doomed"
+
+        # /reset --yes clears history/tasks/records but keeps the project.
+        await _submit(app, pilot, "/reset --yes")
+        assert app.project["name"] == "doomed"
+        assert not any(m.role == "user" for m in history_entries(doomed.id))
+        assert any(
+            c.__class__.__name__ == "SystemMessage"
+            and "已重置项目" in _plain(c.content)
+            for c in app.conversation.children
+        )
+        assert not any(isinstance(c, UserMessage) for c in app.conversation.children)
+        assert app._input_history == []
+
+        # /delete without --yes only previews.
+        await _submit(app, pilot, "/delete doomed")
+        assert {p.name for p in list_projects()} == {"doomed", "other"}
+        sys_msgs = [
+            c for c in app.conversation.children if c.__class__.__name__ == "SystemMessage"
+        ]
+        assert any("删除项目确认" in _plain(m.content) for m in sys_msgs)
+
+        # /delete --yes removes the current project and switches to the remaining one.
+        await _submit(app, pilot, "/delete doomed --yes")
+        assert app.project["name"] == "other"
+        assert {p.name for p in list_projects()} == {"other"}
+        assert any(
+            c.__class__.__name__ == "SystemMessage"
+            and "已删除项目" in _plain(c.content)
+            for c in app.conversation.children
+        )
+        assert str(other.id) == str(app.project["id"])
+
+
+def history_entries(project_id: str):
+    from bioa.services import history
+
+    return history(project_id, limit=None)
