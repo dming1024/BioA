@@ -265,3 +265,105 @@
 - `bioa/cli.py --doctor`：新增“分析环境”检查行（backend/manager/env_root/profiles）。
 - 新增 `tests/test_env_manager.py`（10 项）覆盖 profile 解析、legacy 回退、已有环境复用、
   懒创建、缺包补装、失败原因、聊天提案警告与确认后创建、doctor 展示。
+
+## 11. BioA v1.0 路线图 Phase 0–7 与对话主流程集成（2026-12-22）
+
+依据：`reviewer_bioA_roadmap_1222.md`。
+
+### 11.1 Phase 0：审计与规范基线
+
+- 新增 `docs/AUDIT_REPORT.md`、`CURRENT_ARCHITECTURE.md`、`MODULE_DEPENDENCY_MAP.md`、
+  `EXISTING_FEATURES.md`、`REFACTORING_GAP_ANALYSIS.md`、`TEST_BASELINE.md`。
+- 新增规范文档：`docs/ARCHITECTURE.md`、`DATA_STANDARD.md`、`SKILL_SPECIFICATION.md`、
+  `DEVELOPMENT_BACKLOG.md`。
+- 基线测试：344 passed / 7 failed（DESeq2 离散度拟合退化，Phase 3 已修复）。
+
+### 11.2 Phase 1：数据标准化与适配引擎（`bioa/data/`）
+
+- `profiles.py`：8 个标准 Data Profile（counts_matrix / expression_matrix /
+  sample_metadata / de_result / gene_list / survival_data / clinical_table /
+  enrichment_result）+ 兼容旧 profile 别名。
+- `dataset_spec.py`：`DatasetSpec` + 字段认知状态（user_provided / system_inferred /
+  user_confirmed / undetermined）、关键字段确认门控。
+- `table_io.py`：CSV / TSV / TXT(.gz) / XLSX（stdlib XML 解析，无新增依赖）。
+- `profiler.py`：确定性数据画像（方向、样本列、基因 ID 类型、缺失/重复、表达尺度证据）。
+- `adapter.py`：`inspect/propose/transform/validate/materialize`，只读原文件，输出
+  `*.adaptation.json` 操作记录；禁止静默改变表达尺度或分组。
+- `validator.py`、`interview.py`（DataInterviewer：分组、尺度、方法兼容性）。
+- `bioa/agent/dataset_flow.py` + `project_chat.py`：DataInterviewer 全量接入对话主流程——
+  提案前构建并持久化 DatasetSpec（`workspaces/<project>/datasets/<dataset_id>.json`），
+  尺度歧义/方法兼容性问题进入 pending 访谈状态，下一轮自动解析回答、写回任务参数并
+  恢复提案；提案文本与 payload 展示 `dataset_spec` 摘要。
+
+### 11.3 Phase 2：技能契约与执行引擎
+
+- `skills/contract.py`：新增可选 `preconditions`、`scientific_constraints`、`tier`、`species`。
+- 新增 `bioa/skills/base.py`（BaseSkill / SkillResult / SkillContext / DeclarativeSkill /
+  科学约束与前置条件检查）与 `bioa/skills/executor.py`（SkillExecutor 生命周期状态机）。
+- 27 个内置技能全部通过新契约校验。
+
+### 11.4 Phase 3：Scientific QC、Benchmark 与可靠性修复
+
+- 新增 `bioa/validation/`：Pre/Post-analysis QC（BLOCKER/WARNING/INFO 分级）。
+- 新增 `bioa/benchmark/` 与 `benchmarks/differential_expression/` 8 个标准案例
+  （standard_counts / low_sample_size / missing_values / duplicate_genes / non_counts /
+  batch_confounded / paired_design / invalid_metadata）及 8 项指标。
+- CLI：`BioA --benchmark [CASE ...] [--benchmark-run-skills] [--benchmark-out FILE]`、
+  `BioA --inspect-data FILE ...`。
+- 修复 `skills/differential_expression/lib/analysis.R` DESeq2 离散度拟合退化：按官方建议
+  回退 gene-wise dispersion（`estimateDispersionsGeneEst` / `dispGeneEst`）继续
+  `nbinomWaldTest`，结果 warnings 记录该回退；基线 7 个失败测试全部转绿。
+
+### 11.5 Phase 4：AnalysisResult 与 Artifact 管理（`bioa/results/`）
+
+- `models.py`：`AnalysisResult`、`ArtifactRecord`、`ArtifactType`。
+- `artifact_store.py`：结果索引、按 Result ID 读取、lineage、缩略校验。
+- `provenance.py`：统一 provenance（输入/输出哈希、技能版本、软件环境、LLM、适配记录、
+  上游 Result ID 等）。
+- `execution/service.py`：每次执行额外写入 `dataset_spec.json`、保存 AnalysisResult 到
+  ArtifactStore、ProvenanceRecord 增加 `result_id`/`dataset_id`；project_chat 记录
+  `latest_result_id:<skill>`。
+
+### 11.6 Phase 5：Presentation & Visualization Engine（`bioa/presentation/`）
+
+- `style.py`：StyleSpec + 10 主题预设 + 12 配色；`svg.py`：stdlib SVG 原语。
+- `renderer_registry.py` + 10 个零依赖 SVG Renderer（volcano / heatmap / ma_plot / pca /
+  boxplot / survival_plot / roc_plot / enrichment_plot / gsea_plot / network_plot）。
+- `figure_manager.py`：样式重渲染不重跑统计、多 Panel 组合与 A/B/C 标注。
+- `result_interpreter.py`（只引用结果既有数字）、`report_builder.py`
+  （Markdown/HTML，10 个标准章节，图片内嵌/引用）。
+
+### 11.7 Phase 6：编排与用户体验（`bioa/core/`）
+
+- `errors.py`：11 类统一错误 + retry policy；`schemas.py`：TaskIntent / AnalysisPlan；
+  `state.py`：TaskState 状态机；`clarification.py`：ClarificationManager；
+  `context.py`：五层 ContextManager 与指代消解；`plan_card.py`：Analysis Plan Card
+  （已接入提案展示）；`orchestrator.py`：流水线阶段与 LLM intent 校验。
+
+### 11.8 Phase 7：Workflow Engine 与对话集成（`bioa/core/workflow.py`）
+
+- `WorkflowPlan` / `WorkflowStep` / `WorkflowEngine`：DAG 校验、依赖顺序执行、失败传播、
+  条件跳过、异常隔离、checkpoint、断点续跑、取消与部分结果保留；`bulk_rnaseq_workflow()` 模板。
+- 对话主流程接入：识别“完整流程/工作流/workflow/pipeline”等请求 → 基于主技能提案构建
+  bulk RNA-seq 工作流（explore_data → differential_expression → enrichment_analysis /
+  gsea_prerank / visualize_de）→ Workflow Plan Card 审批 → 确认后逐步调用
+  `execute_and_record`（`@step_id:artifact` 自动衔接上游产物，逐步写入 AnalysisResult/
+  记忆/产物，记录 `upstream_result_ids` 与 `workflow_run` provenance）→ 失败停止下游并
+  保留已完成步骤 → 支持“继续工作流”从 checkpoint 续跑（跳过已成功步骤）与取消。
+
+### 11.9 新增测试与全量回归
+
+- 新增：`test_data_layer.py`(17)、`test_skill_engine.py`(7)、`test_scientific_qc.py`(6)、
+  `test_results_phase4.py`(2)、`test_presentation_phase5.py`(7)、
+  `test_core_orchestration.py`(7)、`test_workflow_engine.py`(7)、`test_cli_phase3.py`(3)、
+  `test_chat_integrations.py`(5)。
+- 全量回归：`.venv/bin/python -m pytest -q` → **412 passed**（约 10.5 分钟，含真实 R 执行）。
+- 提交：`10a336b feat: implement BioA v1.0 roadmap infrastructure and chat integration`
+  （已推送 `main` 与 `feat/bioa-v1-roadmap-integration`）。
+
+### 11.10 仍待后续
+
+- TaskStateMachine 尚未全量替换 `project_chat` 内部 task.state 字符串。
+- PNG/PDF/TIFF 导出依赖外部转换器；DOCX/PDF 报告后端未实现。
+- Scientific QC BLOCKER 尚未在对话提案流中强制拦截（当前写入结果验证字段）。
+- Tier-2/3 技能 benchmark 案例、CI 自动运行 pytest/benchmark、内核级沙箱为后续项。
