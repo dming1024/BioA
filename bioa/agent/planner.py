@@ -91,7 +91,8 @@ SYSTEM_PROMPT = (
     "upstream artifact satisfies that input (e.g. de_result from a previous step). "
     "Discovered files can have arbitrary names: use each file's name and column "
     "headers to map it to the right input semantically rather than relying only on "
-    "filename keywords.\n"
+    "filename keywords. If the user explicitly names a file, use exactly that "
+    "file for the matching input and do not substitute another file.\n"
     "- Mark status 'user_confirmed' only for values the user explicitly stated in "
     "this or earlier turns; use 'agent_inferred' for inferred values.\n"
     "- For questions, put the answer in 'answer' based only on memory/results/file "
@@ -144,12 +145,78 @@ def _incompatible_input_reason(
         return None
     if profile.get("status") != "blocked":
         return None
+    # Data-quality defects (missing values, duplicate samples, blank groups)
+    # belong to the chosen input file and should be reported against that exact
+    # file by input validation; they must not trigger substituting another
+    # file from the same directory.
+    tolerated = {
+        "missing_expression_values", "duplicate_gene_ids", "empty_gene_id",
+        "empty_sample_id", "empty_sample_name", "duplicate_sample_ids",
+        "blank_group_rows", "missing_sample_column", "missing_group_column",
+    }
     messages = [
         str(issue.get("message"))
         for issue in profile.get("issues") or []
         if issue.get("severity") == "block"
+        and str(issue.get("code")) not in tolerated
     ]
-    return "; ".join(messages[:2]) or "file format is incompatible"
+    return "; ".join(messages[:2]) if messages else None
+
+
+def _prefer_user_named_file(
+    contract: SkillContract,
+    key: str,
+    candidate_path: str | None,
+    content: str | None,
+    files: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Prefer a file explicitly named by the user over an LLM substitute.
+
+    When the user names an existing discovered file in the message but the
+    LLM maps the input to a different file in the same directory, resolve the
+    ambiguity deterministically if exactly one mentioned file is compatible
+    with the input slot.
+    """
+    if not candidate_path or not content or not files:
+        return None
+    chosen_name = Path(str(candidate_path)).name.lower()
+    content_low = content.lower()
+    if chosen_name in content_low:
+        return None
+    matches: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in files:
+        name = str(item.get("name") or Path(str(item.get("path", ""))).name)
+        if not name or name.lower() not in content_low:
+            continue
+        path = str(item.get("path") or "")
+        if not path or Path(path).name.lower() == chosen_name:
+            continue
+        if path in seen:
+            continue
+        spec = contract.inputs.get(key)
+        if spec is None:
+            continue
+        prof = profile_input(path, spec)
+        blocked_codes = {
+            str(issue.get("code"))
+            for issue in prof.get("issues") or []
+            if issue.get("severity") == "block"
+        }
+        # Data-quality defects (e.g. a missing expression value) still identify
+        # the right file; structural mismatches mean it belongs to another slot.
+        structural = {
+            "non_numeric_values", "no_sample_columns", "not_matrix",
+            "missing_sample_group_columns", "missing_sample_column",
+            "missing_group_column", "empty_file", "read_error", "invalid_metadata",
+        }
+        if blocked_codes & structural:
+            continue
+        seen.add(path)
+        matches.append(item)
+    if len(matches) == 1:
+        return matches[0]
+    return None
 
 
 def skill_catalog(
@@ -761,6 +828,17 @@ def _plan_with_tools(
         candidate_path = found["path"] if found is not None else (
             None if value.startswith(("latest:", "artifact:")) else value
         )
+        preferred = _prefer_user_named_file(
+            contract, key, candidate_path, content, files
+        )
+        if preferred is not None:
+            found = preferred
+            candidate_path = preferred["path"]
+            token = preferred["name"]
+            value = preferred.get("rel_path") or preferred["name"]
+            notes.append(
+                f"preferred user-named file {preferred['name']!r} for input {key!r}"
+            )
         if candidate_path:
             reason = _incompatible_input_reason(contract, key, candidate_path)
             if reason:

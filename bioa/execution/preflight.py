@@ -870,19 +870,9 @@ def profile_sample_group_table(
         ]
         if blank_rows:
             issues.append(_issue(
-                "blank_group_rows", "adapt",
-                f"有 {len(blank_rows)} 行缺少 sample 或 group 值，可自动丢弃。",
+                "blank_group_rows", "block",
+                f"有 {len(blank_rows)} 行缺少 sample 或 group 值，请修复样本或分组信息后再分析。",
             ))
-            # Applied after renaming columns to sample/group.
-            plan.append({
-                "op": "filter_rows",
-                "params": {"column": "sample", "allowed": sorted({s for s in sample_values if s})},
-            })
-            # filter_rows only filters sample; drop rows with empty group separately.
-            plan.append({
-                "op": "drop_blank_rows",
-                "params": {"column": "group"},
-            })
         dup_samples = [
             s for s, c in Counter(s for s in sample_values if s).items() if c > 1
         ]
@@ -933,15 +923,9 @@ def profile_sample_group_table(
         group_values = [(r[1].strip() if len(r) > 1 else "") for r in rows]
         if any(not s or not g for s, g in zip(sample_values, group_values)):
             issues.append(_issue(
-                "blank_group_rows", "adapt",
-                "存在缺少 sample 或 group 值的行，可自动丢弃。",
+                "blank_group_rows", "block",
+                "存在缺少 sample 或 group 值的行，请修复样本或分组信息后再分析。",
             ))
-            plan.append({
-                "op": "drop_blank_rows", "params": {"column": "sample"},
-            })
-            plan.append({
-                "op": "drop_blank_rows", "params": {"column": "group"},
-            })
         dup_samples = [
             s for s, c in Counter(s for s in sample_values if s).items() if c > 1
         ]
@@ -1740,6 +1724,29 @@ def _llm_propose_plan(
     return None
 
 
+_DATA_QUALITY_BLOCK_CODES = {
+    "missing_expression_values",
+    "duplicate_sample_ids",
+    "blank_group_rows",
+    "empty_gene_id",
+    "empty_sample_id",
+    "empty_sample_name",
+    "ambiguous_sample_ids",
+    "no_matching_samples",
+}
+
+
+def _has_data_quality_block(report: dict[str, Any]) -> bool:
+    for item in (report.get("inputs") or {}).values():
+        for issue in item.get("issues") or []:
+            if (
+                issue.get("severity") == "block"
+                and str(issue.get("code")) in _DATA_QUALITY_BLOCK_CODES
+            ):
+                return True
+    return False
+
+
 def prepare_input_adaptation(
     contract: SkillContract,
     inputs: dict[str, str | Path],
@@ -1766,7 +1773,12 @@ def prepare_input_adaptation(
     if report["status"] == "blocked":
         original_report = report
         original_question = report["question"]
-        llm_plan = _llm_propose_plan(contract, inputs, report, provider)
+        # Missing values, duplicate samples and blank groups are scientific /
+        # data-integrity defects that require a user decision; never let an
+        # automatic adaptation plan mask them by dropping affected rows/columns.
+        llm_plan = None if _has_data_quality_block(report) else _llm_propose_plan(
+            contract, inputs, report, provider
+        )
         if llm_plan:
             try:
                 llm_records = execute_adaptation(llm_plan, inputs, out_dir)

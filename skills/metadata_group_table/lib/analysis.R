@@ -249,11 +249,30 @@ run_metadata_group_table <- function(inputs, params, output_dir) {
   group_values <- .rda_trim(group_values)
   keep <- valid_sample & !is.na(group_values) & nzchar(group_values)
   if (!all(keep)) {
+    if (length(counts_cols)) {
+      bad_idx <- which(!keep)
+      examples <- paste(utils::head(raw_sample[bad_idx], 5L), collapse = ", ")
+      stop(sprintf(
+        paste0("metadata contains %d row(s) with an empty sample id or empty group value ",
+               "(e.g. %s); repair the metadata before aligning with the expression matrix"),
+        sum(!keep), examples
+      ))
+    }
     warnings <- c(warnings, sprintf("dropped %d row(s) with empty sample or group value", sum(!keep)))
   }
   samples <- raw_sample[keep]
   groups <- group_values[keep]
   if (!length(samples)) stop("no rows with both sample id and group value")
+  if (length(counts_cols)) {
+    dup_raw <- unique(.rda_norm(samples)[duplicated(.rda_norm(samples))])
+    if (length(dup_raw)) {
+      dup_examples <- unique(samples[.rda_norm(samples) %in% dup_raw])
+      stop(sprintf(
+        "metadata contains duplicate sample id(s): %s; each sample must have exactly one group",
+        paste(utils::head(dup_examples, 5L), collapse = ", ")
+      ))
+    }
+  }
 
   alignment <- list(
     counts_provided = length(counts_cols) > 0L,
@@ -299,10 +318,20 @@ run_metadata_group_table <- function(inputs, params, output_dir) {
       ))
     }
     unmatched <- samples[!matched]
+    matched_counts <- unique(canonical[matched])
+    missing_in_meta <- counts_cols[!(counts_cols %in% matched_counts)]
     if (length(unmatched)) {
-      warnings <- c(warnings, sprintf(
-        "%d metadata sample(s) had no match in expression columns and were omitted: %s",
-        length(unmatched), paste(head(unmatched, 5L), collapse = ", ")
+      stop(sprintf(
+        paste0("metadata contains %d sample(s) not present in the expression matrix: %s; ",
+               "repair the sample IDs before running analysis"),
+        length(unmatched), paste(utils::head(unmatched, 5L), collapse = ", ")
+      ))
+    }
+    if (length(missing_in_meta)) {
+      stop(sprintf(
+        paste0("expression matrix contains %d sample(s) missing from the metadata: %s; ",
+               "repair the metadata before running analysis"),
+        length(missing_in_meta), paste(utils::head(missing_in_meta, 5L), collapse = ", ")
       ))
     }
     samples <- canonical[matched]

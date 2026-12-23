@@ -210,12 +210,21 @@ def run_input_qc(
                     report.add("duplicate_samples", "BLOCKER", f"{key} 存在重复样本 ID：{sorted(dupes)[:5]}", field=key)
             if group_col:
                 gi = header.index(group_col)
+                empty_groups: list[str] = []
                 for r in rows:
                     if gi >= len(r):
                         continue
                     g = r[gi].strip()
                     sid = r[header.index(sample_col)].strip() if sample_col else str(len(meta_groups.get(g, [])))
+                    if not g or g.lower() in _NA:
+                        empty_groups.append(sid or "<unknown>")
                     meta_groups.setdefault(g or "NA", []).append(sid)
+                if empty_groups:
+                    report.add(
+                        "empty_group_values", "BLOCKER",
+                        f"{key} 有 {len(empty_groups)} 个样本缺少分组值（示例：{empty_groups[:5]}）",
+                        field=key, samples=empty_groups[:20],
+                    )
             if batch_col:
                 bi = header.index(batch_col)
                 si = header.index(sample_col) if sample_col else None
@@ -253,9 +262,13 @@ def run_input_qc(
             )
         elif overlap != cset or overlap != mset:
             report.add(
-                "sample_name_partial_mismatch", "WARNING",
+                "sample_name_partial_mismatch",
+                "BLOCKER" if confirmatory else "WARNING",
                 f"表达矩阵与分组表样本不完全一致：共有 {len(overlap)}，"
-                f"仅矩阵 {len(cset - mset)}，仅分组表 {len(mset - cset)}",
+                f"仅矩阵 {len(cset - mset)}，仅分组表 {len(mset - cset)}；"
+                "请修复样本 ID 或元数据后再分析",
+                only_in_counts=sorted(cset - mset)[:20],
+                only_in_metadata=sorted(mset - cset)[:20],
             )
 
     # Group design checks
