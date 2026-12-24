@@ -190,6 +190,11 @@ environment:
 dependencies:
   r_packages: [survival, ggplot2, jsonlite]
 
+
+preconditions:
+  min_rows: 2
+scientific_constraints:
+  - "Follow-up time and event-status columns must be non-empty; event status is binary (1=event, 0=censored)."
 ---
 
 # survival_analysis

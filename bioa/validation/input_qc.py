@@ -82,6 +82,7 @@ def run_input_qc(
     expression_scale: str | None = None,
     design: dict[str, Any] | None = None,
     confirmatory: bool = True,
+    skill_name: str | None = None,
 ) -> QCReport:
     """Run deterministic pre-analysis QC over declared skill inputs."""
     report = QCReport(stage="pre_analysis")
@@ -89,8 +90,11 @@ def run_input_qc(
     target_profiles = dict(target_profiles or {})
     method = str(params.get("method") or "auto").lower()
     scale = (expression_scale or params.get("expression_type") or "").lower() or None
+    inference_type = str(params.get("inference_type") or "").lower()
+    exploratory_override = inference_type == "exploratory"
 
     profiles: dict[str, ProfileResult] = {}
+    metadata_path: Path | None = None
     counts_samples: list[str] = []
     meta_samples: list[str] = []
     meta_groups: dict[str, list[str]] = {}
@@ -122,6 +126,10 @@ def run_input_qc(
             continue
         if profile_def.kind == "text":
             continue
+        if path.is_dir() and profile_def.name == "expression_source":
+            # Directory-of-files expression sources are validated by preflight
+            # (file discovery) rather than single-table profiling.
+            continue
         prof = _profile_safe(path, sample_hints=counts_samples or None)
         if prof is None:
             report.add("unreadable_table", "BLOCKER", f"无法解析表格 {key}（{path.name}）", field=key)
@@ -136,13 +144,68 @@ def run_input_qc(
                 f"{key} 存在 {prof.missing_cells} 个缺失值（约 {prof.missing_ratio:.1%}）",
                 field=key, missing_cells=prof.missing_cells, ratio=prof.missing_ratio,
             )
-        # Duplicate feature ids
+        # Duplicate feature ids: strict BLOCKER by default; explicit annotated
+        # aggregation policy (sum/mean + reliable gene_annotation) may downgrade.
         if prof.duplicate_feature_ids > 0:
-            report.add(
-                "duplicate_genes", "WARNING",
-                f"{key} 存在 {prof.duplicate_feature_ids} 个重复特征 ID，需聚合处理",
-                field=key, count=prof.duplicate_feature_ids,
-            )
+            dup_policy = str(params.get("duplicate_gene_policy") or "error").strip().lower()
+            skill_explicit = False
+            if skill_name in {"geo_series_matrix_extract", "expression_import"}:
+                if "duplicate_gene_policy" not in params:
+                    # GEO extraction keeps an explicit skill-level auditable
+                    # aggregation default; expression_import defaults to error.
+                    dup_policy = "sum" if skill_name == "geo_series_matrix_extract" else "error"
+                if dup_policy in {"sum", "mean", "first", "max"}:
+                    skill_explicit = True
+            authorized = False
+            auth_detail: dict[str, Any] = {}
+            if dup_policy in ("sum", "mean"):
+                ann_path = inputs.get("gene_annotation")
+                if ann_path and Path(str(ann_path)).is_file():
+                    try:
+                        from bioa.execution.preflight import _validate_duplicate_annotation
+                        from bioa.execution.adapters import read_table
+                        hdr, trows = read_table(path)
+                        if getattr(prof, "orientation", "") == "samples_x_features":
+                            ids = [str(h).strip() for h in hdr[1:]]
+                        else:
+                            ids = [str(r[0]).strip() for r in trows if r]
+                        _na = {"", "na", "nan", "null", "none"}
+                        valid_ids = [x for x in ids if x.strip() and x.strip().lower() not in _na]
+                        dup_ids = sorted({x for x in valid_ids if sum(1 for y in valid_ids if y == x) > 1})
+                        ok, reason, det = _validate_duplicate_annotation(ann_path, dup_ids)
+                        authorized = ok
+                        auth_detail = det
+                        if not ok:
+                            auth_detail = {"annotation_error": reason}
+                    except Exception as exc:
+                        auth_detail = {"annotation_error": str(exc)}
+            if skill_explicit:
+                report.add(
+                    "duplicate_genes", "WARNING",
+                    f"{key} 存在 {prof.duplicate_feature_ids} 个重复特征 ID；将按技能 {skill_name} 的显式配置 "
+                    f"duplicate_gene_policy={dup_policy} 在技能内部聚合，并记录于输出 summary（可审计；非全局默认）",
+                    field=key, count=prof.duplicate_feature_ids,
+                    duplicate_gene_policy=dup_policy, **auth_detail,
+                )
+            elif authorized:
+                report.add(
+                    "duplicate_genes", "WARNING",
+                    f"{key} 存在 {prof.duplicate_feature_ids} 个重复特征 ID；已显式启用 "
+                    f"duplicate_gene_policy={dup_policy} 且 gene_annotation 校验通过（仅聚合重复 gene_id；"
+                    "相同 gene_symbol 不同 gene_id 保持独立）",
+                    field=key, count=prof.duplicate_feature_ids,
+                    duplicate_gene_policy=dup_policy, **auth_detail,
+                )
+            else:
+                detail = f"；显式聚合校验未通过：{auth_detail.get('annotation_error')}" if auth_detail.get("annotation_error") else ""
+                report.add(
+                    "duplicate_genes", "BLOCKER",
+                    f"{key} 存在 {prof.duplicate_feature_ids} 个重复特征 ID；默认严格阻断，不得自动求和/平均聚合。"
+                    "仅当提供可靠 gene_annotation（gene_id, feature_id, start, end）确认同一 gene 且 feature 互不重叠，"
+                    "并显式设置 duplicate_gene_policy=sum|mean 时才允许聚合；相同 gene_symbol 不同 gene_id 保留独立记录"
+                    + detail,
+                    field=key, count=prof.duplicate_feature_ids,
+                )
         # Orientation from target profile semantics
         wants_matrix = profile_def.kind == "matrix"
         if wants_matrix and prof.orientation == "samples_x_features":
@@ -168,14 +231,18 @@ def run_input_qc(
                 prof.has_negative or prof.all_integer is False
             ):
                 report.add(
-                    "non_count_for_count_method", "BLOCKER",
-                    f"方法 {method} 需要原始整数 counts，但 {key} 含负值或非整数值",
+                    "non_count_for_count_method",
+                    "WARNING" if exploratory_override else "BLOCKER",
+                    f"方法 {method} 需要原始整数 counts，但 {key} 含负值或非整数值"
+                    + ("（用户已明确选择 exploratory 覆盖）" if exploratory_override else ""),
                     field=key, method=method,
                 )
             if method in {"deseq2", "edger"} and scale in {"tpm", "fpkm", "logcpm"}:
                 report.add(
-                    "scale_method_mismatch", "BLOCKER",
-                    f"表达尺度 {scale} 与 counts 方法 {method} 不匹配",
+                    "scale_method_mismatch",
+                    "WARNING" if exploratory_override else "BLOCKER",
+                    f"表达尺度 {scale} 与 counts 方法 {method} 不匹配"
+                    + ("（用户已明确选择 exploratory 覆盖）" if exploratory_override else ""),
                     field=key,
                 )
             elif scale in {"tpm", "fpkm", "logcpm"} and method in {"auto", "limma"}:
@@ -189,6 +256,7 @@ def run_input_qc(
                 report.add("duplicate_sample_columns", "BLOCKER", f"{key} 存在重复样本列名", field=key)
 
         elif profile_def.name in {"sample_metadata", "sample_group_table"}:
+            metadata_path = path
             try:
                 header, rows, sample_col, group_col, batch_col = _read_metadata(path)
             except (TableIOError, OSError) as exc:
@@ -284,7 +352,7 @@ def run_input_qc(
             sev = "BLOCKER" if confirmatory else "WARNING"
             report.add(
                 "insufficient_replicates", sev,
-                f"以下分组缺乏生物学重复（每组至少 2 个样本）：{small}",
+                f"以下分组缺乏生物学重复：每个比较组至少需要 2 个生物学重复样本（当前：{small}）",
                 groups=small,
             )
         # Contrast check
@@ -336,5 +404,30 @@ def run_input_qc(
     # Design-level batch info
     if isinstance(design, dict) and design.get("batch_confounded"):
         report.add("batch_confounded", "BLOCKER", "实验设计中批次与分组完全混杂")
+
+    # Design-aware DE QC (paired/batch/subject/technical/contrast/estimability/low power).
+    _valid_metadata_for_design = metadata_path is not None and not any(
+        code in report.codes("BLOCKER")
+        for code in ("missing_group_column", "missing_sample_column", "invalid_metadata", "duplicate_samples")
+    )
+    if _valid_metadata_for_design and (params.get("contrast") or params.get("contrasts")):
+        try:
+            from bioa.validation.design_qc import analyze_design_from_path
+
+            design_res = analyze_design_from_path(metadata_path, params)
+            for issue in design_res.get("issues") or []:
+                report.add(
+                    str(issue.get("code") or "design_qc"),
+                    str(issue.get("severity") or "INFO"),
+                    str(issue.get("message") or ""),
+                    **dict(issue.get("details") or {}),
+                )
+            report.metrics["design"] = design_res.get("design") or {}
+            report.metrics["contrasts"] = design_res.get("contrasts") or []
+        except Exception as exc:
+            report.add(
+                "design_qc_error", "BLOCKER",
+                f"实验设计 QC 执行失败：{type(exc).__name__}: {exc}",
+            )
 
     return report

@@ -317,12 +317,12 @@ def test_answer_question_tool_is_not_overridden_by_rule_keywords(tmp_path):
 # --- P1: adaptation details shown in proposal -------------------------------
 
 
-def test_sample_drop_details_are_shown_in_proposal(tmp_path):
+def test_sample_mismatch_blocks_with_details_instead_of_silent_drop(tmp_path):
     data_dir = tmp_path / "mismatch"
     _write_counts_group(data_dir)
     group = data_dir / "group.csv"
     rows = group.read_text().splitlines()
-    rows[-1] = "S9,treated"  # drop S8 and add unknown S9
+    rows[-1] = "S9,treated"  # S8 missing from group and S9 unknown
     group.write_text("\n".join(rows) + "\n")
     settings = _settings(tmp_path)
     init_runtime(settings)
@@ -332,13 +332,12 @@ def test_sample_drop_details_are_shown_in_proposal(tmp_path):
         content="比较 treated 和 control 做差异分析",
         settings=settings,
     )
-    assert turn.state == "awaiting_execution_approval"
-    assert turn.proposal is not None
-    adaptation = turn.proposal.get("adaptation") or []
-    details = [d for rec in adaptation for d in (rec.get("details") or [])]
-    joined = "\n".join(details)
-    assert "S8" in joined and "S9" in joined
+    # Partial sample mismatch is a scientific design change: block pre-execution
+    # (never silently intersect/drop samples) and show the exact sample details.
+    assert turn.state == "interview"
+    assert turn.proposal is None
     assert "S8" in turn.assistant and "S9" in turn.assistant
+    assert "分组表" in turn.assistant or "样本" in turn.assistant
 
 
 # --- P2: defaults, contrast prompt, attach, skill validation ----------------

@@ -313,34 +313,40 @@ def test_multi_turn_visualization_style_refinement_flow(tmp_path):
     first_summary = turn.execution["summary"]
     assert first_summary["style"]["theme"] == "classic"
 
-    # Follow-up: change theme and highlight a gene; inputs/params are reused.
+    # Follow-up: change theme and highlight a gene. Presentation-only edits
+    # must re-render from the saved result WITHOUT re-running the analysis.
     turn = send_message(
         pid, content="换成 Nature 风格，把 g03 标出来", settings=settings
     )
     assert turn.skill == "visualize_de"
-    assert turn.state == "awaiting_execution_approval"
-    assert turn.proposal["params"]["style"]["theme"] == "nature"
-    assert turn.proposal["params"]["style"]["palette"] == "npg"
-    assert turn.proposal["params"]["highlight_genes"] == "g03"
-    assert turn.proposal["params"]["top_n"] == 3
-    assert "inherited" in (turn.note or "")
-
-    turn = send_message(pid, content="确认", settings=settings)
     assert turn.state == "completed", turn.assistant
+    assert turn.proposal is None
+    assert turn.execution["rerendered"] is True
+    assert turn.execution["analysis_rerun"] is False
+    assert turn.execution["run_id"] == first_run_id  # same analysis run
+    assert turn.execution["params"]["style"]["theme"] == "nature"
+    assert turn.execution["params"]["style"]["palette"] == "npg"
+    assert turn.execution["params"]["highlight_genes"] == "g03"
+    assert turn.execution["params"]["top_n"] == 3
     second_summary = turn.execution["summary"]
     assert second_summary["style"]["theme"] == "nature"
     assert second_summary["highlight_genes"] == ["g03"]
-    assert turn.execution["run_id"] != first_run_id
+    fig_paths = [a["path"] for a in turn.artifacts if a["kind"] == "figure"]
+    assert fig_paths and Path(fig_paths[0]).is_file()
+    assert Path(fig_paths[0]).suffix == ".svg"
+    assert "g03" in Path(fig_paths[0]).read_text(encoding="utf-8")
+    assert "未重新运行统计分析" in turn.assistant
 
-    # Relative font-size change keeps previous style + highlight.
+    # Relative font-size change keeps previous style + highlight, still no rerun.
     turn = send_message(pid, content="字体大一点", settings=settings)
     assert turn.skill == "visualize_de"
-    assert turn.proposal["params"]["style"]["theme"] == "nature"
-    assert turn.proposal["params"]["style"]["font_size"] == 18
-    assert turn.proposal["params"]["highlight_genes"] == "g03"
-    assert turn.proposal["params"]["top_n"] == 3
-    turn = send_message(pid, content="确认", settings=settings)
     assert turn.state == "completed", turn.assistant
+    assert turn.execution["analysis_rerun"] is False
+    assert turn.execution["run_id"] == first_run_id
+    assert turn.execution["params"]["style"]["theme"] == "nature"
+    assert turn.execution["params"]["style"]["font_size"] == 18
+    assert turn.execution["params"]["highlight_genes"] == "g03"
+    assert turn.execution["params"]["top_n"] == 3
     final_summary = turn.execution["summary"]
     assert final_summary["style"]["theme"] == "nature"
     assert final_summary["style"]["font_size"] == 18

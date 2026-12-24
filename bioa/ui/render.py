@@ -94,7 +94,8 @@ def help_renderable() -> Group:
         ("/cancel", "取消待确认的方案"),
         ("/status", "显示项目、模型与运行状态"),
         ("/sidebar", "展开 / 收起项目侧栏"),
-        ("/copy [all|last]", "复制全部对话历史或最后一条回复到剪贴板"),
+        ("/report", "生成 NSFChelp 风格的专业 HTML 分析报告（支持图表与专家解读）"),
+        ("/copy [all|last|序号]", "复制全部对话历史、最后一条回复或指定序号消息到剪贴板"),
         ("/clear", "清空当前屏幕显示（不删除项目历史）"),
         ("/exit, /quit", "退出 BioA"),
     ]
@@ -113,7 +114,8 @@ def help_renderable() -> Group:
         ("Ctrl+B", "展开 / 收起项目侧栏"),
         ("Ctrl+L", "清空对话显示"),
         ("Ctrl+C", "复制选中内容；无选中时清空输入；连续两次退出"),
-        ("Ctrl+Shift+C", "复制当前选中的文本（也可用 /copy 复制全部对话）"),
+        ("Ctrl+Shift+C / Super+C", "复制当前选中的文本（也可用 /copy 复制全部对话）"),
+        ("F2", "切换终端选择模式（鼠标拖选复制；再次按 F2 恢复 TUI 鼠标）"),
         ("Ctrl+D", "退出"),
     ]
     key_table = Table(show_header=True, box=None, padding=(0, 2), expand=True)

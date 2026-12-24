@@ -84,9 +84,9 @@ params:
       description: "How to handle genes missing from some per-sample files: fill with 0, row mean, row median, keep only genes in all files, or error."
     duplicate_gene_policy:
       type: string
-      enum: [sum, mean, max, first]
-      default: sum
-      description: "How duplicated gene IDs are aggregated: sum, mean, max, or keep first."
+      enum: [error, sum, mean, max, first]
+      default: error
+      description: "Duplicate gene ID policy. Default error (strict BLOCKER, no automatic aggregation). Explicit sum/mean/max/first requires user configuration and is recorded in summary provenance."
 outputs:
   - artifact: counts
     kind: table

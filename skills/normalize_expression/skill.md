@@ -158,6 +158,12 @@ dependencies:
   r_packages: [edgeR, ggplot2, jsonlite]
 validation:
   min_samples: 2
+
+preconditions:
+  min_rows: 2
+  min_samples: 2
+scientific_constraints:
+  - "Count-based normalization requires a raw counts input matrix (non-negative integers); normalized output is log-expression and is not raw counts for DE."
 ---
 
 # normalize_expression

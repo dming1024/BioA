@@ -34,14 +34,35 @@ inputs:
     group:
       type: file
       format: profile:sample_group_table
-      description: "Table with columns sample, group (one row per sample)."
+      description: "Table with columns sample, group (one row per sample) plus any design metadata columns (batch, subject/patient_id, technical_replicate, biological_sample_id, etc.)."
+    gene_annotation:
+      type: file
+      format: profile:generic_table
+      description: "Optional reliable gene annotation table (gene_id, feature_id, start, end). Required only when an explicit duplicate_gene_policy (sum/mean) is used to aggregate duplicate gene IDs after confirming same-gene non-overlapping features."
 params:
   required: [contrast]
   properties:
     contrast:
       type: string
       pattern: '^.+_vs_.+$'
-      description: "A_vs_B; logFC > 0 means A up relative to B. Group labels may contain spaces (case/whitespace/underscore/hyphen differences are normalized)."
+      description: "A_vs_B; logFC > 0 means A up relative to B. Group labels may contain spaces (case/whitespace/underscore/hyphen differences are normalized). First/primary contrast; when contrasts is provided, contrast must be included (or is prepended)."
+    contrasts:
+      type: array
+      default: []
+      description: "Optional list of additional/explicit A_vs_B contrasts (e.g. ['Drug_vs_Control', 'LowDose_vs_Control']). When provided, one model is fitted and each contrast is extracted separately; each contrast gets its own result ID and contrast metadata (numerator, denominator, reference_level, model_reference_level, log2fc_direction, fdr_scope='within_contrast_bh')."
+    batch_column:
+      type: string
+      default: ""
+      description: "Optional batch covariate column in group metadata (auto-detected batch/plate/run/lane/center if empty; v1 formula ~ [subject +] batch + condition; condition always last)."
+    subject_column:
+      type: string
+      default: ""
+      description: "Optional subject/patient pairing column for complete two-condition paired design (auto-detected subject/patient/donor/pair if empty; v1 formula ~ subject + [batch +] condition, fixed subject effect). Incomplete pairing/more than 2 conditions per subject is blocked."
+    duplicate_gene_policy:
+      type: string
+      enum: [error, sum, mean]
+      default: error
+      description: "Duplicate gene_id policy. Default error (strict BLOCKER; no automatic aggregation). sum/mean allowed only with a reliable gene_annotation confirming same gene and non-overlapping features; same gene_symbol with different gene_id stays separate."
     method:
       type: string
       enum: [auto, deseq2, edger, limma]
@@ -50,7 +71,7 @@ params:
       type: string
       enum: [counts, tpm, fpkm, logcpm, other]
       default: counts
-      description: "Input scale. Use counts for integer counts; logcpm for already log2-scale expression (e.g. log2-CPM or batch_correction output; no second log transform); tpm/fpkm/other for linear non-count expression. Non-counts input defaults (method=auto) to limma-trend and exploratory inference; an explicitly requested edgeR/DESeq2 method is respected with a risk warning."
+      description: "Input scale. Use counts for raw integer counts; logcpm only for explicitly supplied log2-scale expression (not batch_correction artifacts, which are rejected as DE input); tpm/fpkm/other for linear non-count expression. Non-counts input defaults (method=auto) to limma-trend and exploratory inference; an explicitly requested edgeR/DESeq2 method is respected only with explicit exploratory override."
     min_count:
       type: number
       default: 10
@@ -149,6 +170,11 @@ outputs:
   - artifact: volcano
     kind: figure
     path: outputs/volcano.png
+  - artifact: de_contrast_bundle
+    kind: other
+    path: outputs/contrasts/
+    multiple: true
+    required: false
 environment:
   profile: bioa-transcriptomics
   r_version: ">=4.3"
@@ -159,6 +185,15 @@ dependencies:
   r_optional: [DESeq2, ggrepel]
 validation:
   min_filtered_genes: 10
+
+preconditions:
+  require_valid_contrast: true
+scientific_constraints:
+  - "DE inputs must be raw counts (expression_type=counts); TPM/FPKM/logCPM or other non-count scales produce exploratory results only."
+  - "DESeq2/edgeR require raw counts; running them on non-count expression requires an explicit user-confirmed exploratory override."
+  - "Fully confounded batch/condition designs are not identifiable and must be blocked before execution."
+  - "Batch is modelled as a DE covariate and paired designs use subject blocking; batch_correction log2-CPM outputs must never be used as DE counts input."
+  - "Contrasts must be explicit A_vs_B with logFC > 0 meaning A up relative to B; multi-contrast requests use one fit with within-contrast BH FDR."
 ---
 
 # differential_expression
@@ -166,6 +201,15 @@ validation:
 Bulk RNA-seq differential expression. **Core statistics live in
 `lib/analysis.R` → `run_de(inputs, params, output_dir)` and are never
 regenerated by the LLM/executor.**
+
+## 设计范围 (v1)
+
+- 独立分组比较、完整两条件配对固定 subject 效应（`~ subject + condition`）、批次协变量（`~ batch + condition` 或 `~ subject + batch + condition`，condition 始终最后一项，所有结果使用显式 contrast）。
+- 执行前检查 design matrix rank、contrast estimability、biological replicates（technical replicates 不计入 biological n）、residual df 与低功效阈值；完全混杂/秩亏/不完整配对/technical replicates/时间序列/interaction/纵向设计必须阻断或澄清，不能降级为简单 DE。
+- 低功效阈值（v1，明确记录于结果 limitation）：比较组独立生物学重复 n=1 阻断确证性差异推断（仅允许明确标注的描述性分析/可视化）；n=2 给出 WARNING；n≥3 仅表示未触发低重复阈值，**不能**宣称统计功效充分（仍受效应量、离散度与设计影响）。残差自由度 residual_df ≤ 0 阻断；1–2 给出 WARNING。DESeq2 dispersion-fit fallback 会单独记录 `dispersion_fit`（fit type 与 reason）并单独告警，不与低功率诊断混同。
+- 多 contrast：一次模型拟合并分别提取，每个 contrast 独立结果 ID，记录 numerator/denominator/reference_level/model_reference_level/log2fc_direction；FDR 为 **within-contrast BH**（`fdr_scope=within_contrast_bh`），不做跨 contrast 合并。
+- 重复 gene_id 默认阻断；仅在有可靠 gene_annotation（gene_id, feature_id, start, end）且确认同一基因、feature 互不重叠时，可按显式 `duplicate_gene_policy=sum|mean` 聚合并记录 provenance；相同 gene_symbol 不同 gene_id 保留独立记录。
+- `removeBatchEffect` 生成的 log-expression/log2-CPM 矩阵仅用于明确标记的探索性分析/可视化，禁止作为 DE raw counts 输入（由 Artifact Metadata + Provenance 做权威语义判定）。
 
 ## 何时使用
 
@@ -202,8 +246,8 @@ regenerated by the LLM/executor.**
 
 ## 注意事项
 
-- 基因列为 `NA`/空白的行会被自动丢弃；重复基因名按行求和聚合，保证行名唯一。
-- 样本名不匹配属于数据错误，应回到澄清而不是强行执行。
+- 基因列为 `NA`/空白的行会被自动丢弃；重复 gene_id 默认严格阻断，仅可按上述显式标注聚合策略处理；不同 gene_id 的同 symbol 行保留独立记录。
+- 样本名不匹配、不完整配对、technical replicates、interaction/time-series/纵向设计属于必须阻断或澄清的情况，不能静默降级。
 - `contrast` 中的两个分组必须都出现在分组表中（空格/下划线写法等价）。
 
 ## 可视化样式与多轮调整

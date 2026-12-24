@@ -23,6 +23,7 @@ from bioa.skills.base import (
     SkillResult,
     SkillStatus,
     contract_hash,
+    preflight_blockers,
     validate_contract,
 )
 from bioa.skills.contract import SkillContract, SkillContractError
@@ -81,7 +82,7 @@ class SkillExecutor:
                 },
             )
         try:
-            skill.validate_parameters(context.params)
+            resolved_params = skill.validate_parameters(context.params)
         except SkillContractError as exc:
             transition(LifecycleStage.FAILED)
             return SkillResult(
@@ -89,6 +90,7 @@ class SkillExecutor:
                 skill_name=contract.name,
                 skill_version=contract.version,
                 errors=[str(exc)],
+                params=dict(context.params),
                 provenance={
                     "skill": contract.name,
                     "skill_version": contract.version,
@@ -96,10 +98,47 @@ class SkillExecutor:
                     "lifecycle": transitions,
                 },
             )
+        context.params = dict(resolved_params)
+        # Deterministic pre-flight gate: preconditions, scientific constraints,
+        # matrix semantics and design identifiability are evaluated BEFORE the
+        # RUNNING/R stage.  Blockers therefore prevent any R execution.
+        pre_blockers, pre_warnings = preflight_blockers(
+            contract, params=resolved_params, inputs=context.inputs
+        )
+        verdict = {
+            "blockers": list(pre_blockers),
+            "warnings": list(pre_warnings),
+            "declared_constraints": list(contract.scientific_constraints),
+            "preconditions": dict(contract.preconditions),
+        }
+        if pre_blockers:
+            transition(LifecycleStage.FAILED)
+            result = SkillResult(
+                status=SkillStatus.FAILED,
+                skill_name=contract.name,
+                skill_version=contract.version,
+                errors=list(pre_blockers),
+                warnings=list(pre_warnings),
+                params=dict(resolved_params),
+                constraint_verdict=verdict,
+                provenance={
+                    "skill": contract.name,
+                    "skill_version": contract.version,
+                    "contract_sha256": contract_hash(contract),
+                    "params": dict(resolved_params),
+                    "constraint_verdict": verdict,
+                    "scientific_constraints": list(contract.scientific_constraints),
+                    "lifecycle": transitions,
+                },
+            )
+            result.lifecycle = list(transitions)
+            return result
+
         transition(LifecycleStage.INPUT_VALIDATED)
         transition(LifecycleStage.READY)
         transition(LifecycleStage.RUNNING)
 
+        context.preflight_checked = True
         result = skill.execute(context)
 
         transition(LifecycleStage.OUTPUT_VALIDATION)
@@ -113,6 +152,24 @@ class SkillExecutor:
         result.provenance.setdefault("skill", contract.name)
         result.provenance.setdefault("skill_version", contract.version)
         result.provenance.setdefault("contract_sha256", contract_hash(contract))
+        result.lifecycle = list(transitions)
+        if not result.constraint_verdict:
+            result.constraint_verdict = verdict
+        result.provenance.setdefault("constraint_verdict", result.constraint_verdict)
+        result.provenance.setdefault(
+            "scientific_constraints", list(contract.scientific_constraints)
+        )
+        # Propagate declared/preflight warnings even if the skill did not
+        # re-check constraints (keeps warnings deterministic and complete).
+        if result.status in (SkillStatus.SUCCESS, SkillStatus.PARTIAL_SUCCESS):
+            merged = list(dict.fromkeys(list(pre_warnings) + list(result.warnings)))
+            if merged != result.warnings:
+                result.warnings = merged
+                result.constraint_verdict = {
+                    **result.constraint_verdict,
+                    "warnings": merged,
+                }
+                result.provenance["constraint_verdict"] = result.constraint_verdict
         return result
 
     def run(

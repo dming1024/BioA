@@ -128,6 +128,12 @@ environment:
 
 dependencies:
   r_packages: [ggplot2, jsonlite]
+
+preconditions:
+  min_rows: 2
+  min_samples: 2
+scientific_constraints:
+  - "Input expression matrix must be non-negative numeric and sample IDs must align with the group metadata."
 ---
 
 # explore_data

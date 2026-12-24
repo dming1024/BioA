@@ -20,12 +20,16 @@ entrypoint:
   file: lib/analysis.R
   call: run_gsea_prerank
 inputs:
-  required: [de_result]
+  required: []
   properties:
     de_result:
       type: file
       format: profile:de_result_table
-      description: "DE result table with columns gene, logFC, pvalue, padj (e.g. differential_expression artifact de_result)."
+      description: "DE result table with columns gene, logFC, pvalue, padj (e.g. differential_expression artifact de_result). Alternative to ranked_genes."
+    ranked_genes:
+      type: file
+      format: profile:ranked_gene_list
+      description: "Ranked gene list with a unique gene identifier column (gene_id/gene) and a signed rank metric column (rank_metric; positive=up, negative=down) plus optional rank (1-based ordering consistent with descending rank_metric). Alternative to de_result."
     gene_sets:
       type: file
       format: profile:gmt
@@ -34,7 +38,7 @@ params:
   properties:
     ranking_metric:
       type: string
-      enum: [signed_logp, logfc]
+      enum: [signed_logp, logfc, rank_metric]
       default: signed_logp
       description: "Gene ranking score: sign(logFC)*-log10(p) or raw logFC."
     min_gene_set_size:
@@ -122,6 +126,8 @@ outputs:
     schema:
       required_keys:
         - ranking_metric
+        - input_kind
+        - rank_direction
         - n_genes
         - n_pathways_tested
         - n_significant_pathways
@@ -137,6 +143,14 @@ environment:
 
 dependencies:
   r_packages: [ggplot2, jsonlite, fgsea, org.Hs.eg.db, GO.db, AnnotationDbi]
+
+preconditions:
+  min_rows: 2
+  require_any_input: [de_result, ranked_genes]
+scientific_constraints:
+  - "Ranked input must carry a unique gene identifier and an explicit signed ranking metric; positive ranks indicate up-regulation and negative ranks down-regulation."
+  - "Gene sets with zero overlap with the ranked genes are reported and must never be treated as enriched."
+  - "Up/down directional enrichment must run in both directions with signed rank semantics preserved."
 ---
 
 # gsea_prerank
@@ -148,12 +162,12 @@ dependencies:
 ## 何时使用
 
 - 用户明确要求 GSEA、基因集富集（预排序/方向性）、preranked GSEA。
-- 用户已有差异分析结果（`de_result` artifact 或自有 DE 表）。
+- 用户已有差异分析结果（`de_result` artifact 或自有 DE 表），或提供带符号排序指标（`rank_metric`，正=上调、负=下调）的 ranked-list（`ranked_genes`：`gene_id`/`gene` + `rank_metric` + 可选 `rank`；rank 升序必须与 rank_metric 降序一致、基因 ID 唯一）。
 - 若用户只是要“对显著基因做富集分析”，应选 `enrichment_analysis`。
 
 ## 必须澄清的问题
 
-- `de_result`：优先引用项目最新 `de_result` artifact；若为自有文件，确认路径合法。
+- `de_result` 或 `ranked_genes`：二选一。优先引用项目最新 `de_result` artifact；若为自有文件/ranked-list，确认路径合法且基因 ID 唯一、排序方向明确（rank_metric 正=上调，负=下调）。
 - `gene_sets`：用户提供 GMT 时使用；未提供则使用内置演示基因集，结果解读需明确说明。
 - `ranking_metric`：默认 `signed_logp`（`sign(logFC) * -log10(pvalue)`）；用户明确只用 logFC 时选 `logfc`。
 - `min_gene_set_size` / `max_gene_set_size`：默认 2 / 500。
@@ -162,13 +176,14 @@ dependencies:
 ## 产出
 
 - `gsea_result`：`outputs/gsea_result.csv` — `pathway, size, ES, NES, pvalue, padj, leading_edge`
-- `gsea_summary`：`outputs/gsea_summary.json`
+- `gsea_summary`：`outputs/gsea_summary.json`（含 `input_kind`、`rank_direction`、`n_positive_ranks`/`n_negative_ranks`、`zero_overlap_gene_sets`、`warnings`）
 - `gsea_plot`：`outputs/gsea_plot.png` — top 通路 NES 条形图
 
 ## 结果解读
 
 - 报告排序指标、纳入基因数、检验通路数、显著通路数与最显著通路。
-- NES > 0 表示在排序靠前（上调侧）富集，NES < 0 表示在排序靠后（下调侧）富集。
+- NES > 0 表示在排序靠前（上调侧）富集，NES < 0 表示在排序靠后（下调侧）富集；ranked-list 输入的方向语义固定为 rank_metric 正=up、负=down。
+- 与输入基因零重叠的基因集会在 summary 中列为 `zero_overlap_gene_sets` 并告警，绝不可解读为富集；若用户提供的 GMT 与输入基因完全无重叠，执行前阻断（zero-overlap gene-set mismatch）。
 - 使用内置演示基因集时必须提醒用户正式分析请提供真实 GMT 基因集。
 - 若用户提供了 pvalue 缺失的 DE 表，`signed_logp` 会回退使用 `padj` 作为排序依据。
 

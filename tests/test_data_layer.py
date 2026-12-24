@@ -260,10 +260,10 @@ def test_adapter_transposes_renames_and_dedupes(tmp_path):
         [["TP53", "100", "120", "5", "8"], ["TP53", "10", "20", "1", "2"], ["EGFR", "50", "60", "200", "210"]],
     )
     proposal2 = adapter.propose(dup, "counts_matrix")
-    assert any(op["op"] == "dedupe_first_column_sum" for op in proposal2["operations"])
-    transformed = adapter.transform(dup, proposal2)
-    assert any(row[0] == "TP53" and row[1] == "110" for row in transformed["rows"])
-    assert len({row[0] for row in transformed["rows"]}) == len(transformed["rows"])
+    # Strict duplicate policy: never auto-aggregate feature IDs by default.
+    assert not any(op["op"].startswith("dedupe") for op in proposal2["operations"])
+    assert proposal2["requires_confirmation"] is True
+    assert any("重复特征" in r for r in proposal2["confirmation_reasons"])
 
 
 def test_adapter_never_changes_expression_scale_and_requires_confirmation(tmp_path):

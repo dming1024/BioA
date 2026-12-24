@@ -18,15 +18,11 @@
       "duplicate_feature_ids_min": 1
     },
     "adapter": {
-      "requires_confirmation": false,
-      "ops_include": [
-        "dedupe_first_column_sum"
-      ]
+      "requires_confirmation": true
     },
-    "qc_warnings_include": [
+    "qc_blockers": [
       "duplicate_genes"
     ],
-    "qc_blockers": [],
     "expected_skill": "differential_expression",
     "expected_contrast": "treated_vs_control"
   }

@@ -36,6 +36,45 @@ _GROUP_ALIASES = {
     "subtype", "diseasetype", "cohort",
 }
 _CONFIRMED_STATUSES = {"user_confirmed", "file_verified", "user_provided"}
+_BATCH_ALIASES = {"batch", "plate", "run", "lane", "center", "site", "批次", "测序批次", "板"}
+_PAIRING_ALIASES = {
+    "patient_id", "patientid", "patient", "subject_id", "subjectid", "subject",
+    "donor_id", "donorid", "donor", "pair_id", "pairid", "individual_id",
+    "个体", "病人", "患者", "受试者", "配对",
+}
+_TECHNICAL_REPLICATE_ALIASES = {
+    "technical_replicate", "technicalreplicate", "technical_replicate_id",
+    "tech_replicate", "techrep", "technical_rep",
+}
+_BIOLOGICAL_UNIT_ALIASES = {
+    "biological_sample_id", "biologicalsampleid", "biological_sample",
+    "biological_unit_id", "biologicalunitid", "biosample_id",
+}
+_REPLICATE_TYPE_ALIASES = {"replicate_type", "replicatetype"}
+_TIMEPOINT_ALIASES = {
+    "timepoint", "time_point", "visit", "visit_day", "day", "week", "month",
+    "longitudinal", "time_series", "时间点", "随访时间",
+}
+
+
+def _find_named_column(header: list[str], aliases: set[str]) -> str | None:
+    norm_aliases = {_norm(a) for a in aliases}
+    for h in header:
+        if _norm(h) in norm_aliases:
+            return h
+    return None
+
+
+def _detect_scale_hint_from_matrix(path: str | Path, sample_columns: list[str] | None = None) -> str | None:
+    """Infer a non-count scale label from filename/column hints (never counts)."""
+    text = (Path(str(path)).name + " " + " ".join(sample_columns or [])).lower()
+    if "fpkm" in text:
+        return "fpkm"
+    if "tpm" in text:
+        return "tpm"
+    if "logcpm" in text or "log2cpm" in text or "log2-cpm" in text or "log_cpm" in text:
+        return "logcpm"
+    return None
 
 
 def _norm(text: str) -> str:
@@ -145,11 +184,24 @@ def parse_group_table(path: str | Path) -> dict[str, Any] | None:
         groups.setdefault(group, []).append(sample)
     if not groups:
         return None
+    batch_col = _find_named_column(header, _BATCH_ALIASES)
+    pairing_col = _find_named_column(header, _PAIRING_ALIASES)
+    technical_col = _find_named_column(header, _TECHNICAL_REPLICATE_ALIASES)
+    biological_col = _find_named_column(header, _BIOLOGICAL_UNIT_ALIASES)
+    replicate_type_col = _find_named_column(header, _REPLICATE_TYPE_ALIASES)
+    timepoint_col = _find_named_column(header, _TIMEPOINT_ALIASES)
     return {
         "samples": samples,
         "groups": groups,
         "sample_column": sample_col,
         "group_column": group_col,
+        "columns": list(header),
+        "batch_column": batch_col,
+        "pairing_column": pairing_col,
+        "technical_replicate_column": technical_col,
+        "biological_unit_column": biological_col,
+        "replicate_type_column": replicate_type_col,
+        "timepoint_column": timepoint_col,
         "source_file": str(Path(path).resolve()),
     }
 
@@ -175,6 +227,7 @@ def build_dataset_flow(
     param_sources: dict[str, str] | None = None,
     method_compatibility: str | None = None,
     design_override: dict[str, Any] | None = None,
+    adaptation_records: list[dict[str, Any]] | None = None,
     save_dir: str | Path | None = None,
     allow_questions: bool = True,
 ) -> DatasetFlowResult | None:
@@ -226,11 +279,54 @@ def build_dataset_flow(
         confirm_inferred_scale=False,
     )
     interviewer.apply_profile_result(profile_result)
+    # Refine non-count scale from filename/column hints (TPM vs FPKM vs other).
+    if profile_result.expression_scale_hint == "continuous_nonnegative":
+        scale_hint = _detect_scale_hint_from_matrix(
+            matrix_path, getattr(profile_result, "sample_columns", None)
+        )
+        if scale_hint:
+            spec.set_inferred(
+                "expression_scale", scale_hint, source="profiler",
+                evidence=f"continuous_nonnegative values with filename/column hint={scale_hint}",
+                confidence=0.5,
+            )
+        elif not spec.fields.get("expression_scale") or spec.expression_scale in (None, "counts"):
+            spec.set_inferred(
+                "expression_scale", "other", source="profiler",
+                evidence="continuous non-negative values; TPM/FPKM scale must be confirmed",
+                confidence=0.4,
+            )
+    elif profile_result.expression_scale_hint == "log_like":
+        spec.set_inferred(
+            "expression_scale", "logcpm", source="profiler",
+            evidence="negative/small-range values suggest log-transformed expression",
+            confidence=0.5,
+        )
 
     # Experimental design: a user-supplied grouping table (or a clarified
     # answer) is a data-backed fact, not an LLM guess.
+    design_meta = {}
+    if parsed_group is not None:
+        design_meta = {
+            "columns": list(parsed_group.get("columns") or []),
+            "batch_column": parsed_group.get("batch_column"),
+            "pairing_column": parsed_group.get("pairing_column"),
+            "technical_replicate_column": parsed_group.get("technical_replicate_column"),
+            "biological_unit_column": parsed_group.get("biological_unit_column"),
+            "replicate_type_column": parsed_group.get("replicate_type_column"),
+            "timepoint_column": parsed_group.get("timepoint_column"),
+            "replicate_classification": (
+                "paired" if parsed_group.get("pairing_column") else
+                ("technical_replicate_or_repeated_measure_candidate"
+                 if (parsed_group.get("technical_replicate_column") or parsed_group.get("biological_unit_column"))
+                 else "independent")
+            ),
+        }
     if isinstance(design_override, dict) and design_override.get("groups"):
-        spec.set_user_provided("experimental_design", design_override, evidence="user clarification")
+        design_value = dict(design_override)
+        for k, v in design_meta.items():
+            design_value.setdefault(k, v)
+        spec.set_user_provided("experimental_design", design_value, evidence="user clarification")
     elif parsed_group is not None:
         spec.set_user_provided(
             "experimental_design",
@@ -240,6 +336,7 @@ def build_dataset_flow(
                 "sample_column": parsed_group["sample_column"],
                 "group_column": parsed_group["group_column"],
                 "source_file": parsed_group["source_file"],
+                **design_meta,
             },
             evidence=f"parsed from {Path(str(inputs[group_key])).name}",
         )
@@ -282,6 +379,27 @@ def build_dataset_flow(
     requested_method = param_values.get("method")
     method_status = param_statuses.get("method", "")
     source_info = dict(spec.source_information or {})
+    adapter_record = None
+    for rec in adaptation_records or []:
+        if str(rec.get("input")) == str(group_key):
+            adapter_record = rec
+            break
+    if parsed_group is not None:
+        source_info["metadata_original_path"] = (
+            adapter_record.get("source") if adapter_record else parsed_group.get("source_file")
+        )
+        source_info["metadata_original_sha256"] = (
+            adapter_record.get("source_sha256") if adapter_record else None
+        )
+        source_info["metadata_normalized_path"] = (
+            adapter_record.get("output") if adapter_record else str(inputs.get(group_key))
+        )
+        source_info["metadata_original_columns"] = list(parsed_group.get("columns") or [])
+        source_info["batch_column"] = parsed_group.get("batch_column")
+        source_info["pairing_column"] = parsed_group.get("pairing_column")
+        source_info["technical_replicate_column"] = parsed_group.get("technical_replicate_column")
+        source_info["biological_unit_column"] = parsed_group.get("biological_unit_column")
+        source_info["timepoint_column"] = parsed_group.get("timepoint_column")
     source_info.update({
         "matrix_input": matrix_key,
         "matrix_profile": matrix_profile,

@@ -16,6 +16,11 @@ from bioa.presentation.renderer_registry import (
     RendererRegistry,
     default_registry,
 )
+from bioa.presentation.professional_report import (
+    ProfessionalReportBuilder,
+    build_professional_report,
+    detect_report_request,
+)
 from bioa.presentation.report_builder import ReportBuilder
 from bioa.presentation.result_interpreter import InterpretationResult, ResultInterpreter
 from bioa.presentation.style import STYLE_PRESETS, StyleSpec, resolve_style
@@ -25,7 +30,10 @@ __all__ = [
     "FigureManager",
     "FigurePanel",
     "InterpretationResult",
+    "ProfessionalReportBuilder",
     "ReportBuilder",
+    "build_professional_report",
+    "detect_report_request",
     "Renderer",
     "RendererRegistry",
     "ResultInterpreter",

@@ -501,19 +501,30 @@ def rule_extract_project(
                 key, str(path.resolve()), "user_confirmed", "rule", found["rel_path"]
             )
 
-    # --- contrast --------------------------------------------------------
-    if "contrast" in contract.params:
-        match = _CONTRAST_RE.search(text)
-        if match:
-            value = f"{match.group(1)}_vs_{match.group(2).rstrip('.')}"
-            _add_param(contract, params, notes, "contrast", value, match.group(0))
-        else:
-            cn_match = _CN_CONTRAST_RE.search(text)
-            if cn_match:
-                left = cn_match.group(1).strip()
-                right = cn_match.group(2).strip()
-                value = f"{left}_vs_{right}"
-                _add_param(contract, params, notes, "contrast", value, cn_match.group(0))
+    # --- contrast(s) -----------------------------------------------------
+    if "contrast" in contract.params or "contrasts" in contract.params:
+        found_contrasts: list[tuple[str, str]] = []
+        for m in _CONTRAST_RE.finditer(text):
+            found_contrasts.append((f"{m.group(1)}_vs_{m.group(2).rstrip('.')}", m.group(0)))
+        if not found_contrasts:
+            for m in _CN_CONTRAST_RE.finditer(text):
+                left = m.group(1).strip()
+                right = m.group(2).strip()
+                found_contrasts.append((f"{left}_vs_{right}", m.group(0)))
+        if found_contrasts:
+            first_value, first_evidence = found_contrasts[0]
+            if "contrast" in contract.params:
+                _add_param(contract, params, notes, "contrast", first_value, first_evidence)
+            if "contrasts" in contract.params:
+                values = []
+                seen_c = set()
+                for value, _ev in found_contrasts:
+                    key_c = value.strip().lower()
+                    if key_c not in seen_c:
+                        values.append(value)
+                        seen_c.add(key_c)
+                if len(values) > 1:
+                    _add_param(contract, params, notes, "contrasts", values, first_evidence)
 
     lowered = text.lower()
     if "method" in contract.params:
@@ -554,7 +565,7 @@ def rule_extract_project(
             _add_param(contract, params, notes, "sample_id_source", "title", "title alignment")
     if "duplicate_gene_policy" in contract.params:
         m = re.search(
-            r"duplicate_gene_policy\s*(?:=|为|是|：|:)\s*(sum|first)", lowered
+            r"duplicate_gene_policy\s*(?:=|为|是|：|:)\s*(sum|mean|error|first)", lowered
         )
         if m:
             _add_param(contract, params, notes, "duplicate_gene_policy", m.group(1), m.group(0))
@@ -752,6 +763,27 @@ def rule_extract_project(
                        ",".join(highlight_genes),
                        "highlight genes in user message")
 
+    # --- visualization plot type / title ---------------------------------
+    if "plot_type" in contract.params:
+        if re.search(r"火山图|volcano", lowered):
+            _add_param(contract, params, notes, "plot_type", "volcano",
+                       "volcano plot request")
+        elif re.search(r"条形图|bar\s*(?:chart|plot)?|top\s*基因图", lowered):
+            _add_param(contract, params, notes, "plot_type", "bar",
+                       "bar chart request")
+    if "title" in contract.params:
+        m = re.search(
+            r"(?:标题|title)\s*(?:改成|改为|设为|设置为|用|是|为|:|：)?\s*"
+            r"[“\"'《]?([^，。；;\n\"”'》]+)",
+            text,
+            re.IGNORECASE,
+        )
+        if m:
+            title_val = m.group(1).strip().strip("“”\"'《》")
+            if title_val:
+                _add_param(contract, params, notes, "title", title_val,
+                           m.group(0))
+
     # --- numeric params --------------------------------------------------
     for key, patterns in _NUMERIC_PATTERNS.items():
         if key not in contract.params or key in params:
@@ -768,6 +800,18 @@ def rule_extract_project(
                 continue
             _add_param(contract, params, notes, key, value, m.group(0))
             break
+
+    if (
+        contract.name == "visualize_de"
+        and "top_n" in contract.params
+        and "top_n" not in params
+        and re.search(
+            r"标签(?:少一点|少一些|少|减少)|少一点标签|减少标签|fewer\s+labels|less\s+labels",
+            lowered,
+        )
+    ):
+        _add_param(contract, params, notes, "top_n", 10,
+                   "fewer labels request")
 
     return list(inputs.values()), list(params.values()), notes
 

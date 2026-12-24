@@ -24,7 +24,7 @@ from typing import Any
 import yaml
 
 SUPPORTED_LANGUAGES = ("r", "python")
-PARAM_TYPES = ("string", "number", "integer", "boolean", "object")
+PARAM_TYPES = ("string", "number", "integer", "boolean", "object", "array")
 OUTPUT_KINDS = ("table", "figure", "report", "log", "other")
 _NA_TOKENS = {"", "na", "nan", "null", "none"}
 
@@ -568,7 +568,11 @@ def _check_type(key: str, ptype: str, value: Any) -> None:
         "integer": isinstance(value, int) and not isinstance(value, bool),
         "boolean": isinstance(value, bool),
         "object": isinstance(value, dict),
+        "array": isinstance(value, (list, tuple)) and not isinstance(value, (str, bytes)),
     }[ptype]
+    if ptype == "array" and ok:
+        if not all(isinstance(v, (str, int, float, bool)) for v in value):
+            ok = False
     if not ok:
         raise SkillContractError(f"param {key!r} expected {ptype}, got {type(value).__name__}")
 
@@ -619,13 +623,41 @@ def validate_params(contract: SkillContract, supplied: dict[str, Any]) -> dict[s
     unknown = set(supplied) - set(contract.params)
     if unknown:
         raise SkillContractError(f"unknown param(s): {sorted(unknown)}")
+    supplied = dict(supplied)
+    # Multi-contrast contracts declare scalar `contrast` as the primary and
+    # optional `contrasts` list. Allow contrasts-only callers by deriving the
+    # primary contrast from the first list entry (order preserved).
+    if "contrast" in contract.params and "contrasts" in contract.params:
+        if not str(supplied.get("contrast") or "").strip() and supplied.get("contrasts"):
+            raw_c = supplied.get("contrasts")
+            first = None
+            if isinstance(raw_c, str):
+                txt = raw_c.strip()
+                if txt.startswith("["):
+                    try:
+                        loaded = json.loads(txt)
+                        if isinstance(loaded, list) and loaded:
+                            first = str(loaded[0]).strip()
+                    except json.JSONDecodeError:
+                        first = None
+                else:
+                    parts = [x.strip() for x in re.split(r"[,;，；]+", txt) if x.strip()]
+                    if parts:
+                        first = parts[0]
+            elif isinstance(raw_c, (list, tuple)) and raw_c:
+                first = str(raw_c[0]).strip()
+            if first:
+                supplied["contrast"] = first
 
     resolved: dict[str, Any] = {}
     missing: list[str] = []
     for key, spec in contract.params.items():
         if key in supplied:
             value = supplied[key]
-            resolved[key] = normalize_param_value(spec, value)
+            if value is None and not spec.required:
+                resolved[key] = None
+            else:
+                resolved[key] = normalize_param_value(spec, value)
         elif spec.default is not None:
             resolved[key] = normalize_param_value(spec, spec.default)
         elif spec.required:

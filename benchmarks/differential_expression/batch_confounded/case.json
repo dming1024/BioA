@@ -20,7 +20,8 @@
       "requires_confirmation": false
     },
     "qc_blockers": [
-      "batch_confounded"
+      "batch_confounded",
+      "design_rank_deficient"
     ],
     "qc_warnings_include": [
       "batch_present"

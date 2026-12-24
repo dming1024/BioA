@@ -6,10 +6,12 @@ description: >-
   Remove technical batch effects from a bulk gene × sample counts matrix using
   limma::removeBatchEffect on TMM log2-CPM, with sample metadata (colData-like
   table) supplying batch and optional biological group columns to preserve.
-  Produces a corrected expression matrix, a batch-correction summary and a
-  before/after PCA figure. Use when the user asks about batch effects, batch
-  correction, plate/run/lane effects, or wants to correct a matrix before PCA,
-  clustering or heatmaps.
+  Produces a corrected log-expression (log2-CPM) matrix EXPLICITLY marked
+  matrix_semantics=log_expression_batch_adjusted / count_based_de_allowed=false,
+  a batch-correction summary and a before/after PCA figure. Use only for
+  exploratory analysis/visualization; the corrected matrix MUST NOT be used as
+  raw counts input to DESeq2/edgeR/limma-voom or differential_expression (use
+  original raw counts + complete metadata with batch as a DE model covariate).
 triggers:
   - 批次效应
   - 批次校正
@@ -159,6 +161,13 @@ dependencies:
   r_packages: [edgeR, limma, ggplot2, jsonlite]
 validation:
   min_samples: 2
+
+preconditions:
+  min_samples: 2
+  min_rows: 2
+scientific_constraints:
+  - "Output is limma::removeBatchEffect log2-CPM and is marked matrix_semantics=log_expression_batch_adjusted with count_based_de_allowed=false."
+  - "Corrected log-expression matrices are only for exploratory analysis/visualization and must never be passed as counts to differential_expression, DESeq2, edgeR or limma-voom."
 ---
 
 # batch_correction
@@ -194,7 +203,8 @@ validation:
 
 ## 注意事项
 
-- 输出为 log2-CPM 尺度的校正矩阵，仅用于可视化、聚类等探索性分析；若用户希望继续做差异分析，应提示差异表达技能需将 `expression_type` 设为 `logcpm`（不会再次 log 转换），结果仅为探索性；不要当作原始 counts 使用。
+- 输出为 log2-CPM 尺度的校正矩阵（Artifact Metadata 标记 `matrix_semantics=log_expression_batch_adjusted`、`count_based_de_allowed=false`），仅用于明确标记的探索性分析/可视化（如本技能的 PCA 图）。
+- **严禁**将校正后的 log-expression/log2-CPM 矩阵作为 DESeq2/edgeR/limma-voom 或 differential_expression 的 raw counts 输入；差异表达必须使用原始 raw counts + 完整样本 metadata，并在设计可估计时将 batch 作为模型协变量（完全混杂时阻断）。
 - 本方法假设批次与生物学分组不是完全混杂；完全混杂时结果不可用于生物学结论。
 
 ## 可视化样式与多轮调整

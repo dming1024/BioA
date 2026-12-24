@@ -180,6 +180,23 @@ _register(
     )
 )
 
+_register(
+    DataProfile(
+        name="ranked_gene_list",
+        kind="table",
+        description="Ranked gene list with unique gene identifiers and an explicit signed rank metric (positive=up, negative=down).",
+        schema={
+            "required_columns": ["gene_id", "rank_metric"],
+            "column_aliases": {
+                "gene_id": ["gene_id", "geneid", "gene", "gene_symbol", "symbol", "feature", "id"],
+                "rank_metric": ["rank_metric", "rank_score", "score", "stat", "logfc", "log2foldchange", "lfc"],
+                "rank": ["rank", "rank_order", "rank_position"],
+            },
+            "rows": {"min_rows": 2},
+        },
+    )
+)
+
 # Legacy-compatible technical profiles kept in the same registry so that
 # ``profile:<name>`` declared in existing ``skill.md`` files resolves uniformly.
 _register(

@@ -25,6 +25,7 @@ _JSON_TYPES = {
     "integer": "integer",
     "boolean": "boolean",
     "object": "object",
+    "array": "array",
 }
 
 
@@ -32,6 +33,8 @@ def _param_schema(spec) -> dict[str, Any]:
     prop: dict[str, Any] = {
         "type": _JSON_TYPES.get(spec.type, "string"),
     }
+    if spec.type == "array":
+        prop["items"] = {"type": "string"}
     if spec.description:
         prop["description"] = spec.description
     if spec.enum:

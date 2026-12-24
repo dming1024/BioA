@@ -89,9 +89,17 @@ class DataAdapter:
                         ops.append({"op": "select_columns", "params": {"columns": keep}})
                         warnings.append("剔除注释/元数据列，仅保留特征列与样本表达列")
             if result.duplicate_feature_ids > 0:
-                ops.append({"op": "dedupe_first_column_sum", "params": {}})
+                # v1 strict policy: never auto-aggregate duplicate feature IDs.
+                # Explicit auditable aggregation requires reliable gene annotation
+                # and an explicit duplicate_gene_policy (handled by preflight).
+                requires_confirmation = True
+                confirmation_reasons.append(
+                    f"检测到 {result.duplicate_feature_ids} 个重复特征 ID；默认严格阻断，"
+                    "不得自动求和/平均聚合。仅当提供可靠 gene_annotation（gene_id, feature_id, start, end）"
+                    "并显式设置 duplicate_gene_policy=sum|mean 时才能聚合；相同 gene_symbol 不同 gene_id 保留独立记录"
+                )
                 warnings.append(
-                    f"检测到 {result.duplicate_feature_ids} 个重复特征 ID，将对重复行求和聚合"
+                    f"检测到 {result.duplicate_feature_ids} 个重复特征 ID，未自动聚合"
                 )
             if result.missing_cells > 0:
                 warnings.append("表达矩阵存在缺失值，技能端将按既定规则处理或报错")

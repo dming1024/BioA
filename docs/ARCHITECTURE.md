@@ -95,3 +95,49 @@ technical_details / recovery_suggestion / retry_policy）、`classify_error()`�
 | Integration | `tests/test_execution_service.py`, `test_results_phase4.py` |
 | E2E | `tests/test_*_e2e.py`, `test_service_flow.py`, `test_tui.py` |
 | Scientific Benchmark | `bioa/benchmark/`, `benchmarks/`, `tests/test_scientific_qc.py`；`BioA --benchmark` |
+
+## Phase 5 runtime alignment (Step 3–5 implemented in developer worktree)
+
+- **Unified execution**: chat, workflow and direct service calls all execute via
+  `SkillExecutor` (`bioa/skills/executor.py`) through
+  `bioa/execution/service.py::execute_and_record`. Lifecycle stages
+  (`DISCOVERED → … → OUTPUT_VALIDATION → COMPLETED|FAILED`) and declared
+  `preconditions`/`scientific_constraints` are evaluated before `RUNNING`, so
+  blockers never start R. `SkillResult` status drives Task/AnalysisResult/
+  assistant/handoff (FAILED/INVALID_RESULT cannot complete or trigger
+  downstream).
+- **Canonical lineage**: one artifact identity (`artifact_id`, checksum, parent
+  result, run id, metadata) is shared by DB `Artifact` rows, `AnalysisResult`
+  / `ArtifactStore`, `run_manifest.json` and `ProvenanceRecord` payloads; run
+  manifests include result IDs, artifact IDs, lifecycle, constraints, QC
+  decision, plan/approval/execution IDs and matrix semantics. Replay reuses
+  archived inputs/hashes; presentation rerender preserves result/run lineage and
+  records rerender version/supersedes metadata.
+- **ConversationState / AnalysisPlan**: typed `ConversationState` and
+  `AnalysisRequest` are persisted in `project_contexts["conversation_state"]`
+  with legacy reconstruction and project isolation. Pending proposals persist a
+  draft `AnalysisPlan` snapshot/hash (`bioa/agent/plan_store.py`). Confirmation
+  verifies snapshot integrity and context/input-hash drift (blocking stale or
+  tampered plans and requesting re-approval), writes `ApprovalRecord` and
+  `Execution` rows, and executes exactly the approved inputs/parameters.
+  Multi-contrast and up/down requests decompose into explicit plan steps with
+  per-contrast result ID mapping; handoffs inherit contrast/scale/method/design
+  parameters and upstream result IDs.
+- **Intent routing / grounding**: the planner only accepts offered tool names,
+  reconciles LLM-vs-high-confidence deterministic rule conflicts, and validates
+  answers against provided previews (`bioa/agent/grounding.py`), replacing
+  fabricated counts/conditions/entities with grounded fallbacks.
+- **GSEA / enrichment**: `gsea_prerank` accepts `de_result` or a ranked-list
+  (`gene_id`/`rank_metric`/`rank`, profile `ranked_gene_list`) with explicit
+  signed direction semantics and input validation; `enrichment_analysis`
+  supports separate up/down runs; zero-overlap GMT mismatch is warned/blocked
+  in preflight and reported in summaries.
+- **Workflow**: workflow plans propagate explicit step parameters/inputs
+  (gene_sets, design metadata batch/subject, contrasts, directions). Batch
+  workflows keep DE on raw counts + batch model covariate and block confounded
+  designs; `batch_correction` is an exploratory/visualization-only branch with
+  no corrected-logCPM→DE edge. Steps run through the shared executor; workflow
+  executions persist a workflow-level `AnalysisResult` with QC decision,
+  per-step result IDs/artifacts, provenance lifecycle, checkpoint resume and
+  cancellation status; JSON execution payloads expose workflow and rerender
+  metadata.

@@ -153,7 +153,11 @@ def _make_cases() -> list[CaseSpec]:
         expected={
             "profile": {"data_type": "counts_matrix", "orientation": "features_x_samples"},
             "adapter": {"requires_confirmation": False},
-            "qc_blockers": ["insufficient_replicates"],
+            "qc_blockers": [
+                "insufficient_biological_replicates_n1",
+                "insufficient_replicates",
+                "zero_residual_df",
+            ],
             "qc_codes_present": [],
             "expected_skill": "differential_expression",
             "expected_contrast": "treated_vs_control",
@@ -194,9 +198,8 @@ def _make_cases() -> list[CaseSpec]:
         expected={
             "profile": {"data_type": "counts_matrix", "orientation": "features_x_samples",
                         "duplicate_feature_ids_min": 1},
-            "adapter": {"requires_confirmation": False, "ops_include": ["dedupe_first_column_sum"]},
-            "qc_warnings_include": ["duplicate_genes"],
-            "qc_blockers": [],
+            "adapter": {"requires_confirmation": True},
+            "qc_blockers": ["duplicate_genes"],
             "expected_skill": "differential_expression",
             "expected_contrast": "treated_vs_control",
         },
@@ -245,7 +248,7 @@ def _make_cases() -> list[CaseSpec]:
         expected={
             "profile": {"data_type": "counts_matrix", "orientation": "features_x_samples"},
             "adapter": {"requires_confirmation": False},
-            "qc_blockers": ["batch_confounded"],
+            "qc_blockers": ["batch_confounded", "design_rank_deficient"],
             "qc_warnings_include": ["batch_present"],
             "expected_skill": "differential_expression",
             "expected_contrast": "treated_vs_control",

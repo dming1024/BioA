@@ -143,12 +143,22 @@ class ReportBuilder:
             ("10. Reproducibility Information", [
                 "```json", json.dumps(repro, ensure_ascii=False, indent=2), "```",
             ]),
+            ("11. 一般性描述与结论性描述", [
+                interp.summary,
+                *[f"- {f}" for f in interp.key_findings],
+            ]),
+            ("12. 专家性解读", [
+                interp.interpretation,
+                *[f"- 建议：{s}" for s in interp.suggestions],
+            ]),
         ]
 
         if fmt == "html":
-            body = []
+            from bioa.presentation.professional_report import _style_css, NSFCHELP_LOGO_SVG
+
+            body: list[str] = []
             for heading, lines in sections:
-                body.append(f"<h2>{_html.escape(heading)}</h2>")
+                body.append(f'<article class="card"><h2>{_html.escape(heading)}</h2>')
                 buf: list[str] = []
                 in_code = False
                 for line in lines:
@@ -169,12 +179,31 @@ class ReportBuilder:
                         buf.append(line.lstrip("- ").replace("`", ""))
                 if buf:
                     body.append("<ul>" + "".join(f"<li>{_html.escape(b)}</li>" for b in buf) + "</ul>")
+                body.append("</article>")
+            generated = __import__("datetime").datetime.now().strftime("%Y-%m-%d %H:%M")
             content = (
-                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width, initial-scale=1'>"
                 f"<title>{_html.escape(title)}</title>"
-                "<style>body{font-family:sans-serif;max-width:960px;margin:2rem auto;line-height:1.55;}"
-                "pre{background:#f5f5f5;padding:10px;overflow:auto;}svg{max-width:100%;height:auto;}</style>"
-                f"</head><body><h1>{_html.escape(title)}</h1>\n" + "\n".join(body) + "\n</body></html>\n"
+                f"<style>{_style_css()}</style>"
+                "</head><body>"
+                "<header class='nav'><div class='wrap navin'>"
+                f"<a class='brand' href='#top'>{NSFCHELP_LOGO_SVG}<span><b>NSFChelp</b>"
+                "<small>AI Biomedical Discovery Studio · BioA 分析报告</small></span></a>"
+                "<div class='actions'><span class='btn primary'>BioA Report</span></div>"
+                "</div></header>"
+                "<main id='top'><section class='hero'><div class='wrap'>"
+                "<div class='eyebrow'><i class='dot'></i>AI-POWERED BIOINFORMATICS REPORT</div>"
+                f"<h1><span class='gradient'>{_html.escape(title)}</span></h1>"
+                f"<p>本报告由 BioA 固定技能流程生成：统计结果可追溯，图表样式调整不重新运行统计分析。"
+                f" 生成时间：{_html.escape(generated)}</p></div></section>"
+                "<section><div class='wrap'>" + "\n".join(body) + "</div></section></main>"
+                "<footer class='footer'><div class='wrap'><div class='footerIn'>"
+                "<div class='footerBrand'><span><b style='color:#eaf4ff'>NSFChelp · BioA</b>"
+                "<div>From biological insight to experimental validation.</div></span></div>"
+                f"<div>生成时间：{_html.escape(generated)}</div></div>"
+                "<div class='disclaimer'>本报告由自动化分析流程生成，解读仅供科研参考，不构成临床诊断或治疗依据。</div>"
+                "</div></footer></body></html>\n"
             )
         else:
             parts = [f"# {title}", ""]

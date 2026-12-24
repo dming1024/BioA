@@ -45,7 +45,7 @@ from bioa.services import (
     send_message,
 )
 from bioa.ui import render as R
-from bioa.ui.clipboard import copy_text, copy_to_system_clipboard
+from bioa.ui.clipboard import copy_text, copy_with_fallback, copy_to_system_clipboard
 from bioa.ui.widgets import (
     AssistantMessage,
     Composer,
@@ -82,7 +82,8 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/cancel", "", "取消待确认方案"),
     ("/status", "", "显示项目、模型与运行状态"),
     ("/sidebar", "", "展开 / 收起项目侧栏"),
-    ("/copy", "[all|last]", "复制对话历史或最后一条回复到剪贴板"),
+    ("/report", "", "生成 NSFChelp 风格的专业 HTML 分析报告"),
+    ("/copy", "[all|last|序号]", "复制对话历史、最后一条回复或指定序号消息到剪贴板"),
     ("/clear", "", "清空当前屏幕显示（保留历史）"),
     ("/exit", "", "退出 BioA"),
 ]
@@ -134,6 +135,7 @@ class BioAApp(App):
         Binding("super+c", "copy_selection", "复制选中", show=False, priority=True),
         Binding("ctrl+d", "quit_app", "退出", show=False, priority=True),
         Binding("f1", "show_help", "帮助", show=False, priority=True),
+        Binding("f2", "toggle_selection_mode", "终端选择模式", show=False, priority=True),
     ]
 
     def __init__(
@@ -172,6 +174,7 @@ class BioAApp(App):
         self._history_draft = ""
         self._pending_programmatic_text: str | None = None
         self._suppress_slash_until_edit: str | None = None
+        self._terminal_selection_mode = False
 
     # ------------------------------------------------------------------ compose
     def compose(self) -> ComposeResult:
@@ -748,6 +751,16 @@ class BioAApp(App):
             self.action_toggle_sidebar()
         elif cmd == "/copy":
             await self._cmd_copy(arg)
+        elif cmd == "/report":
+            if self.busy:
+                self._flash_status("正在运行，请稍候…")
+                return
+            self.conversation.add_widget(UserMessage("/report", classes="msg-user"))
+            await self._run_turn(
+                content="生成专业分析结果 HTML 报告（NSFChelp 风格）",
+                action="message",
+                label="正在生成专业分析报告",
+            )
         elif cmd == "/clear":
             await self._clear_screen()
         elif cmd == "/exit":
@@ -755,6 +768,38 @@ class BioAApp(App):
                 self._flash_status("分析运行中，完成后再退出")
                 return
             self.exit()
+
+    def _copy_fallback_path(self) -> Path | None:
+        try:
+            return Path(self.settings.data_dir) / "clipboard" / "last_copy.txt"
+        except Exception:
+            return None
+
+    def _copy_payload(self, text: str, label: str) -> None:
+        result = copy_with_fallback(self, text, self._copy_fallback_path())
+        fallback = result.get("fallback")
+        suffix = ""
+        if fallback:
+            suffix = f"；备用副本：{fallback}"
+        if result.get("system"):
+            self._show_system(
+                Text(f"已复制{label}到剪贴板（系统剪贴板，{len(text)} 字符{suffix}）。", style=R.SUCCESS)
+            )
+        elif result.get("terminal"):
+            self._show_system(
+                Text(
+                    f"已复制{label}到剪贴板（终端 OSC 52，{len(text)} 字符{suffix}）。"
+                    "若终端未接收，可按 F2 切换到终端选择模式后用鼠标复制。",
+                    style=R.SUCCESS,
+                )
+            )
+        else:
+            self._show_system(
+                Text(
+                    f"未能写入系统剪贴板，内容已保存到备用文件：{fallback or '（不可用）'}",
+                    style=R.WARNING,
+                )
+            )
 
     async def _cmd_copy(self, arg: str) -> None:
         target = arg.strip().lower()
@@ -764,23 +809,28 @@ class BioAApp(App):
         elif target in ("", "all", "全部"):
             text = self.conversation.transcript_text()
             label = "对话历史"
+        elif target.isdigit():
+            idx = int(target)
+            messages = [
+                child.plain_text()
+                for child in self.conversation.children
+                if callable(getattr(child, "plain_text", None))
+                and child.plain_text().strip()
+            ]
+            if idx < 1 or idx > len(messages):
+                self._show_system(
+                    Text(f"序号超出范围（1–{len(messages)}）。用法: /copy [all|last|序号]", style=R.WARNING)
+                )
+                return
+            text = messages[idx - 1]
+            label = f"第 {idx} 条消息"
         else:
-            self._show_system(Text("用法: /copy [all|last]", style=R.WARNING))
+            self._show_system(Text("用法: /copy [all|last|序号]", style=R.WARNING))
             return
         if not text:
             self._show_system(Text("当前没有可复制的内容。", style=R.MUTED))
             return
-        try:
-            self.copy_to_clipboard(text)
-        except Exception:
-            pass
-        try:
-            await asyncio.to_thread(copy_to_system_clipboard, text)
-        except Exception:
-            pass
-        self._show_system(
-            Text(f"已复制{label}到剪贴板（{len(text)} 字符）。", style=R.SUCCESS)
-        )
+        self._copy_payload(text, label)
 
     async def _cmd_new(self, arg: str) -> None:
         if not arg:
@@ -1047,7 +1097,7 @@ class BioAApp(App):
             selected = ""
         if selected:
             try:
-                copy_text(self, selected)
+                copy_with_fallback(self, selected, self._copy_fallback_path())
             except Exception:
                 pass
             try:
@@ -1062,7 +1112,7 @@ class BioAApp(App):
             screen_selected = None
         if screen_selected:
             try:
-                copy_text(self, screen_selected)
+                copy_with_fallback(self, screen_selected, self._copy_fallback_path())
             except Exception:
                 pass
             try:
@@ -1078,8 +1128,27 @@ class BioAApp(App):
     def action_copy_selection(self) -> None:
         if not self._copy_active_selection():
             self._flash_status(
-                "没有选中的文本；拖动可选中，或用 /copy 复制全部对话", R.MUTED
+                "没有选中的文本；拖动可选中，或用 /copy 复制全部对话；F2 可切换终端选择模式", R.MUTED
             )
+
+    def action_toggle_selection_mode(self) -> None:
+        """Toggle terminal-native mouse selection (bypass Textual mouse capture)."""
+        self._terminal_selection_mode = not self._terminal_selection_mode
+        driver = getattr(self, "_driver", None)
+        if driver is not None:
+            try:
+                if self._terminal_selection_mode:
+                    driver.write("\x1b[?1000l\x1b[?1003l\x1b[?1015l\x1b[?1006l")
+                else:
+                    driver.write("\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h")
+            except Exception:
+                pass
+        if self._terminal_selection_mode:
+            self._flash_status(
+                "终端选择模式：可用鼠标拖选并复制；按 F2 恢复 TUI 鼠标操作", R.SUCCESS
+            )
+        else:
+            self._flash_status("已恢复 TUI 鼠标操作", R.MUTED)
 
     def action_interrupt(self) -> None:
         if self._copy_active_selection():

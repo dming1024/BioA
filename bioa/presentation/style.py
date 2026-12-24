@@ -83,7 +83,7 @@ class StyleSpec(BaseModel):
             preset["foreground"] = "#f0f0f0"
             preset["grid"] = "#555555"
         if self.palette:
-            preset["palette"] = dict(_PALETTES[self.palette])
+            preset["palette"] = list(_PALETTES[self.palette])
         out = {**data, **preset}
         out["theme"] = self.theme
         out["background"] = preset["background"]

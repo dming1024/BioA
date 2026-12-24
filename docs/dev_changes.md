@@ -367,3 +367,30 @@
 - PNG/PDF/TIFF 导出依赖外部转换器；DOCX/PDF 报告后端未实现。
 - Scientific QC BLOCKER 尚未在对话提案流中强制拦截（当前写入结果验证字段）。
 - Tier-2/3 技能 benchmark 案例、CI 自动运行 pytest/benchmark、内核级沙箱为后续项。
+
+### 11.11 Phase 5 质量路线图与官方 v1.1 盲测修复（2026-12-23/24）
+
+- 官方 `BioA_Blind_Test_Inputs_v1.1` 15 个对话场景盲测：4 PASS / 8 PARTIAL_PASS / 3 FAIL，
+  证据冻结于 `qa/official_v1_1/`（tree SHA-256 `5c1bf29d…`，543 文件）。
+- 修复 DEF-001：`bioa/agent/grounding.py` 中文条件断言正则过宽（`分组表/分组均衡/完全混杂（fully confounded）`
+  等被误判为未落地分组名，18/74 轮回答被模板替换）——改为仅匹配显式“分组为/是/:/= …”断言，
+  停止于括号、过滤通用中文词。
+- 修复 DEF-002：`bioa/agent/project_chat.py::_apply_post_hoc_threshold_policy`——已有结果后修改
+  `padj_cutoff`/`lfc_cutoff` 时强制 `inference_type=exploratory`，写入警告、
+  `post_hoc_threshold.threshold_selected_post_hoc=true`、snapshot extra、执行 provenance 与
+  解读文本（`bioa/execution/service.py` 新增 `provenance_extra`）。
+- 修复 DEF-003：`_persist_proposal_plan` 将 agent/system inferred 值（如非 counts 强制的
+  `inference_type=exploratory`）写入 snapshot `derived_params`，confirm 时覆盖恢复，解决
+  C011 类审批快照 params/steps 漂移死循环。
+- 修复 DEF-004：多 direction 步骤（up/down 富集）确认时由 `_execute_direction_steps` 逐步执行
+  并合并 `result_ids`/`contrast_result_ids`/artifacts/assistant 文本，`record_plan_results`
+  正确映射各方向 result ID。
+- 修复 DEF-005：planner 规则冲突仅在上游 RNA 请求且未提及已有差异结果时保留 LLM 的
+  `differential_expression`，避免“通路”关键词抢占。
+- 修复 DEF-006：`visualize_de` 新增 `plot_type`（bar/volcano）与 `title`、llm/规则提取 title
+  / 火山图 / 标签数量，R 端基于已有 DE 表绘制火山图（不重算统计量）且支持自定义标题。
+- 新增 `tests/test_blind_v11_fixes.py`（6 项回归）；Step 4/5 回归 27 passed；全量测试
+  **485 passed in 782.98s**。
+- qa_v3 数值复测：DS001 100%/100% 方向一致、DS004 多 contrast 93–100%、DS005 配对 100%/100%、
+  DS006 crossed `~batch+condition` 100%/100%、DS006 confounded 阻断、DS007 低功效警告 +
+  post-hoc 强制 exploratory、DS002 TPM 拒绝 DESeq2 后 limma 正常执行、DS003 FPKM 安全路径。

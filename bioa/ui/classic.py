@@ -54,20 +54,9 @@ def turn_json_payload(turn: TurnResult) -> dict[str, Any]:
     execution = None
     if isinstance(turn.execution, dict):
         execution = {
-            k: turn.execution.get(k)
-            for k in (
-                "task_id",
-                "run_id",
-                "skill",
-                "ok",
-                "exit_code",
-                "params",
-                "inputs",
-                "summary",
-                "workspace",
-                "artifacts",
-            )
-            if k in turn.execution
+            k: v
+            for k, v in turn.execution.items()
+            if k not in ("stdout", "stderr")
         }
     return {
         "project_id": turn.project_id,

@@ -21,10 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from bioa.agent.extract import FieldPatch
+from bioa.agent.grounding import sanitize_answer, validate_grounded_answer
 from bioa.agent.llm import LLMError, LLMProvider
 from bioa.agent.style import has_style_cue
 from bioa.agent.rules import (
     ProjectExtraction,
+    detect_skill,
     is_informational_question,
     ordered_contrast_from_text,
     rule_extract_project,
@@ -650,6 +652,141 @@ def _answer_question_directly(provider: Any, payload: str) -> str | None:
     return content or None
 
 
+def high_confidence_rule_skill(
+    content: str | None, registry: SkillRegistry
+) -> tuple[str | None, str | None]:
+    """Return a deterministic high-confidence rule skill and its evidence.
+
+    Deterministic rules are authoritative when they carry unambiguous signals:
+    an explicit skill name, an explicit contrast specification, an explicit
+    DE method keyword, or a specific deterministic skill trigger (excluding
+    pure style-refinement requests).
+    """
+    text = content or ""
+    if not text.strip():
+        return None, None
+    lowered = text.lower()
+    for name in sorted(registry.names(), key=len, reverse=True):
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text):
+            return name, f"explicit skill name {name!r}"
+    if "differential_expression" in registry:
+        try:
+            from bioa.agent.rules import _CN_CONTRAST_RE, _CONTRAST_RE
+
+            if (
+                _CONTRAST_RE.search(text)
+                or _CN_CONTRAST_RE.search(text)
+                or ordered_contrast_from_text(text)
+            ):
+                return "differential_expression", "explicit contrast specification"
+        except Exception:
+            pass
+        if re.search(
+            r"(?<![A-Za-z0-9])(deseq2|edger|limma)(?![A-Za-z0-9])", lowered
+        ) and not (has_style_cue(text) and "differential" not in lowered and "差异" not in text):
+            return "differential_expression", "explicit DE method keyword"
+    if has_style_cue(text):
+        # Style-only refinements rely on pending/last skill context, not a new
+        # keyword-based route.
+        explicit_style = any(
+            k in lowered for k in ("比较", "对比", "compare", "差异", "differential")
+        )
+        if not explicit_style:
+            return None, None
+    try:
+        detected = detect_skill(text, registry)
+    except Exception:
+        detected = None
+    if detected and not is_informational_question(text):
+        return detected, "deterministic skill trigger"
+    return None, None
+
+
+def _reconcile_rule_conflict(
+    *,
+    content: str | None,
+    skill_name: str | None,
+    inputs: list[FieldPatch],
+    params: list[FieldPatch],
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    notes: list[str],
+    explicit: str | None,
+    pending_skill: str | None = None,
+) -> tuple[str | None, list[FieldPatch], list[FieldPatch]]:
+    if explicit is not None or not skill_name:
+        return skill_name, inputs, params
+    if skill_name == "visualize_de" and skill_name in registry:
+        # Preserve deterministic presentation cues (literal title, plot type,
+        # explicit label count) even when the LLM omitted them as tool args.
+        rule_contract = registry.get(skill_name)
+        _ri, r_params, _rn = rule_extract_project(content, rule_contract, files)
+        have = {p.key for p in params}
+        for patch in r_params:
+            if patch.key in ("title", "plot_type", "top_n") and patch.key not in have:
+                params.append(patch)
+    rule_skill, reason = high_confidence_rule_skill(content, registry)
+    if not rule_skill or rule_skill == skill_name or rule_skill not in registry:
+        return skill_name, inputs, params
+    if (
+        pending_skill
+        and skill_name == pending_skill
+        and reason == "deterministic skill trigger"
+    ):
+        # User is modifying/continuing the pending skill; a generic keyword
+        # must not hijack the selected tool.
+        return skill_name, inputs, params
+    if (
+        rule_skill == "enrichment_analysis"
+        and reason == "deterministic skill trigger"
+        and skill_name == "differential_expression"
+    ):
+        low = (content or "").lower()
+        mentions_rna = bool(re.search(r"\brna\b|rna[- ]?seq|转录组|测序|表达", low))
+        mentions_existing_de = bool(re.search(
+            r"差异结果|差异表达结果|de_result|结果表|差异基因表|deg\b|已做差异|做完差异|已有差异",
+            low,
+        ))
+        if mentions_rna and not mentions_existing_de:
+            # A generic "通路/pathway" word in an upstream RNA request must not
+            # override the LLM's workflow-entry choice (e.g. differential
+            # expression first, enrichment after DE exists).
+            notes.append(
+                "kept LLM tool 'differential_expression' over generic enrichment "
+                "trigger (no existing DE result mentioned)"
+            )
+            return skill_name, inputs, params
+    rule_contract = registry.get(rule_skill)
+    r_inputs, r_params, r_notes = rule_extract_project(
+        content, rule_contract, files
+    )
+    notes.append(
+        f"reconciled LLM tool {skill_name!r} with high-confidence deterministic rule "
+        f"{rule_skill!r} ({reason})"
+    )
+    notes.extend(r_notes)
+    return rule_skill, list(r_inputs), list(r_params)
+
+
+def _sanitize_answer_with_note(
+    answer: str,
+    payload: str,
+    *,
+    content: str | None,
+    memory: dict[str, Any],
+    notes: list[str],
+) -> str:
+    sanitized, grounded, violations = sanitize_answer(
+        answer, payload, content=content, memory=memory
+    )
+    if not grounded:
+        notes.append(
+            "grounded answer validation replaced ungrounded claims: "
+            + "; ".join(violations[:6])
+        )
+    return sanitized
+
+
 def _plan_with_tools(
     content: str | None,
     *,
@@ -682,24 +819,33 @@ def _plan_with_tools(
         recent_messages=recent_messages,
         include_instructions=False,
     )
+    offered_names = {
+        str(t.get("function", {}).get("name"))
+        for t in tools
+        if isinstance(t, dict)
+    }
     response = provider.complete_with_tools(
         TOOL_SYSTEM_PROMPT, payload, tools, tool_choice="auto"
     )
     calls = list(response.tool_calls or [])
+    notes: list[str] = []
     if not calls:
         text = (response.content or "").strip()
         if text:
+            safe_text = _sanitize_answer_with_note(
+                text, payload, content=content, memory=memory, notes=notes
+            )
             return ProjectExtraction(
                 intent="question",
                 skill=pending["skill"] if pending else None,
-                answer=text,
-                degraded=False,
-                note="LLM answered without a tool call",
+                answer=safe_text,
+                degraded=not validate_grounded_answer(text, payload)[0],
+                note="; ".join(
+                    ["LLM answered without a tool call", *notes]
+                ),
                 llm_intent=True,
             )
         raise LLMError("LLM returned no tool call and no content")
-
-    notes: list[str] = []
     if len(calls) > 1:
         notes.append(f"ignored {len(calls) - 1} extra tool call(s)")
     call = calls[0]
@@ -710,11 +856,15 @@ def _plan_with_tools(
             answer = (response.content or "").strip() or None
         if not answer:
             raise ValueError("answer_question tool call missing 'answer'")
+        was_grounded = validate_grounded_answer(answer.strip(), payload)[0]
+        safe_answer = _sanitize_answer_with_note(
+            answer.strip(), payload, content=content, memory=memory, notes=notes
+        )
         return ProjectExtraction(
             intent="question",
             skill=pending["skill"] if pending else None,
-            answer=answer.strip(),
-            degraded=False,
+            answer=safe_answer,
+            degraded=not was_grounded,
             note="; ".join(notes) if notes else None,
             llm_intent=True,
         )
@@ -772,22 +922,35 @@ def _plan_with_tools(
             f"LLM called skill tool {call.name!r} for an informational question; "
             "answered directly instead"
         )
+        safe_answer = _sanitize_answer_with_note(
+            answer, payload, content=content, memory=memory, notes=notes
+        )
         return ProjectExtraction(
             intent="question",
             skill=pending["skill"] if pending else None,
-            answer=answer,
+            answer=safe_answer,
             degraded=False,
             note="; ".join(notes),
             llm_intent=True,
         )
 
-    if explicit is not None and call.name != explicit:
+    if call.name not in offered_names:
+        if explicit is not None:
+            notes.append(
+                f"model called unoffered tool {call.name!r}; used explicit skill {explicit!r}"
+            )
+            skill_name = explicit
+        elif call.name in registry:
+            raise ValueError(
+                f"model called unoffered tool {call.name!r}; offered={sorted(offered_names)}"
+            )
+        else:
+            raise ValueError(f"unknown tool call {call.name!r}")
+    elif explicit is not None and call.name != explicit:
         notes.append(f"used explicit skill {explicit!r} instead of {call.name!r}")
         skill_name = explicit
-    elif call.name in registry:
-        skill_name = call.name
     else:
-        raise ValueError(f"unknown tool call {call.name!r}")
+        skill_name = call.name
 
     contract = registry.get(skill_name)
     args = call.arguments if isinstance(call.arguments, dict) else {}
@@ -884,6 +1047,9 @@ def _plan_with_tools(
         if key == "highlight_genes" and isinstance(value, str) and value.strip():
             if value.strip().lower() in (content or "").lower():
                 status = "user_confirmed"
+        if key == "contrasts" and isinstance(value, list) and value:
+            if all(_value_in_text(v, content) for v in value):
+                status = "user_confirmed"
         if ordered_evidence is not None:
             status = "user_confirmed"
         evidence = (
@@ -906,6 +1072,17 @@ def _plan_with_tools(
                 evidence = f"confirmed by rule extraction: {key}={value}"
         params.append(FieldPatch(key, value, status, "llm_tool", evidence))
 
+    skill_name, inputs, params = _reconcile_rule_conflict(
+        content=content,
+        skill_name=skill_name,
+        inputs=inputs,
+        params=params,
+        registry=registry,
+        files=files,
+        notes=notes,
+        explicit=explicit,
+        pending_skill=(pending.get("skill") if pending else None),
+    )
     intent = (
         "modify_analysis"
         if pending and pending.get("skill") == skill_name
@@ -994,11 +1171,15 @@ def _plan_with_json(
 
             answer_value = deterministic_answer(content, memory, project_name="项目")
         notes.append("informational question answered from context/previews")
+        was_grounded = validate_grounded_answer(answer_value.strip(), payload)[0]
+        safe_answer = _sanitize_answer_with_note(
+            answer_value.strip(), payload, content=content, memory=memory, notes=notes
+        )
         return ProjectExtraction(
             intent="question",
             skill=pending["skill"] if pending else None,
-            answer=answer_value.strip(),
-            degraded=False,
+            answer=safe_answer,
+            degraded=not was_grounded,
             note="; ".join(notes) if notes else None,
             llm_intent=True,
         )
@@ -1073,8 +1254,27 @@ def _plan_with_json(
     elif data.get("inputs") or data.get("params"):
         notes.append("dropped inputs/params because no valid skill was selected")
 
+    if explicit_skill is None:
+        skill, inputs, params = _reconcile_rule_conflict(
+            content=content,
+            skill_name=skill,
+            inputs=inputs,
+            params=params,
+            registry=registry,
+            files=files,
+            notes=notes,
+            explicit=None,
+            pending_skill=(pending.get("skill") if pending else None),
+        )
+        if skill and intent in ("unclear", "question"):
+            intent = "run_analysis"
+
     answer = data.get("answer")
     answer = answer if isinstance(answer, str) and answer.strip() else None
+    if answer:
+        answer = _sanitize_answer_with_note(
+            answer, payload, content=content, memory=memory, notes=notes
+        )
 
     return ProjectExtraction(
         intent=intent,

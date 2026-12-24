@@ -334,10 +334,12 @@ def _apply_op(
         kept = [row for row in rows if idx < len(row) and row[idx] in allowed_set]
         return header, kept
 
-    if name == "dedupe_first_column_sum":
+    if name in ("dedupe_first_column_sum", "dedupe_first_column_mean"):
         if not header or not rows:
             return header, rows
-        merged: dict[str, list[str]] = {}
+        is_mean = name == "dedupe_first_column_mean"
+        merged: dict[str, list[float]] = {}
+        counts: dict[str, int] = {}
         order: list[str] = []
         for row in rows:
             key = row[0] if row else ""
@@ -347,16 +349,23 @@ def _apply_op(
                     values.append(float(cell))
                 except ValueError as exc:
                     raise AdapterError(
-                        f"dedupe_first_column_sum: non-numeric value {cell!r} for {key!r}"
+                        f"{name}: non-numeric value {cell!r} for {key!r}"
                     ) from exc
             if key not in merged:
-                merged[key] = [key] + [str(v) for v in values]
+                merged[key] = list(values)
+                counts[key] = 1
                 order.append(key)
             else:
-                existing = merged[key]
-                total = [float(existing[i]) + values[i - 1] for i in range(1, len(row))]
-                merged[key] = [key] + [_format_number(v) for v in total]
-        return header, [merged[k] for k in order]
+                for i, v in enumerate(values):
+                    merged[key][i] += v
+                counts[key] += 1
+        out_rows = []
+        for k in order:
+            vals = merged[k]
+            if is_mean:
+                vals = [v / counts[k] for v in vals]
+            out_rows.append([k] + [_format_number(v) for v in vals])
+        return header, out_rows
 
     if name == "melt_group_indicator":
         sample_columns = params.get("sample_columns")

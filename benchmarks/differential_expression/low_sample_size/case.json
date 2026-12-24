@@ -20,7 +20,9 @@
       "requires_confirmation": false
     },
     "qc_blockers": [
-      "insufficient_replicates"
+      "insufficient_biological_replicates_n1",
+      "insufficient_replicates",
+      "zero_residual_df"
     ],
     "qc_codes_present": [],
     "expected_skill": "differential_expression",

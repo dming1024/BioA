@@ -157,6 +157,11 @@ environment:
 
 dependencies:
   r_packages: [ggplot2, jsonlite, org.Hs.eg.db, GO.db, AnnotationDbi]
+
+preconditions:
+  min_rows: 2
+scientific_constraints:
+  - "Gene sets with zero overlap with the tested gene list must be reported as zero-overlap mismatches, not enriched results."
 ---
 
 # enrichment_analysis
@@ -185,6 +190,12 @@ dependencies:
 - `enrichment_result`：`outputs/enrichment_result.csv`
 - `enrichment_summary`：`outputs/enrichment_summary.json`
 - `enrichment_plot`：`outputs/enrichment.png`
+
+## 零重叠与双向富集
+
+- `direction=up` / `direction=down` 分别只检验上调/下调显著基因；`direction=all` 合并。
+- summary 记录 `n_selected_up`/`n_selected_down`、`zero_background_overlap_sets`（与背景基因无交集）与 `zero_selected_overlap_sets`（与显著基因无交集）；零重叠基因集必须报告且不得视为富集。
+- 用户提供的 GMT 若与 DE 结果基因完全零重叠，执行前阻断（zero-overlap gene-set mismatch）。
 
 ## 结果解读
 

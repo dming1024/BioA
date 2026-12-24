@@ -67,14 +67,26 @@ def run_output_qc(
         paths = {Path(v).name: Path(v) for v in artifacts}
 
     # Expected artifact presence
+    def _has_artifact(name: str, rel: str | None = None) -> bool:
+        if name in paths:
+            return True
+        # Multiple/directory outputs are recorded as "<artifact>:<relative file>".
+        if any(k == name or k.startswith(name + ":") for k in paths):
+            return True
+        if rel:
+            rel_path = Path(rel)
+            if any(Path(p).name == rel_path.name for p in paths.values()):
+                return True
+        return False
+
     if isinstance(expected_artifacts, dict):
         expected_names = {name: str(path) for name, path in expected_artifacts.items()}
         for name, rel in expected_names.items():
-            if name not in paths and not any(Path(p).name == Path(rel).name for p in paths.values()):
+            if not _has_artifact(name, rel):
                 report.add("missing_output_artifact", "BLOCKER", f"缺少声明的输出产物：{name} ({rel})")
     elif expected_artifacts:
         for name in expected_artifacts:
-            if name not in paths:
+            if not _has_artifact(str(name)):
                 report.add("missing_output_artifact", "BLOCKER", f"缺少声明的输出产物：{name}")
 
     report.metrics["artifacts"] = {}

@@ -770,6 +770,14 @@ run_geo_series_matrix_extract <- function(inputs, params, output_dir) {
     )
   }
 
+  if (expr_present && !is.null(cleaned$cleaned) &&
+      isTRUE((cleaned$cleaned$deduped_ids %||% 0L) > 0L)) {
+    warnings <- c(warnings, sprintf(
+      paste0("duplicate gene IDs aggregated under explicit auditable config ",
+             "duplicate_gene_policy=%s (deduped_ids=%d); this is a skill-level configuration, not a global default"),
+      cleaned$cleaned$duplicate_gene_policy, cleaned$cleaned$deduped_ids
+    ))
+  }
   summary_obj <- list(
     source_file = basename(sm_path),
     n_features = n_features,

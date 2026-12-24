@@ -142,6 +142,9 @@ run_enrichment <- function(inputs, params, output_dir) {
   if (direction == "down") sig <- sig & logfc < 0
   selected <- unique(gene[sig])
   selected <- intersect(selected, background)
+  n_sel_up <- length(unique(gene[sig & !is.na(logfc) & logfc > 0]))
+  n_sel_down <- length(unique(gene[sig & !is.na(logfc) & logfc < 0]))
+  explicit_gmt <- !is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])
 
   collection <- tolower(as.character(params$gene_set_collection)[1])
   if (is.na(collection) || !nzchar(collection)) collection <- "auto"
@@ -176,6 +179,25 @@ run_enrichment <- function(inputs, params, output_dir) {
     }
   }
   if (!length(gene_sets)) stop("gene set file contained no valid GMT entries")
+
+  background_overlap_by_set <- lapply(
+    gene_sets, function(g) intersect(unique(g), background)
+  )
+  zero_background_overlap_sets <- sort(as.character(names(gene_sets)[vapply(
+    background_overlap_by_set, length, integer(1)
+  ) == 0L]))
+  if (explicit_gmt && length(gene_sets) > 0L &&
+      length(zero_background_overlap_sets) == length(gene_sets)) {
+    stop(sprintf(
+      "zero-overlap gene-set mismatch: none of %d gene sets overlap the %d background genes",
+      length(gene_sets), length(background)
+    ))
+  }
+  zero_selected_overlap_sets <- sort(as.character(names(gene_sets)[vapply(
+    gene_sets,
+    function(g) length(intersect(intersect(unique(g), background), selected)) == 0L,
+    logical(1)
+  )]))
 
   N <- length(background)
   n <- length(selected)
@@ -214,9 +236,18 @@ run_enrichment <- function(inputs, params, output_dir) {
   n_sig_pathway <- sum(!is.na(res$padj) & res$padj < padj_cut)
   hit_idx <- which(res$n_overlap > 0)
   top_pathway <- if (length(hit_idx)) res$pathway[hit_idx[1]] else NA_character_
+  enrich_warnings <- character(0)
+  if (length(zero_background_overlap_sets)) {
+    enrich_warnings <- c(enrich_warnings, sprintf(
+      "zero-overlap gene sets (no overlap with background genes): %s",
+      paste(zero_background_overlap_sets, collapse = ", ")
+    ))
+  }
   summary_obj <- list(
     direction = direction,
     n_selected_genes = n,
+    n_selected_up = as.integer(n_sel_up),
+    n_selected_down = as.integer(n_sel_down),
     n_background_genes = N,
     n_gene_sets = length(gene_sets),
     n_pathways_tested = nrow(res),
@@ -224,7 +255,12 @@ run_enrichment <- function(inputs, params, output_dir) {
     top_pathway = top_pathway,
     padj_cutoff = padj_cut,
     lfc_cutoff = lfc_cut,
-    gene_set_source = source_label
+    gene_set_source = source_label,
+    n_zero_background_overlap_sets = length(zero_background_overlap_sets),
+    zero_background_overlap_sets = as.list(zero_background_overlap_sets),
+    n_zero_selected_overlap_sets = length(zero_selected_overlap_sets),
+    zero_selected_overlap_sets = as.list(zero_selected_overlap_sets),
+    warnings = as.list(enrich_warnings)
   )
   .rda_write_json(summary_obj, file.path(output_dir, "enrichment_summary.json"))
 

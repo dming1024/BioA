@@ -159,6 +159,51 @@ def run_skill(
 
     rscript = rscript or "Rscript"
     resolved_params = validate_params(contract, params)
+    # Universal (SkillExecutor/runner/direct API) safety guards:
+    # 1) batch-corrected log-expression artifacts are forbidden as count/DE input.
+    from bioa.execution.preflight import semantics_issues_for_inputs
+
+    sem_issues = semantics_issues_for_inputs(contract, inputs)
+    if sem_issues:
+        raise SkillContractError(
+            "pre-execution matrix semantics rejection: "
+            + "; ".join(str(i.get("message") or i.get("code")) for i in sem_issues)
+        )
+    from bioa.validation.gene_set_qc import gene_set_preflight_issues
+
+    gs_blockers, _gs_warnings = gene_set_preflight_issues(contract, inputs)
+    if gs_blockers:
+        raise SkillContractError(
+            "pre-execution gene-set QC blocked: " + "; ".join(gs_blockers)
+        )
+    from bioa.execution.preflight import ranked_input_blockers
+
+    ranked_blockers = ranked_input_blockers(contract, inputs)
+    if ranked_blockers:
+        raise SkillContractError(
+            "pre-execution ranked-list QC blocked: " + "; ".join(ranked_blockers)
+        )
+    # 2) Design-aware DE validation (rank/estimability/replicate/longitudinal/technical).
+    if contract.name == "differential_expression":
+        from bioa.validation.design_qc import analyze_design_from_path
+
+        group_key = "group" if "group" in contract.inputs else next(
+            (k for k, spec in contract.inputs.items()
+             if (spec.format or "").endswith(("sample_group_table", "sample_metadata"))),
+            None,
+        )
+        group_path = inputs.get(group_key) if group_key else None
+        if group_path is not None and Path(group_path).is_file():
+            design_res = analyze_design_from_path(group_path, resolved_params)
+            blockers = [
+                i for i in design_res.get("issues") or []
+                if i.get("severity") == "BLOCKER"
+            ]
+            if blockers:
+                raise SkillContractError(
+                    "pre-execution design QC blocked: "
+                    + "; ".join(f"[{b.get('code')}] {b.get('message')}" for b in blockers)
+                )
     resolved_inputs, input_hashes = _resolve_inputs(contract, inputs, workspace)
 
     workspace_root = workspace.root.resolve()

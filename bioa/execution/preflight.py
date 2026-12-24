@@ -553,10 +553,13 @@ def profile_counts_matrix(
         dup_genes = [g for g, c in Counter(gene_ids).items() if c > 1 and g]
         if dup_genes:
             issues.append(_issue(
-                "duplicate_gene_ids", "adapt",
-                f"存在重复基因 ID（示例：{dup_genes[:5]}），可按行求和聚合。",
+                "duplicate_gene_ids", "block",
+                f"存在重复基因 ID（示例：{dup_genes[:5]}），默认严格阻断；不得作为全局默认自动按行求和/平均。"
+                "仅当提供可靠 gene_annotation（gene_id, feature_id, start, end）确认同一基因且 feature 互不重叠，"
+                "并显式设置 duplicate_gene_policy=sum|mean 时才允许聚合；相同 gene_symbol 但不同 gene_id 必须保留独立记录。",
+                duplicate_ids=dup_genes[:50],
+                duplicate_count=sum(c - 1 for c in Counter(gene_ids).values() if c > 1),
             ))
-            plan.append({"op": "dedupe_first_column_sum", "params": {}})
         bad_samples = [s for s in sample_raw if not s]
         if bad_samples:
             issues.append(_issue(
@@ -683,10 +686,13 @@ def profile_counts_matrix(
     ]
     if dup_genes:
         issues.append(_issue(
-            "duplicate_gene_ids", "adapt",
-            f"存在重复基因 ID（示例：{dup_genes[:5]}），可按行求和聚合。",
+            "duplicate_gene_ids", "block",
+            f"存在重复基因 ID（示例：{dup_genes[:5]}），默认严格阻断；不得作为全局默认自动按行求和/平均。"
+            "仅当提供可靠 gene_annotation（gene_id, feature_id, start, end）确认同一基因且 feature 互不重叠，"
+            "并显式设置 duplicate_gene_policy=sum|mean 时才允许聚合；相同 gene_symbol 但不同 gene_id 必须保留独立记录。",
+            duplicate_ids=dup_genes[:50],
+            duplicate_count=sum(c - 1 for c in Counter(gene_ids).values() if c > 1),
         ))
-        plan.append({"op": "dedupe_first_column_sum", "params": {}})
     dup_samples = [s for s, c in Counter(sample_raw).items() if c > 1 and s]
     if dup_samples:
         issues.append(_issue(
@@ -835,12 +841,12 @@ def profile_sample_group_table(
             rename[sample_col] = "sample"
         if group_col != "group":
             rename[group_col] = "group"
-        # Keep only the two canonical columns (drops unrelated metadata columns).
-        if set(header) != {"sample", "group"}:
-            plan.append({
-                "op": "select_columns",
-                "params": {"columns": [sample_col, group_col]},
-            })
+        # Preserve additional metadata columns (batch, patient_id, covariates)
+        # alongside the canonical sample/group columns so design-aware QC and
+        # differential-expression models can consume them later.
+        extra_columns = [
+            c for c in header if c not in (sample_col, group_col)
+        ]
         if rename:
             plan.append({"op": "rename_columns", "params": {"mapping": rename}})
         if any(
@@ -850,9 +856,12 @@ def profile_sample_group_table(
         ):
             plan.append({"op": "trim_values", "params": {"columns": [sample_col, group_col]}})
         if plan:
+            extra_note = (
+                f"；保留元数据列：{extra_columns}" if extra_columns else ""
+            )
             issues.append(_issue(
                 "group_column_layout", "adapt",
-                f"分组表将整理为标准 sample/group 两列（当前列：{sample_col!r}, {group_col!r}）。",
+                f"分组表将整理为标准 sample/group 两列（当前列：{sample_col!r}, {group_col!r}）{extra_note}。",
             ))
         sample_values = [
             (r[sample_idx].strip() if sample_idx < len(r) else "") for r in rows
@@ -860,9 +869,12 @@ def profile_sample_group_table(
         group_values = [
             (r[group_idx].strip() if group_idx < len(r) else "") for r in rows
         ]
-        cols = [sample_col, group_col]
-        if rename:
-            cols = [rename.get(c, c) for c in cols]
+        cols = [rename.get(c, c) for c in header]
+        # Ensure canonical sample/group columns are present exactly once.
+        if "sample" not in cols or "group" not in cols:
+            cols = [rename.get(sample_col, "sample"), rename.get(group_col, "group")] + [
+                c for c in cols if c not in ("sample", "group")
+            ]
         # Validate on canonical columns.
         blank_rows = [
             i for i, (s, g) in enumerate(zip(sample_values, group_values))
@@ -995,11 +1007,28 @@ def profile_de_result_table(
     found: dict[str, str] = {}
     mapping: dict[str, str] = {}
     duplicate_canonical: set[str] = set()
+    _gene_preference = (
+        "gene", "gene_id", "geneid", "symbol", "gene_symbol", "feature", "id", "ensembl", "ensemblid"
+    )
     for col in header:
         canonical = alias_map.get(_norm(col))
         if canonical is None:
             continue
         if canonical in found:
+            if canonical == "gene":
+                # Multiple gene-like columns (e.g. gene_id + gene_symbol) are
+                # common; deterministically prefer the canonical gene_id/gene
+                # column instead of blocking.
+                existing_norm = _norm(found[canonical])
+                new_norm = _norm(col)
+                old_rank = _gene_preference.index(existing_norm) if existing_norm in _gene_preference else 99
+                new_rank = _gene_preference.index(new_norm) if new_norm in _gene_preference else 99
+                if new_rank < old_rank:
+                    mapping.pop(found[canonical], None)
+                    found[canonical] = col
+                    if col != canonical:
+                        mapping[col] = canonical
+                continue
             duplicate_canonical.add(canonical)
             continue
         found[canonical] = col
@@ -1061,6 +1090,179 @@ def profile_de_result_table(
     return _result(
         profile="de_result_table", path=path, observed=observed,
         issues=issues, plan=plan,
+    )
+
+
+# --- profile: ranked_gene_list ----------------------------------------------
+
+_RANKED_GENE_ALIASES = {
+    "gene_id", "geneid", "gene", "gene_symbol", "genesymbol", "symbol",
+    "feature", "feature_id", "id",
+}
+_RANKED_METRIC_ALIASES = {
+    "rank_metric", "rankmetric", "rank_score", "rankscore", "score", "stat",
+    "logfc", "log2foldchange", "lfc",
+}
+_RANKED_ORDER_ALIASES = {"rank", "rank_order", "rankorder", "rank_position"}
+
+
+def profile_ranked_gene_list(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    try:
+        header, rows, truncated = read_table_sample(path, max_rows=20000)
+    except OSError as exc:
+        return _result(
+            profile="ranked_gene_list", path=path, observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not header:
+        return _result(
+            profile="ranked_gene_list", path=path, observed={},
+            issues=[_issue("empty_file", "block", "ranked gene list 文件为空。")],
+        )
+    norm = [_norm(h) for h in header]
+    gene_col = next((header[i] for i, n in enumerate(norm) if n in _RANKED_GENE_ALIASES), None)
+    metric_col = None
+    for candidate in (
+        "rank_metric", "rankmetric", "rank_score", "rankscore", "score",
+        "stat", "logfc", "log2foldchange", "lfc",
+    ):
+        idx = next((i for i, n in enumerate(norm) if n == candidate), None)
+        if idx is not None:
+            metric_col = header[idx]
+            break
+    rank_col = next(
+        (header[i] for i, n in enumerate(norm) if n in _RANKED_ORDER_ALIASES),
+        None,
+    )
+    issues: list[dict[str, Any]] = []
+    if gene_col is None:
+        issues.append(_issue(
+            "missing_ranked_gene_column", "block",
+            f"ranked list 缺少基因标识列（gene_id/gene/symbol）；实际列：{header[:20]}。",
+        ))
+    if metric_col is None:
+        issues.append(_issue(
+            "missing_rank_metric_column", "block",
+            f"ranked list 缺少带符号排序指标列（rank_metric/logFC/score）；实际列：{header[:20]}。",
+        ))
+    if not rows:
+        issues.append(_issue("no_rows", "block", "ranked gene list 没有数据行。"))
+    n_positive = n_negative = n_zero = 0
+    if gene_col is not None and metric_col is not None and rows:
+        gidx = header.index(gene_col)
+        midx = header.index(metric_col)
+        ridx = header.index(rank_col) if rank_col is not None else None
+        genes: list[str] = []
+        metrics: list[float] = []
+        ranks: list[float] = []
+        bad_metric: list[str] = []
+        bad_gene: list[str] = []
+        for row in rows:
+            g = row[gidx].strip() if gidx < len(row) else ""
+            m_cell = row[midx].strip() if midx < len(row) else ""
+            if not g or g.lower() in _NA_TOKENS:
+                bad_gene.append(m_cell or "<blank>")
+                continue
+            if not _is_number(m_cell) or _is_blank(m_cell):
+                if len(bad_metric) < 5:
+                    bad_metric.append(m_cell)
+                continue
+            try:
+                metric = float(m_cell)
+            except ValueError:
+                if len(bad_metric) < 5:
+                    bad_metric.append(m_cell)
+                continue
+            if not (metric == metric):
+                if len(bad_metric) < 5:
+                    bad_metric.append(m_cell)
+                continue
+            genes.append(g)
+            metrics.append(metric)
+            if metric > 0:
+                n_positive += 1
+            elif metric < 0:
+                n_negative += 1
+            else:
+                n_zero += 1
+            if ridx is not None:
+                r_cell = row[ridx].strip() if ridx < len(row) else ""
+                if not _is_number(r_cell) or _is_blank(r_cell):
+                    issues.append(_issue(
+                        "non_numeric_rank_values", "block",
+                        f"rank 列包含非数值：{r_cell!r}。",
+                    ))
+                    break
+                ranks.append(float(r_cell))
+        if bad_gene:
+            issues.append(_issue(
+                "missing_ranked_gene_ids", "block",
+                f"ranked list 包含空/缺失基因 ID（示例：{bad_gene[:5]}）。",
+            ))
+        if bad_metric:
+            issues.append(_issue(
+                "non_numeric_rank_metric", "block",
+                f"rank_metric 列包含非数值：{bad_metric[:5]}。",
+            ))
+        counts: dict[str, int] = {}
+        for g in genes:
+            counts[g] = counts.get(g, 0) + 1
+        dup = sorted(g for g, c in counts.items() if c > 1)
+        if dup:
+            issues.append(_issue(
+                "duplicate_ranked_genes", "block",
+                f"ranked list 包含重复基因标识：{dup[:5]}。",
+            ))
+        if ridx is not None and len(ranks) == len(metrics) and len(ranks) > 1:
+            if len(set(ranks)) != len(ranks):
+                issues.append(_issue(
+                    "duplicate_ranks", "block", "rank 列包含重复秩。"
+                ))
+            ordered = [m for _r, m in sorted(zip(ranks, metrics), key=lambda x: x[0])]
+            for prev, cur in zip(ordered, ordered[1:]):
+                tol = 1e-6 * max(1.0, abs(cur))
+                if cur - prev > tol:
+                    issues.append(_issue(
+                        "rank_direction_inconsistent", "block",
+                        "rank 升序与 rank_metric 降序不一致：rank 1 应对应最大 signed rank_metric"
+                        "（正向=up，负向=down）。",
+                    ))
+                    break
+        if genes and n_positive + n_negative + n_zero != len(genes):
+            issues.append(_issue(
+                "rank_metric_summary_mismatch", "warn",
+                "部分 rank_metric 未被计入方向统计。",
+            ))
+    if not issues and gene_col is not None and metric_col is not None:
+        if n_positive == 0 and n_negative == 0:
+            issues.append(_issue(
+                "degenerate_rank_metric", "block",
+                "rank_metric 全部为 0 或缺少有效数值，无法进行方向性 GSEA。",
+            ))
+        elif n_positive == 0 or n_negative == 0:
+            issues.append(_issue(
+                "one_sided_rank_metric", "warn",
+                "rank_metric 仅包含单向（全正或全负）数值，请确认方向语义。",
+            ))
+    observed = {
+        "kind": "ranked_gene_list",
+        "columns": header[:20],
+        "n_rows": len(rows),
+        "truncated_sample": bool(truncated),
+        "gene_column": gene_col,
+        "metric_column": metric_col,
+        "rank_column": rank_col,
+        "rank_direction": "positive=up, negative=down",
+        "rank_semantics": "signed",
+        "n_positive": n_positive,
+        "n_negative": n_negative,
+        "n_zero": n_zero,
+    }
+    return _result(
+        profile="ranked_gene_list", path=path, observed=observed, issues=issues
     )
 
 
@@ -1264,12 +1466,39 @@ _PROFILES = {
     "counts_matrix": profile_counts_matrix,
     "sample_group_table": profile_sample_group_table,
     "de_result_table": profile_de_result_table,
+    "ranked_gene_list": profile_ranked_gene_list,
     "gmt": profile_gmt,
     "series_matrix": profile_series_matrix,
     "expression_source": profile_expression_source,
     "generic_table": profile_generic_table,
     "table": profile_generic_table,
 }
+
+
+def ranked_input_blockers(contract: Any, inputs: dict[str, Any]) -> list[str]:
+    """Return blocking messages for declared ranked_gene_list inputs."""
+    blockers: list[str] = []
+    for key, spec in getattr(contract, "inputs", {}).items():
+        if resolve_profile(spec) != "ranked_gene_list":
+            continue
+        path = inputs.get(key)
+        if not path:
+            continue
+        try:
+            prof = profile_input(path, spec)
+        except Exception as exc:
+            blockers.append(f"[ranked_gene_list:{key}] profile failed: {exc}")
+            continue
+        if prof.get("status") == "blocked":
+            messages = [
+                str(i.get("message") or i.get("code"))
+                for i in prof.get("issues") or []
+                if i.get("severity") == "block"
+            ]
+            blockers.append(
+                f"[ranked_gene_list:{key}] " + "; ".join(messages or ["blocked input"])
+            )
+    return blockers
 
 
 def profile_input(
@@ -1286,9 +1515,19 @@ def profile_input(
 def _blocked_question(contract: SkillContract, report_inputs: dict[str, dict]) -> str:
     lines = [f"输入数据与技能 {contract.name} 的要求不匹配，无法自动修复："]
     for key, item in report_inputs.items():
-        for issue in item.get("issues") or []:
-            if issue.get("severity") == "block":
-                lines.append(f"- {key}（{Path(str(item.get('path', ''))).name}）：{issue['message']}")
+        issues = list(item.get("issues") or [])
+        # Surface blocking issues first, then adaptation/warning needs so no
+        # detected data-quality defect is hidden behind a single blocker.
+        ordered = sorted(
+            issues,
+            key=lambda i: {"block": 0, "adapt": 1, "warn": 2}.get(str(i.get("severity")), 3),
+        )
+        for issue in ordered:
+            sev = str(issue.get("severity") or "")
+            prefix = "" if sev == "block" else f"[{sev}] "
+            lines.append(
+                f"- {prefix}{key}（{Path(str(item.get('path', ''))).name}）：{issue.get('message', '')}"
+            )
     lines.append("请修正数据后重新发送需求，或说明希望如何映射（例如分组列名 / 样本对应关系）。")
     return "\n".join(lines)
 
@@ -1328,8 +1567,6 @@ def _align_counts_group(
         return
     c_res = results[counts_key]
     g_res = results[group_key]
-    if c_res["status"] == "blocked" or g_res["status"] == "blocked":
-        return
     c_obs = c_res["observed"]
     g_obs = g_res["observed"]
     c_raw = list(_sample_names_from_counts_observed(c_obs))
@@ -1398,14 +1635,15 @@ def _align_counts_group(
     def add_group_op(op: dict[str, Any]) -> None:
         g_res["plan"].append(op)
 
-    if c_rename:
+    blocked_either = c_res["status"] == "blocked" or g_res["status"] == "blocked"
+    if c_rename and not blocked_either:
         # rename counts header sample columns (after any transpose op).
         add_counts_op({"op": "rename_columns", "params": {"mapping": c_rename}})
         c_res["issues"].append(_issue(
             "sample_name_whitespace", "adapt",
             f"counts 样本列名含多余空白，将标准化：{c_rename}。",
         ))
-    if g_rename:
+    if g_rename and not blocked_either:
         add_group_op({
             "op": "rename_column_values",
             "params": {"column": "sample", "mapping": g_rename},
@@ -1415,71 +1653,64 @@ def _align_counts_group(
             f"分组表样本名将与 counts 对齐：{g_rename}。",
         ))
 
-    if common and len(common) == len(c_trim) and len(matched_group) == len(
-        [r for r in g_raw if r.strip()]
-    ) and not unmatched_group:
-        # Everything aligns (possibly after renaming). Nothing more to do.
-        for res in (c_res, g_res):
-            plan = res["plan"]
-            res["status"] = "blocked" if any(
-                i["severity"] == "block" for i in res["issues"]
-            ) else ("adaptable" if any(
-                i["severity"] == "adapt" for i in res["issues"]
-            ) or plan else "ok")
+    aligned_exactly = bool(
+        common
+        and len(common) == len(c_trim)
+        and len(matched_group) == len([r for r in g_raw if r.strip()])
+        and not unmatched_group
+    )
+    if aligned_exactly:
+        if not blocked_either:
+            # Everything aligns (possibly after renaming). Nothing more to do.
+            for res in (c_res, g_res):
+                plan = res["plan"]
+                res["status"] = "blocked" if any(
+                    i["severity"] == "block" for i in res["issues"]
+                ) else ("adaptable" if any(
+                    i["severity"] == "adapt" for i in res["issues"]
+                ) or plan else "ok")
         return
 
     if len(common) < 2:
         msg = (
             f"counts 与分组表的样本无法对齐（counts: {c_raw[:8]}；group: {g_raw[:8]}）。"
         )
-        c_res["issues"].append(_issue("no_matching_samples", "block", msg))
-        g_res["issues"].append(_issue("no_matching_samples", "block", msg))
-        c_res["status"] = "blocked"
-        g_res["status"] = "blocked"
+        for res in (c_res, g_res):
+            res["issues"].append(_issue("no_matching_samples", "block", msg))
+            res["status"] = "blocked"
         return
 
-    # Keep only common samples in both files (order follows counts columns).
-    dropping_counts = [s for s in c_trim if s not in set(common)]
-    dropping_group = [
+    # Partial sample mismatch: NEVER silently intersect/drop samples. Changing
+    # the sample set alters the experimental design; require explicit repair.
+    missing_from_group = [s for s in c_trim if s not in matched_group]
+    extra_in_group = [
         raw for raw, canon in zip(g_raw, g_canonical)
-        if raw.strip() and canon not in set(common)
+        if raw.strip() and canon is None
     ]
-    gene_col = str(c_obs.get("gene_column") or "gene")
-    # If counts was transposed, its plan starts with transpose -> first column is "gene".
-    if any(op.get("op") == "transpose_table" for op in c_res["plan"]):
-        gene_col = "gene"
-    # If a gene-id drop/rename happens, header name remains as observed.
-    add_counts_op({
-        "op": "select_columns",
-        "params": {"columns": [gene_col] + common},
-    })
-    add_group_op({
-        "op": "filter_rows",
-        "params": {"column": "sample", "allowed": common},
-    })
+    if not missing_from_group and not extra_in_group:
+        # Difference is explained by already-blocking metadata defects
+        # (e.g. duplicate sample rows); do not emit a misleading empty mismatch.
+        return
     message = (
-        f"counts 与分组表的样本不完全一致，将只保留共同样本（{len(common)} 个）"
-        f"{'；从 counts 移除：' + str(dropping_counts[:5]) if dropping_counts else ''}"
-        f"{'；从 group 移除：' + str(dropping_group[:5]) if dropping_group else ''}。"
+        f"counts 与分组表的样本不完全一致：counts 缺少分组信息的样本 "
+        f"{missing_from_group[:8]}；分组表中 counts 不存在的样本 "
+        f"{extra_in_group[:8]}。不得自动删除/交集样本，请修正样本 ID 或分组表后重试。"
     )
-    c_res["issues"].append(_issue("unaligned_samples", "adapt", message))
-    g_res["issues"].append(_issue("unaligned_samples", "adapt", message))
     for res in (c_res, g_res):
-        res["status"] = "adaptable"
-
-    # After select/filter, observed sample names must reflect the aligned set
-    # so a re-profile of normalized outputs passes.
-    c_res["sample_names"] = list(common)
-    c_res["observed"]["sample_names"] = list(common)
-    c_res["observed"]["sample_raw"] = list(common)
-    g_res["sample_names"] = list(common)
-    g_res["observed"]["sample_names"] = list(common)
-    g_res["observed"]["sample_raw"] = list(common)
+        res["issues"].append(_issue(
+            "sample_name_mismatch", "block", message,
+            missing_from_group=missing_from_group[:20],
+            extra_in_group=extra_in_group[:20],
+        ))
+        res["status"] = "blocked"
+    return
 
 
 def profile_contract_inputs(
     contract: SkillContract,
     inputs: dict[str, str | Path],
+    *,
+    params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Profile all declared-profile inputs and build an adaptation plan."""
     results: dict[str, dict] = {}
@@ -1525,6 +1756,44 @@ def profile_contract_inputs(
 
     _align_counts_group(contract, results, paths)
 
+    # GEO extraction and generic expression import have an explicit,
+    # auditable skill-level duplicate_gene_policy config (recorded in their
+    # summaries).  They aggregate internally; this is not a global default and
+    # never applies to differential_expression (which requires reliable gene
+    # annotation + explicit policy via apply_duplicate_gene_policy).
+    if (
+        contract.name in {"geo_series_matrix_extract", "expression_import"}
+        and "duplicate_gene_policy" in contract.params
+    ):
+        spec = contract.params["duplicate_gene_policy"]
+        supplied = dict(params or {})
+        raw_policy = supplied.get("duplicate_gene_policy", spec.default)
+        policy = str(raw_policy if raw_policy not in (None, "") else "error").strip().lower()
+        if policy == "error":
+            policy = ""
+        for item in results.values():
+            if not policy:
+                break
+            issues = list(item.get("issues") or [])
+            changed = False
+            new_issues = []
+            for issue in issues:
+                if issue.get("code") == "duplicate_gene_ids" and issue.get("severity") == "block":
+                    changed = True
+                    new_issues.append(_issue(
+                        "duplicate_gene_ids_explicit_skill_config", "warn",
+                        f"重复基因 ID 将按 {contract.name} 的显式配置 duplicate_gene_policy={policy} "
+                        "在技能内部聚合，并在输出 summary 中记录（可审计；非全局默认）。",
+                        duplicate_gene_policy=policy,
+                        duplicate_ids=issue.get("duplicate_ids") or [],
+                    ))
+                else:
+                    new_issues.append(issue)
+            if changed:
+                item["issues"] = new_issues
+                if not any(i.get("severity") == "block" for i in new_issues):
+                    item["status"] = "adaptable" if (item.get("plan") or []) else "ok"
+
     has_block = any(r["status"] == "blocked" for r in results.values())
     has_plan = any(r.get("plan") for r in results.values())
     if has_block:
@@ -1552,6 +1821,7 @@ _ADAPTER_CATALOG = [
     {"op": "rename_column_values", "params": {"column": "col", "mapping": {"old": "new"}}},
     {"op": "filter_rows", "params": {"column": "col", "allowed": ["value"]}},
     {"op": "dedupe_first_column_sum", "params": {}},
+    {"op": "dedupe_first_column_mean", "params": {}},
     {"op": "melt_group_indicator", "params": {
         "sample_columns": ["sample1", "sample2"],
         "sample_column_name": "sample",
@@ -1726,6 +1996,7 @@ def _llm_propose_plan(
 
 _DATA_QUALITY_BLOCK_CODES = {
     "missing_expression_values",
+    "duplicate_gene_ids",
     "duplicate_sample_ids",
     "blank_group_rows",
     "empty_gene_id",
@@ -1734,6 +2005,221 @@ _DATA_QUALITY_BLOCK_CODES = {
     "ambiguous_sample_ids",
     "no_matching_samples",
 }
+
+
+def matrix_semantics_for_path(path: str | Path) -> dict[str, Any] | None:
+    """Read companion artifact-metadata JSON carrying matrix semantics.
+
+    Artifact Metadata + Provenance are authoritative; numeric heuristics are
+    only auxiliary.  Sidecar names are emitted by batch_correction / service:
+    ``<file>.bioa_meta.json`` / ``<stem>.metadata.json`` / ``<file>.metadata.json``.
+    """
+    p = Path(path)
+    candidates = [
+        p.with_name(p.name + ".bioa_meta.json"),
+        p.with_name(p.name + ".metadata.json"),
+        p.parent / (p.stem + ".metadata.json"),
+    ]
+    tried = set()
+    for cand in candidates:
+        if cand in tried:
+            continue
+        tried.add(cand)
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("matrix_semantics"), str):
+            return data
+        nested = data.get("semantics")
+        if isinstance(nested, dict) and isinstance(nested.get("matrix_semantics"), str):
+            return nested
+    return None
+
+
+def semantics_issues_for_inputs(
+    contract: SkillContract,
+    inputs: dict[str, str | Path],
+) -> list[dict[str, Any]]:
+    """Reject batch-corrected log-expression matrices as count/de inputs everywhere."""
+    issues: list[dict[str, Any]] = []
+    for key, raw in inputs.items():
+        path = Path(str(raw))
+        if not path.is_file():
+            continue
+        sem = matrix_semantics_for_path(path)
+        if not sem:
+            continue
+        ms = str(
+            sem.get("matrix_semantics")
+            or (sem.get("semantics") or {}).get("matrix_semantics")
+            or ""
+        )
+        if ms != "log_expression_batch_adjusted":
+            continue
+        input_spec = contract.inputs.get(key)
+        profile = resolve_profile(input_spec) if input_spec is not None else None
+        if contract.name == "differential_expression" or profile in {
+            "counts_matrix", "expression_matrix", "counts"
+        }:
+            issues.append(_issue(
+                "batch_corrected_matrix_forbidden",
+                "block",
+                f"输入 {key}（{path.name}）的 Artifact Metadata 声明 matrix_semantics="
+                "log_expression_batch_adjusted（removeBatchEffect log-expression/log2-CPM）。"
+                "严禁将其作为 DESeq2/edgeR/limma-voom 的 raw counts 或 differential_expression 输入；"
+                "DE 必须使用原始 raw counts + 完整 metadata（可估计时把 batch 作为模型协变量），"
+                "完全混杂设计阻断。该矩阵仅限明确标记的探索性分析/可视化。",
+                matrix_semantics=ms,
+                count_based_de_allowed=False,
+                semantics_source=sem.get("semantics_source") or "artifact_metadata",
+            ))
+    return issues
+
+
+def _validate_duplicate_annotation(
+    annotation_path: str | Path,
+    duplicate_ids: list[str],
+) -> tuple[bool, str, dict[str, Any]]:
+    """Validate reliable gene annotation for duplicate gene-ID aggregation.
+
+    Requires columns gene_id, feature_id, start, end; every duplicated gene ID
+    must be annotated with at least as many distinct feature intervals as
+    duplicate occurrences, and intervals must be pairwise non-overlapping.
+    """
+    try:
+        header, rows = read_table(annotation_path)
+    except Exception as exc:
+        return False, f"gene_annotation 无法读取：{exc}", {}
+    norm_map = {_norm(h): h for h in header}
+
+    def _col(aliases: set[str]) -> str | None:
+        for h in header:
+            if _norm(h) in {_norm(a) for a in aliases}:
+                return h
+        return None
+
+    gene_col = _col({"gene_id", "gene", "geneid"})
+    feature_col = _col({"feature_id", "feature", "featureid", "exon_id", "segment_id"})
+    start_col = _col({"start", "feature_start", "pos_start", "begin"})
+    end_col = _col({"end", "feature_end", "pos_end", "stop"})
+    missing_cols = [
+        name for name, col in (
+            ("gene_id", gene_col), ("feature_id", feature_col),
+            ("start", start_col), ("end", end_col),
+        ) if col is None
+    ]
+    if missing_cols:
+        return False, f"gene_annotation 缺少必需列 {missing_cols}（需要 gene_id, feature_id, start, end）", {}
+    gi, fi = header.index(gene_col), header.index(feature_col)
+    si, ei = header.index(start_col), header.index(end_col)
+    features: list[str] = []
+    by_gene: dict[str, list[tuple[float, float, str]]] = {}
+    for row in rows:
+        if gi >= len(row) or fi >= len(row) or si >= len(row) or ei >= len(row):
+            continue
+        gid = row[gi].strip()
+        fid = row[fi].strip()
+        if not gid or not fid:
+            continue
+        features.append(fid)
+        try:
+            start = float(row[si])
+            end = float(row[ei])
+        except ValueError:
+            return False, f"gene_annotation 坐标非数值：gene={gid!r}, feature={fid!r}", {}
+        if not (start < end):
+            return False, f"gene_annotation 坐标非法（start>=end）：gene={gid!r}, feature={fid!r}", {}
+        by_gene.setdefault(gid, []).append((start, end, fid))
+    if len(features) != len(set(features)):
+        return False, "gene_annotation 中存在重复 feature_id，无法确认为独立非重叠 feature", {}
+    missing = [g for g in duplicate_ids if g not in by_gene]
+    if missing:
+        return False, f"gene_annotation 未覆盖重复 gene_id：{missing[:10]}", {}
+    insufficient = [g for g in duplicate_ids if len({f for _s, _e, f in by_gene[g]}) < 2]
+    if insufficient:
+        return False, f"gene_annotation 中以下重复 gene_id 的独立 feature 数不足 2：{insufficient[:10]}", {}
+    for gid in duplicate_ids:
+        intervals = sorted(by_gene[gid], key=lambda x: (x[0], x[1]))
+        for prev, cur in zip(intervals, intervals[1:]):
+            if cur[0] < prev[1]:
+                return False, (
+                    f"gene_annotation 中 gene_id={gid!r} 的 feature 区间重叠："
+                    f"{prev[2]}[{prev[0]},{prev[1]}] vs {cur[2]}[{cur[0]},{cur[1]}]"
+                ), {}
+    return True, "", {"gene_ids": duplicate_ids, "n_features": len(features)}
+
+
+def apply_duplicate_gene_policy(
+    report: dict[str, Any],
+    *,
+    contract: SkillContract,
+    inputs: dict[str, str | Path],
+    params: dict[str, Any] | None,
+) -> None:
+    """Downgrade duplicate-gene blockers to explicit, annotated aggregation only."""
+    params = dict(params or {})
+    policy = str(params.get("duplicate_gene_policy") or "error").strip().lower()
+    dup_entries = []
+    for key, item in (report.get("inputs") or {}).items():
+        for issue in item.get("issues") or []:
+            if issue.get("code") == "duplicate_gene_ids" and issue.get("severity") == "block":
+                dup_entries.append((key, item, issue))
+    if not dup_entries:
+        return
+
+    def _refresh_question() -> None:
+        report["question"] = _blocked_question(contract, report.get("inputs") or {})
+
+    if policy not in ("sum", "mean"):
+        return  # keep strict blocker; message already explains explicit policy requirement
+    annotation_path = inputs.get("gene_annotation")
+    if not annotation_path or not Path(str(annotation_path)).is_file():
+        for _key, _item, issue in dup_entries:
+            issue["message"] = (
+                "存在重复 gene_id；显式 aggregation policy=%s 需要提供可靠 gene_annotation 输入"
+                "（列：gene_id, feature_id, start, end），确认同一 gene 且 feature 互不重叠后才能聚合；"
+                "相同 gene_symbol 但不同 gene_id 必须保留独立记录。" % policy
+            )
+        _refresh_question()
+        return
+    all_dup_ids: list[str] = []
+    for _key, _item, issue in dup_entries:
+        for g in (issue.get("duplicate_ids") or []):
+            if g not in all_dup_ids:
+                all_dup_ids.append(g)
+    ok, reason, _details = _validate_duplicate_annotation(annotation_path, all_dup_ids)
+    if not ok:
+        for _key, _item, issue in dup_entries:
+            issue["message"] = (
+                f"显式 duplicate_gene_policy={policy} 被拒绝（gene_annotation 校验失败）：{reason}。"
+                "仅当可靠 annotation 确认同一 gene 且 feature 互不重叠时才允许聚合。"
+            )
+        _refresh_question()
+        return
+    op_name = "dedupe_first_column_sum" if policy == "sum" else "dedupe_first_column_mean"
+    for key, item, issue in dup_entries:
+        issues = list(item.get("issues") or [])
+        issues = [i for i in issues if i is not issue]
+        issues.append(_issue(
+            "duplicate_gene_ids_aggregated", "adapt",
+            f"已显式启用 duplicate_gene_policy={policy}，并依据 gene_annotation（{Path(str(annotation_path)).name}）"
+            "验证重复 gene_id 属于同一 gene 且 feature 互不重叠；聚合操作将记录于 adaptation provenance。",
+            policy=policy,
+            annotation_path=str(Path(str(annotation_path)).resolve()),
+            duplicated_ids=all_dup_ids[:50],
+        ))
+        item["issues"] = issues
+        plan = list(item.get("plan") or [])
+        plan.append({"op": op_name, "params": {}})
+        item["plan"] = plan
+        item["status"] = "adaptable"
+    report["status"] = "adaptable"
+    report["question"] = None
 
 
 def _has_data_quality_block(report: dict[str, Any]) -> bool:
@@ -1747,28 +2233,112 @@ def _has_data_quality_block(report: dict[str, Any]) -> bool:
     return False
 
 
+def evaluate_pre_analysis_qc(
+    contract: SkillContract,
+    inputs: dict[str, str | Path],
+    params: dict[str, Any] | None = None,
+    *,
+    expression_scale: str | None = None,
+):
+    """Deterministic pre-execution Scientific QC over declared skill inputs.
+
+    Returns a ``bioa.validation.models.QCReport`` (or None if unavailable).
+    This is the single pre-execution QC policy gate used before approval and
+    again defensively inside execution.
+    """
+    from bioa.validation.input_qc import run_input_qc
+
+    target_profiles: dict[str, str] = {}
+    for key, spec in contract.inputs.items():
+        prof = resolve_profile(spec)
+        if prof:
+            target_profiles[key] = prof
+    return run_input_qc(
+        inputs,
+        target_profiles=target_profiles,
+        params=dict(params or {}),
+        expression_scale=expression_scale,
+        skill_name=contract.name,
+    )
+
+
+def _qc_block_question(qc: Any, existing: str | None = None) -> str:
+    lines: list[str] = []
+    if existing:
+        lines.append(existing)
+    lines.append("执行前科学 QC 阻断以下问题（BLOCKER）：")
+    for issue in qc.blockers:
+        lines.append(f"- [{issue.code}] {issue.message}")
+    lines.append("请修正数据/设计或显式确认处理方式后重试。")
+    return "\n".join(lines)
+
+
 def prepare_input_adaptation(
     contract: SkillContract,
     inputs: dict[str, str | Path],
     out_dir: str | Path,
     *,
     provider: Any = None,
+    params: dict[str, Any] | None = None,
+    expression_scale: str | None = None,
+    enforce_method_safety: bool = True,
 ) -> dict[str, Any]:
     """Run pre-flight; if needed apply plans and re-validate normalized copies.
 
     Deterministic plans are tried first.  When a file is blocked and an LLM
     provider is available, the LLM may compose a declarative plan from the
     fixed adapter catalogue; the plan is only accepted after the adapted output
-    passes the same deterministic input profile validation.
+    passes the same deterministic input profile validation.  After adaptation
+    a deterministic pre-analysis QC gate runs on the resulting inputs; any
+    BLOCKER aborts before proposal/execution.
     """
-    report = profile_contract_inputs(contract, inputs)
+    qc_params = dict(params or {})
+    if not enforce_method_safety:
+        qc_params.pop("method", None)
+        qc_params.pop("inference_type", None)
+    sem_issues = semantics_issues_for_inputs(contract, inputs)
+    if sem_issues:
+        msg = "执行前科学 QC 阻断以下问题（BLOCKER）：\n" + "\n".join(
+            f"- [{i.get('code')}] {i.get('message')}" for i in sem_issues
+        ) + "\n请修正数据/设计或显式确认处理方式后重试。"
+        return {
+            "status": "blocked",
+            "report": {"status": "blocked", "inputs": {
+                "__semantics__": {"issues": sem_issues, "path": "", "status": "blocked"}
+            }, "question": msg},
+            "records": [],
+            "paths": {},
+            "question": msg,
+        }
+    report = profile_contract_inputs(contract, inputs, params=qc_params)
+    apply_duplicate_gene_policy(report, contract=contract, inputs=inputs, params=qc_params)
     if report["status"] == "ok":
+        try:
+            qc = evaluate_pre_analysis_qc(
+                contract, inputs, qc_params, expression_scale=expression_scale
+            )
+        except Exception as exc:  # QC failures must be observable
+            qc = None
+            qc_error = f"{type(exc).__name__}: {exc}"
+        else:
+            qc_error = None
+        if qc is not None and not qc.ok:
+            return {
+                "status": "blocked",
+                "report": report,
+                "records": [],
+                "paths": {},
+                "question": _qc_block_question(qc),
+                "pre_qc": qc.to_dict(),
+            }
         return {
             "status": "ok",
             "report": report,
             "records": [],
             "paths": {},
             "question": None,
+            "pre_qc": qc.to_dict() if qc is not None else None,
+            "pre_qc_error": qc_error,
         }
     if report["status"] == "blocked":
         original_report = report
@@ -1799,6 +2369,11 @@ def prepare_input_adaptation(
                         ]
                         if details:
                             record["details"] = details
+                    qc_result = _finalize_adapted_qc(
+                        contract, mapping, llm_records, qc_params, expression_scale
+                    )
+                    if qc_result.get("blocked"):
+                        return qc_result
                     return {
                         "status": "adapted",
                         "report": original_report,
@@ -1809,6 +2384,7 @@ def prepare_input_adaptation(
                         },
                         "question": None,
                         "llm_planned": True,
+                        **{k: v for k, v in qc_result.items() if k in ("pre_qc", "pre_qc_error")},
                     }
             except (AdapterError, OSError, ValueError):
                 pass
@@ -1857,6 +2433,11 @@ def prepare_input_adaptation(
             "paths": {},
             "question": question,
         }
+    qc_result = _finalize_adapted_qc(
+        contract, mapping, records, qc_params, expression_scale
+    )
+    if qc_result.get("blocked"):
+        return qc_result
     return {
         "status": "adapted",
         "report": report,
@@ -1867,4 +2448,41 @@ def prepare_input_adaptation(
             for record in records
         },
         "question": None,
+        **{k: v for k, v in qc_result.items() if k in ("pre_qc", "pre_qc_error")},
     }
+
+
+def _finalize_adapted_qc(
+    contract: SkillContract,
+    mapping: dict[str, str],
+    records: list[dict[str, Any]],
+    params: dict[str, Any] | None,
+    expression_scale: str | None,
+) -> dict[str, Any]:
+    """Run pre-analysis QC on the final (adapted) input mapping."""
+    try:
+        qc = evaluate_pre_analysis_qc(
+            contract, mapping, params, expression_scale=expression_scale
+        )
+    except Exception as exc:
+        return {
+            "blocked": False,
+            "pre_qc": None,
+            "pre_qc_error": f"{type(exc).__name__}: {exc}",
+        }
+    result: dict[str, Any] = {
+        "blocked": False,
+        "pre_qc": qc.to_dict() if qc is not None else None,
+        "pre_qc_error": None,
+    }
+    if qc is not None and not qc.ok:
+        result.update({
+            "blocked": True,
+            "status": "blocked",
+            "report": {"status": "blocked", "inputs": {}, "question": None},
+            "records": records,
+            "paths": {},
+            "question": _qc_block_question(qc),
+            "pre_qc": qc.to_dict(),
+        })
+    return result

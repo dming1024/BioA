@@ -195,13 +195,36 @@ def test_de_tolerates_na_and_duplicate_genes_and_space_labels(tmp_path):
         for title, grp in zip(TITLES, GROUPS):
             writer.writerow([title, grp])
     ws = TaskWorkspace.create(tmp_path / "ws", "p", "de")
-    result = run_skill(
+    # Default strict policy: duplicate gene IDs block unless reliable gene
+    # annotation + explicit duplicate_gene_policy are supplied.
+    result_blocked = run_skill(
         registry.get("differential_expression"),
         inputs={"counts": counts, "group": group},
         params={
             "contrast": "DCIS_fibroblast_vs_IDC_fibroblast",
             "method": "edger",
             "expression_type": "other",
+        },
+        workspace=TaskWorkspace.create(tmp_path / "ws_blocked", "p", "de_blocked"),
+    )
+    assert not result_blocked.ok
+    assert "duplicate gene IDs detected" in result_blocked.stderr
+    assert not (tmp_path / "ws_blocked" / "outputs" / "de_summary.json").exists()
+
+    annotation = tmp_path / "gene_annotation.csv"
+    with annotation.open("w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["gene_id", "feature_id", "start", "end", "gene_symbol"])
+        w.writerow(["g01", "g01_feature_a", "1", "100", "GENE01"])
+        w.writerow(["g01", "g01_feature_b", "200", "300", "GENE01"])
+    result = run_skill(
+        registry.get("differential_expression"),
+        inputs={"counts": counts, "group": group, "gene_annotation": annotation},
+        params={
+            "contrast": "DCIS_fibroblast_vs_IDC_fibroblast",
+            "method": "edger",
+            "expression_type": "other",
+            "duplicate_gene_policy": "sum",
         },
         workspace=ws,
     )
@@ -236,14 +259,16 @@ def test_preflight_and_adaptation_for_gse_like_counts(tmp_path):
         for title, grp in zip(TITLES, GROUPS):
             writer.writerow([title, grp])
     report = profile_contract_inputs(contract, {"counts": counts, "group": group})
-    assert report["status"] == "adaptable"
+    # Duplicate gene IDs block by default; no unconditional sum aggregation.
+    assert report["status"] == "blocked"
     c_res = report["inputs"]["counts"]
     ops = [op["op"] for op in c_res["plan"]]
     assert "drop_blank_rows" in ops
-    assert "dedupe_first_column_sum" in ops
+    assert "dedupe_first_column_sum" not in ops
     assert c_res["observed"]["n_rows"] == 63
     codes = {issue["code"] for issue in c_res["issues"]}
     assert {"missing_gene_ids", "duplicate_gene_ids"} <= codes
+    assert any(i["code"] == "duplicate_gene_ids" and i["severity"] == "block" for i in c_res["issues"])
 
 
 def test_llm_input_matcher_rejects_series_matrix_for_group(tmp_path):
@@ -320,6 +345,38 @@ def test_derive_group_and_end_to_end_rules_flow(tmp_path):
         content="比较 DCIS fibroblast 和 IDC fibroblast 做差异分析，分组用 cell subtype",
         settings=settings,
     )
+    # Raw supplementary counts contain duplicate g01 -> strict BLOCKER before
+    # execution; no silent dedupe.
+    assert turn.state == "interview", turn.assistant
+    assert "重复基因" in turn.assistant or "duplicate_gene" in turn.assistant
+
+    # With duplicate-free counts the same end-to-end group-derivation flow
+    # still completes (regression coverage retained).
+    clean_dir = tmp_path / "data_clean"
+    clean_dir.mkdir()
+    _write_series_matrix(clean_dir / "GSE_test_series_matrix.txt.gz")
+    with gzip.open(data_dir / "raw_counts.csv.gz", "rt", encoding="utf-8-sig") as src:
+        reader = list(csv.reader(src))
+    header, body = reader[0], reader[1:]
+    dedup_body = []
+    seen = set()
+    for row in body:
+        gid = row[0].strip()
+        if not gid or gid.upper() == "NA" or gid in seen:
+            continue
+        seen.add(gid)
+        dedup_body.append(row)
+    with gzip.open(clean_dir / "raw_counts.csv.gz", "wt", encoding="utf-8", newline="") as dst:
+        writer = csv.writer(dst)
+        writer.writerow(header)
+        writer.writerows(dedup_body)
+    init_runtime(settings)
+    project2 = create_project("geo_supp_clean", str(clean_dir))
+    turn = send_message(
+        project2.id,
+        content="比较 DCIS fibroblast 和 IDC fibroblast 做差异分析，分组用 cell subtype",
+        settings=settings,
+    )
     assert turn.state == "awaiting_execution_approval", turn.assistant
     assert turn.skill == "differential_expression"
     assert turn.proposal["params"]["contrast"] == "DCIS fibroblast_vs_IDC fibroblast"
@@ -331,10 +388,10 @@ def test_derive_group_and_end_to_end_rules_flow(tmp_path):
         for rec in turn.proposal.get("adaptation", [])
         for op in rec.get("ops", [])
     }
-    assert {"drop_blank_rows", "dedupe_first_column_sum"} <= ops
+    assert "drop_blank_rows" in ops or not ops
     assert "derived group table" in (turn.note or "")
 
-    turn = send_message(project.id, content="确认", settings=settings)
+    turn = send_message(project2.id, content="确认", settings=settings)
     assert turn.state == "completed", turn.assistant
     assert turn.execution_ok is True
     summary = turn.execution["summary"]
@@ -384,7 +441,11 @@ def test_extract_skill_with_counts_and_generic_handoff(tmp_path):
         for rec in turn.proposal.get("adaptation", [])
         for op in rec.get("ops", [])
     }
-    assert {"drop_blank_rows", "dedupe_first_column_sum"} <= ops
+    # GEO extract aggregates duplicate IDs internally under its explicit,
+    # auditable duplicate_gene_policy config; no global adapter dedupe op.
+    assert "drop_blank_rows" in ops
+    assert "dedupe_first_column_sum" not in ops
+    assert turn.proposal["params"].get("duplicate_gene_policy", "sum") in {"sum", "first", "mean"}
 
     turn = send_message(project.id, content="确认", settings=settings)
     assert turn.state == "completed", turn.assistant
@@ -407,24 +468,30 @@ def test_extract_skill_with_counts_and_generic_handoff(tmp_path):
         content="比较 DCIS fibroblast 和 IDC fibroblast 做差异分析，用 edger",
         settings=settings,
     )
+    # Step 1 policy: count-based edger/DEseq2 on non-count input is blocked
+    # pre-execution unless the user explicitly confirms an exploratory override.
+    assert turn.skill == "differential_expression"
+    assert turn.state == "interview", turn.assistant
+    assert turn.proposal is None
+    assert "limma" in turn.assistant and "edger" in turn.assistant.lower()
+
+    turn = send_message(project.id, content="改用 limma", settings=settings)
     assert turn.skill == "differential_expression"
     assert turn.state == "awaiting_execution_approval", turn.assistant
     assert turn.proposal["inputs"]["counts"] == artifacts["counts"]
     assert turn.proposal["inputs"]["group"] == artifacts["group"]
     assert turn.proposal["params"]["contrast"] == "DCIS fibroblast_vs_IDC fibroblast"
     assert turn.proposal["params"]["expression_type"] == "other"
-    assert turn.proposal["params"]["method"] == "edger"
+    assert turn.proposal["params"]["method"] == "limma"
+    assert turn.proposal["params"]["inference_type"] == "exploratory"
     assert any(
-        "非 counts" in warning and "edger" in warning
+        "非 counts" in warning
         for warning in turn.proposal.get("warnings", [])
     )
-    assert "风险提示" in turn.assistant
 
     turn = send_message(project.id, content="确认", settings=settings)
     assert turn.state == "completed", turn.assistant
     assert turn.execution_ok is True
-    assert turn.execution["summary"]["method"] == "edger"
-    assert turn.execution["summary"]["requested_method"] == "edger"
+    assert turn.execution["summary"]["method"] == "limma"
     assert turn.execution["summary"]["n_tested"] == 60
     assert turn.execution["summary"]["inference_type"] == "exploratory"
-    assert "风险提示" in turn.assistant

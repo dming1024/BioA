@@ -252,6 +252,9 @@
   dup <- duplicated(genes)
   n_deduped <- sum(dup)
   if (any(dup)) {
+    if (tolower(policy) == "error") {
+      stop("duplicate gene IDs detected; default duplicate_gene_policy=error blocks automatic aggregation. Set an explicit policy (sum/mean/max/first) after confirming these rows are the same gene; same gene_symbol with different gene_id must remain separate.")
+    }
     ord <- unique(genes)
     groups <- match(genes, ord)
     if (tolower(policy) == "first") {
@@ -399,7 +402,7 @@
 }
 
 .rda_matrix_from_df <- function(df, transposed, params, warnings) {
-  policy <- .rda_first(params$duplicate_gene_policy, "sum")
+  policy <- .rda_first(params$duplicate_gene_policy, "error")
   dropped_annotations <- character(0)
   if (transposed) {
     samples <- .rda_trim(df[[1L]])
@@ -544,7 +547,7 @@
   genes <- genes[keep]
   values <- values[keep]
   if (!length(genes)) stop("no valid gene rows found")
-  policy <- .rda_first(params$duplicate_gene_policy, "sum")
+  policy <- .rda_first(params$duplicate_gene_policy, "error")
   if (anyDuplicated(genes)) {
     ord <- unique(genes)
     if (tolower(policy) == "first") {
@@ -828,7 +831,7 @@ run_expression_import <- function(inputs, params, output_dir) {
     n_files <- length(files)
     expression_source_desc <- basename(source_path)
     header_mode <- .rda_first(params$header, "auto")
-    policy <- .rda_first(params$duplicate_gene_policy, "sum")
+    policy <- .rda_first(params$duplicate_gene_policy, "error")
     sampled <- list()
     sample_ids <- character(0)
     rel_paths <- character(0)

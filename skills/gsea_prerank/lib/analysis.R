@@ -118,49 +118,102 @@
 }
 
 run_gsea_prerank <- function(inputs, params, output_dir) {
-  df <- .rda_read_table(inputs$de_result)
-  cn <- tolower(colnames(df))
-  if (!all(c("gene", "logfc") %in% cn)) {
-    stop(sprintf("de_result must have columns gene, logFC; found: %s",
-                 paste(colnames(df), collapse = ", ")))
-  }
-  gene <- as.character(df[[match("gene", cn)]])
-  logfc <- suppressWarnings(as.numeric(df[[match("logfc", cn)]]))
-
+  input_kind <- "de_result_table"
+  rank_direction <- "logFC > 0 = up, logFC < 0 = down"
+  ranked_path <- if (!is.null(inputs$ranked_genes)) as.character(inputs$ranked_genes)[1] else ""
+  de_path <- if (!is.null(inputs$de_result)) as.character(inputs$de_result)[1] else ""
   metric <- tolower(as.character(params$ranking_metric)[1])
-  if (!metric %in% c("signed_logp", "logfc")) {
-    stop("ranking_metric must be signed_logp or logfc")
+  if (is.na(metric) || !nzchar(metric)) metric <- "signed_logp"
+  if (!metric %in% c("signed_logp", "logfc", "rank_metric")) {
+    stop("ranking_metric must be signed_logp, logfc or rank_metric")
   }
-  if (metric == "signed_logp") {
-    pidx <- if ("pvalue" %in% cn) match("pvalue", cn)
-            else if ("padj" %in% cn) match("padj", cn)
-            else NA_integer_
-    if (is.na(pidx)) {
-      stop("de_result needs pvalue or padj for signed_logp ranking")
+  if (nzchar(ranked_path)) {
+    input_kind <- "ranked_gene_list"
+    rank_direction <- "positive rank_metric = up, negative rank_metric = down"
+    df <- .rda_read_table(ranked_path)
+    cn <- tolower(colnames(df))
+    gidx <- which(cn %in% c("gene_id", "gene", "gene_symbol", "symbol", "feature"))
+    if (!length(gidx)) {
+      stop(sprintf("ranked_genes must have a gene identifier column (gene_id/gene/gene_symbol); found: %s",
+                   paste(colnames(df), collapse = ", ")))
     }
-    p <- suppressWarnings(as.numeric(df[[pidx]]))
-    p[!is.finite(p) | p <= 0] <- .Machine$double.xmin
-    p[p > 1] <- 1
-    score <- sign(logfc) * -log10(p)
+    gene <- as.character(df[[gidx[1]]])
+    midx <- NA_integer_
+    for (cand in c("rank_metric", "rank_score", "score", "stat",
+                   "logfc", "log2foldchange", "lfc")) {
+      idx <- match(cand, cn)
+      if (!is.na(idx)) {
+        midx <- idx
+        break
+      }
+    }
+    if (is.na(midx)) {
+      stop("ranked_genes must have a signed rank metric column (e.g. rank_metric)")
+    }
+    score <- suppressWarnings(as.numeric(df[[midx]]))
+    if ("rank" %in% cn) {
+      rvals <- suppressWarnings(as.numeric(df[[match("rank", cn)]]))
+      if (any(is.na(rvals))) stop("ranked_genes rank column contains missing or non-numeric values")
+      if (anyDuplicated(rvals)) stop("ranked_genes rank column contains duplicate ranks")
+      ord_r <- order(rvals)
+      sm <- score[ord_r]
+      sm <- sm[is.finite(sm)]
+      if (length(sm) > 1L) {
+        d <- diff(sm)
+        tol <- 1e-6 * pmax(1, abs(sm[-1]))
+        if (any(d > tol)) {
+          stop("ranked_genes rank direction inconsistent: rank ascending must match descending signed rank_metric")
+        }
+      }
+    }
+    keep <- !is.na(gene) & nzchar(gene) & is.finite(score)
+    gene <- gene[keep]
+    score <- score[keep]
+    if (length(gene) < 2L) stop("fewer than 2 genes with valid ranking scores")
+    if (anyDuplicated(gene)) stop("ranked_genes contains duplicate gene identifiers")
+    stats_vec <- stats::setNames(score, gene)
+    metric <- "rank_metric"
+    logfc <- score
+  } else if (nzchar(de_path)) {
+    df <- .rda_read_table(de_path)
+    cn <- tolower(colnames(df))
+    if (!all(c("gene", "logfc") %in% cn)) {
+      stop(sprintf("de_result must have columns gene, logFC; found: %s",
+                   paste(colnames(df), collapse = ", ")))
+    }
+    gene <- as.character(df[[match("gene", cn)]])
+    logfc <- suppressWarnings(as.numeric(df[[match("logfc", cn)]]))
+    if (metric == "signed_logp") {
+      pidx <- if ("pvalue" %in% cn) match("pvalue", cn)
+              else if ("padj" %in% cn) match("padj", cn)
+              else NA_integer_
+      if (is.na(pidx)) {
+        stop("de_result needs pvalue or padj for signed_logp ranking")
+      }
+      p <- suppressWarnings(as.numeric(df[[pidx]]))
+      p[!is.finite(p) | p <= 0] <- .Machine$double.xmin
+      p[p > 1] <- 1
+      score <- sign(logfc) * -log10(p)
+    } else {
+      score <- logfc
+    }
+    keep <- !is.na(gene) & nzchar(gene) & is.finite(logfc) & is.finite(score)
+    gene <- gene[keep]
+    score <- score[keep]
+    if (length(gene) < 2L) stop("fewer than 2 genes with valid ranking scores")
+    ord <- order(-abs(score), gene)
+    gene <- gene[ord]
+    score <- score[ord]
+    uniq <- !duplicated(gene)
+    gene <- gene[uniq]
+    score <- score[uniq]
+    stats_vec <- stats::setNames(score, gene)
+    stats_vec <- stats_vec[!is.na(stats_vec) & is.finite(stats_vec)]
+    if (length(stats_vec) < 2L) stop("fewer than 2 unique genes with valid scores")
   } else {
-    score <- logfc
+    stop("gsea_prerank requires either de_result or ranked_genes input")
   }
-
-  keep <- !is.na(gene) & nzchar(gene) & is.finite(logfc) & is.finite(score)
-  gene <- gene[keep]
-  score <- score[keep]
-  if (length(gene) < 2L) stop("fewer than 2 genes with valid ranking scores")
-
-  # Deduplicate gene ids deterministically: keep the largest |score|.
-  ord <- order(-abs(score), gene)
-  gene <- gene[ord]
-  score <- score[ord]
-  uniq <- !duplicated(gene)
-  gene <- gene[uniq]
-  score <- score[uniq]
-  stats_vec <- stats::setNames(score, gene)
-  stats_vec <- stats_vec[!is.na(stats_vec) & is.finite(stats_vec)]
-  if (length(stats_vec) < 2L) stop("fewer than 2 unique genes with valid scores")
+  if (metric == "rank_metric" && input_kind != "ranked_gene_list") metric <- "logfc"
 
   min_size <- as.integer(params$min_gene_set_size)[1]
   max_size <- as.integer(params$max_gene_set_size)[1]
@@ -200,8 +253,20 @@ run_gsea_prerank <- function(inputs, params, output_dir) {
   }
   if (!length(gene_sets)) stop("gene set file contained no valid GMT entries")
 
+  zero_overlap_sets <- sort(as.character(names(gene_sets)[vapply(
+    gene_sets,
+    function(g) length(intersect(unique(g), names(stats_vec))) == 0L,
+    logical(1)
+  )]))
   sets_filtered <- lapply(gene_sets, function(g) intersect(unique(g), names(stats_vec)))
   sets_filtered <- sets_filtered[vapply(sets_filtered, length, integer(1)) > 0L]
+  explicit_gmt <- !is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])
+  if (explicit_gmt && !length(sets_filtered)) {
+    stop(sprintf(
+      "zero-overlap gene-set mismatch: none of %d gene sets overlap the %d ranked genes",
+      length(gene_sets), length(stats_vec)
+    ))
+  }
 
   empty_out <- data.frame(
     pathway = character(0), size = numeric(0), ES = numeric(0),
@@ -254,9 +319,21 @@ run_gsea_prerank <- function(inputs, params, output_dir) {
   .rda_write_csv(out, file.path(output_dir, "gsea_result.csv"))
   n_sig <- sum(!is.na(out$padj) & out$padj < padj_cut)
   top_pathway <- if (nrow(out)) out$pathway[1] else NA_character_
+  n_pos <- sum(stats_vec > 0)
+  n_neg <- sum(stats_vec < 0)
+  gsea_warnings <- if (length(zero_overlap_sets)) {
+    list(sprintf(
+      "zero-overlap gene sets reported and never treated as enriched: %s",
+      paste(zero_overlap_sets, collapse = ", ")
+    ))
+  } else list()
   summary_obj <- list(
     ranking_metric = metric,
+    input_kind = input_kind,
+    rank_direction = rank_direction,
     n_genes = length(stats_vec),
+    n_positive_ranks = as.integer(n_pos),
+    n_negative_ranks = as.integer(n_neg),
     n_gene_sets = length(gene_sets),
     n_pathways_tested = nrow(out),
     n_significant_pathways = as.integer(n_sig),
@@ -264,7 +341,10 @@ run_gsea_prerank <- function(inputs, params, output_dir) {
     padj_cutoff = padj_cut,
     min_gene_set_size = min_size,
     max_gene_set_size = max_size,
-    gene_set_source = source_label
+    gene_set_source = source_label,
+    n_zero_overlap_gene_sets = length(zero_overlap_sets),
+    zero_overlap_gene_sets = as.list(zero_overlap_sets),
+    warnings = gsea_warnings
   )
   .rda_write_json(summary_obj, file.path(output_dir, "gsea_summary.json"))
 

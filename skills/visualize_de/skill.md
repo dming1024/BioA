@@ -5,7 +5,8 @@ language: r
 description: >-
   Visualize and rank genes from a differential-expression result table
   (DE_result.csv): selects top genes by significance and produces a logFC bar
-  chart plus a summary. Use when the user asks to plot/show/visualize DE genes.
+  chart or a volcano plot plus a summary. Use when the user asks to plot/show/
+  visualize DE genes or restyle/re-render a volcano plot from an existing DE table.
 triggers:
   - 可视化
   - 画图
@@ -41,10 +42,19 @@ inputs:
       description: "DE result table with columns gene, logFC, pvalue, padj (e.g. differential_expression artifact de_result)."
 params:
   properties:
+    plot_type:
+      type: string
+      enum: [bar, volcano]
+      default: bar
+      description: "Figure type: bar (top-gene logFC bar chart, default) or volcano (log2FC vs -log10 adjusted p-value). Statistics are never recomputed from the DE table."
+    title:
+      type: string
+      default: ""
+      description: "Optional figure title (e.g. 'Drug response'). Empty uses the default title."
     top_n:
       type: integer
       default: 20
-      description: "Number of top genes to plot."
+      description: "Number of top genes to include in top_genes table; for volcano also the number of genes labeled."
     lfc_cutoff:
       type: number
       default: 1.0
@@ -134,6 +144,11 @@ environment:
 
 dependencies:
   r_packages: [ggplot2, jsonlite]
+
+preconditions:
+  min_rows: 2
+scientific_constraints:
+  - "Visualization must use an existing DE result table and never re-run or alter differential-expression statistics."
 ---
 
 # visualize_de

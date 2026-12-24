@@ -81,7 +81,10 @@ class DataInterviewer:
             scale = {
                 "counts_like": "counts",
                 "log_like": "logcpm",
-                "continuous_nonnegative": "tpm",
+                # Continuous non-negative values cannot distinguish TPM vs FPKM;
+                # do not assert TPM from values alone (dataset_flow may refine
+                # from filename/column hints).
+                "continuous_nonnegative": "other",
             }.get(hint or "")
             if scale:
                 # Inferred only; never auto-confirmed.

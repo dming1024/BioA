@@ -394,8 +394,31 @@ run_batch_correction <- function(inputs, params, output_dir) {
     pc1_variance_pct_after = after_coords$var1,
     pc2_variance_pct_before = before_coords$var2,
     pc2_variance_pct_after = after_coords$var2,
+    matrix_semantics = "log_expression_batch_adjusted",
+    count_based_de_allowed = FALSE,
+    allowed_uses = as.list(c("exploratory_analysis", "visualization")),
+    input_scale = "log2_cpm",
+    output_scale = "log2_cpm_batch_adjusted",
+    semantics_source = "artifact_metadata",
+    provenance_note = "AUTHORITATIVE: Artifact Metadata + Provenance; numeric heuristics are auxiliary only",
     warnings = as.list(warnings)
   )
+  matrix_meta <- list(
+    semantics_version = "bioa.matrix_semantics/v1",
+    matrix_semantics = "log_expression_batch_adjusted",
+    count_based_de_allowed = FALSE,
+    allowed_uses = as.list(c("exploratory_analysis", "visualization")),
+    forbidden_uses = as.list(c("raw_counts", "deseq2", "edger", "limma_voom_de")),
+    input_scale = "log2_cpm",
+    output_scale = "log2_cpm_batch_adjusted",
+    method = "limma::removeBatchEffect",
+    batch_field = batch_field_used,
+    group_field = group_field_used,
+    n_samples = ncol(log_expr),
+    n_genes = nrow(log_expr),
+    semantics_source = "artifact_metadata"
+  )
+  .rda_write_json(matrix_meta, file.path(output_dir, "corrected_expression.metadata.json"))
   .rda_write_json(summary_obj, file.path(output_dir, "batch_summary.json"))
   cat(sprintf("[batch_correction] batches=%d samples=%d genes=%d warnings=%d\n",
               nlevels(batch_factor), ncol(log_expr), nrow(log_expr), length(warnings)))
