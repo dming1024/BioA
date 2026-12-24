@@ -570,11 +570,13 @@ class StatusBar(Horizontal):
         *,
         project: dict[str, Any] | None = None,
         settings: Any = None,
+        jobs: list[Any] | None = None,
     ) -> None:
         left = Text()
         colors = {
             "idle": R.SUCCESS,
             "busy": R.ACCENT,
+            "background": R.ACCENT,
             "pending": R.WARNING,
             "error": R.ERROR,
             "warn": R.WARNING,
@@ -583,13 +585,25 @@ class StatusBar(Horizontal):
         labels = {
             "idle": "就绪",
             "busy": "运行中",
+            "background": "后台运行中",
             "pending": "待确认",
             "error": "出错",
             "warn": "提示",
         }
-        dot = "◐" if state == "busy" else "●"
+        dot = "◐" if state in ("busy", "background") else "●"
         left.append(f" {dot} ", style=f"bold {color}")
         left.append(labels.get(state, state), style=color)
+        active = [j for j in (jobs or []) if getattr(j, "active", False)]
+        if active:
+            job = active[0]
+            stage = (
+                getattr(job, "current_message", None)
+                or getattr(job, "label", None)
+                or "分析"
+            )
+            left.append(" ", style="")
+            left.append(f"({len(active)}) ", style=f"bold {R.INFO}")
+            left.append(str(stage)[:36], style=R.SUBTLE)
         self.query_one("#status-left", Static).update(left)
 
         mid = Text()

@@ -65,7 +65,6 @@ def test_run_manifest_and_replay_reproduce_artifact_hashes(tmp_path):
     manifest_path = (
         data_dir
         / "BioA_results"
-        / "explore_data"
         / f"run_manifest_{run_id}.json"
     )
     assert manifest_path.is_file()

@@ -29,7 +29,7 @@ from bioa.agent.memory import (
 )
 from bioa.agent.style import current_style, merge_style
 from bioa.db.models import Artifact, Project, Task
-from bioa.execution.workspace import resolve_project_output_root
+from bioa.execution.outputs import resolve_output_root
 from bioa.presentation.figure_manager import FigureManager
 from bioa.presentation.style import resolve_style
 
@@ -264,13 +264,10 @@ def _renderer_style(style: dict[str, Any], highlight: list[str]) -> dict[str, An
     return out
 
 
-def _outputs_root(project: Project, settings: Any) -> Path:
-    root = resolve_project_output_root(
-        project.data_root,
-        mode=settings.output_mode,
-        dirname=settings.results_dirname,
-        create=True,
-    )
+def _outputs_root(
+    project: Project, settings: Any, db: Session | None = None
+) -> Path:
+    root = resolve_output_root(db, project, settings, create=True)
     if root is not None:
         return root
     return Path(settings.data_dir) / "workspaces" / project.id / "outputs"
@@ -436,7 +433,7 @@ def apply_presentation_update(
 
     plan = SKILL_FIGURE_PLANS.get(skill) or []
     manager = FigureManager()
-    out_dir = _outputs_root(project, settings) / skill
+    out_dir = _outputs_root(project, settings, db)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     rendered: list[tuple[str, Any, str]] = []

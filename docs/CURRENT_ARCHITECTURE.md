@@ -38,7 +38,7 @@ skills/<name>/skill.md (YAML 契约 + Markdown 指令) + lib/analysis.R
   `data_inspections`, `project_files`，以及预留的空表 `executions`,
   `approval_records`, `analysis_plans`。
 - 文件系统：
-  - `<data_root>/BioA_results/<skill>/`：用户可见产物 + `run_manifest_<run_id>.json` + `logs/`
+  - `<用户指定目录，默认 data_root/BioA_results>/`：所有技能共享的扁平产物目录 + `run_manifest_<run_id>.json` + `logs/`
   - `data/workspaces/<project_id>/_runs/<run_id>/`：输入只读副本、run.R、run_spec.json、outputs、logs
   - `data/workspaces/<project_id>/normalized/<skill>/<task_id>/`：适配后的规范化 CSV
 

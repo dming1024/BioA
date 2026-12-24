@@ -72,10 +72,16 @@ def _plain(renderable) -> str:
 async def _wait_idle(app: BioAApp, pilot, timeout: float = 120.0) -> None:
     await pilot.pause(0.05)
     deadline = time.time() + timeout
-    while (app.busy or app._thinking is not None) and time.time() < deadline:
+    while (
+        app.busy
+        or app._thinking is not None
+        or app.active_jobs
+        or app._tracked_jobs
+    ) and time.time() < deadline:
         await pilot.pause(0.05)
-    await pilot.pause(0.15)
+    await pilot.pause(0.2)
     assert not app.busy, "turn did not finish in time"
+    assert not app.active_jobs, "background job did not finish in time"
 
 
 async def _submit(app: BioAApp, pilot, text: str) -> None:
@@ -123,7 +129,7 @@ async def test_tui_welcome_slash_autocomplete_help_and_sidebar(tmp_path):
         app.composer.load_text("/")
         await pilot.pause(0.1)
         assert app.slash_menu.display is True
-        assert len(app._slash_ids) == 21
+        assert len(app._slash_ids) == 23
         await pilot.press("down", "down")
         await pilot.pause(0.05)
         assert app._slash_index == 2

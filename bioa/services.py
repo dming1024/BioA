@@ -25,6 +25,9 @@ from bioa.agent.memory import (
     upsert_project_field,
 )
 from bioa.agent.progress import progress_scope
+from bioa.core.cancellation import cancellation_scope
+from bioa.execution.outputs import OUTPUT_DIR_KEY, configured_output_dir, resolve_output_root
+from bioa.execution.workspace import RESULTS_MARKER
 from bioa.agent.project_chat import ProjectChatResult, handle_project_chat
 from bioa.core.config import Settings, get_settings
 from bioa.core.logging import setup_logging
@@ -50,6 +53,16 @@ from bioa.db.models import (
 )
 from bioa.execution.discovery import discover_project_files
 from bioa.execution.paths import combined_roots
+from bioa.jobs import (
+    JobInfo,
+    active_jobs,
+    cancel_job,
+    clear_jobs,
+    get_job,
+    list_jobs,
+    start_background_turn,
+    wait_for_job,
+)
 
 DEFAULT_PROJECT_NAME = "default"
 
@@ -281,6 +294,80 @@ def set_data_root(project_id: str, path: str) -> ProjectInfo:
         return _project_info(project)
 
 
+def set_output_dir(
+    project_id: str,
+    path: str | None,
+    *,
+    relative_to_data_root: bool = True,
+) -> ProjectInfo:
+    """Set (or clear) the unified results output directory for a project.
+
+    Passing an empty string, ``default`` or ``reset`` clears the custom setting
+    and falls back to ``<data_root>/<results_dirname>``.  Relative paths are
+    resolved against the project data root by default (or the current working
+    directory for CLI ``--output-dir``).
+    """
+    with db_base.SessionLocal() as db:
+        project = db.get(Project, project_id)
+        if project is None:
+            raise LookupError(f"未找到项目: {project_id}")
+        raw = (path or "").strip()
+        if raw.lower() in ("", "default", "reset", "auto"):
+            delete_output = db.execute(
+                select(ProjectContext).where(
+                    ProjectContext.project_id == project.id,
+                    ProjectContext.field_key == OUTPUT_DIR_KEY,
+                )
+            ).scalar_one_or_none()
+            if delete_output is not None:
+                db.delete(delete_output)
+                db.flush()
+            db.commit()
+            db.refresh(project)
+            return _project_info(project)
+        target = Path(raw).expanduser()
+        if not target.is_absolute():
+            base = (
+                Path(project.data_root)
+                if relative_to_data_root and project.data_root
+                else Path.cwd()
+            )
+            target = base / target
+        target = target.resolve()
+        if target.exists() and not target.is_dir():
+            raise ValueError(f"输出路径不是目录: {target}")
+        if project.data_root:
+            try:
+                if target == Path(project.data_root).expanduser().resolve():
+                    raise ValueError("结果目录不能与数据目录相同，请使用子目录或独立目录")
+            except OSError:
+                pass
+        target.mkdir(parents=True, exist_ok=True)
+        marker = target / RESULTS_MARKER
+        try:
+            if not marker.exists():
+                marker.write_text("BioA results directory\n", encoding="utf-8")
+        except OSError:
+            pass
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=OUTPUT_DIR_KEY,
+            value=str(target),
+            status="user_confirmed",
+            source="user_text",
+            evidence=str(target),
+        )
+        db.commit()
+        db.refresh(project)
+        return _project_info(project)
+
+
+# Convenient aliases for callers/tests that use alternative naming.
+set_results_dir = set_output_dir
+set_output_directory = set_output_dir
+
+
 def _project_files(db, project: Project, settings: Settings) -> list[dict[str, Any]]:
     if not project.data_root:
         return []
@@ -356,12 +443,21 @@ def project_view(project_id: str, settings: Settings | None = None) -> dict[str,
             ).scalars()
         ]
         pending = _pending_payload(db, project.id)
+        explicit_output = configured_output_dir(db, project.id, cfg)
+        try:
+            output_root = resolve_output_root(db, project, cfg, create=False)
+        except Exception:
+            output_root = None
         return {
             "project": {
                 "id": project.id,
                 "name": project.name,
                 "data_root": project.data_root,
+                "output_dir": str(output_root) if output_root is not None else None,
+                "output_dir_custom": bool(explicit_output),
             },
+            "output_dir": str(output_root) if output_root is not None else None,
+            "output_dir_custom": bool(explicit_output),
             "files": files,
             "context": context,
             "artifacts": artifacts,
@@ -452,6 +548,7 @@ def send_message(
     settings: Settings | None = None,
     llm: Any | None = None,
     progress: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: Any | None = None,
 ) -> TurnResult:
     """Run one conversational turn. Safe to call from a worker thread.
 
@@ -464,7 +561,7 @@ def send_message(
         project = db.get(Project, project_id)
         if project is None:
             raise LookupError(f"未找到项目: {project_id}")
-        with progress_scope(progress):
+        with progress_scope(progress), cancellation_scope(cancel_event):
             result = handle_project_chat(
                 db,
                 project,
@@ -570,10 +667,27 @@ def _project_workspace_dir(settings: Settings, project_id: str) -> Path | None:
     return target
 
 
-def _project_results_dir(settings: Settings, data_root: str | None) -> Path | None:
-    if not data_root:
-        return None
+def _project_results_dir(
+    db,
+    settings: Settings,
+    data_root: str | None,
+    *,
+    project: Project | None = None,
+) -> Path | None:
+    """Resolve the user-facing results directory for cleanup previews."""
     try:
+        if project is not None:
+            root = resolve_output_root(db, project, settings, create=False)
+            if root is not None:
+                if data_root:
+                    try:
+                        if root.resolve() == Path(data_root).expanduser().resolve():
+                            return None
+                    except OSError:
+                        return None
+                return root.resolve()
+        if not data_root:
+            return None
         root = Path(data_root).expanduser().resolve()
         results = (root / settings.results_dirname).resolve()
     except OSError:
@@ -633,7 +747,7 @@ def _preview_cleanup(db, project: Project, settings: Settings) -> ProjectCleanup
     ) or 0
     workspace = _project_workspace_dir(settings, project.id)
     history = input_history_file(settings, project.id)
-    results = _project_results_dir(settings, project.data_root)
+    results = _project_results_dir(db, settings, project.data_root, project=project)
     return ProjectCleanupPreview(
         project_id=project.id,
         name=project.name,
@@ -732,8 +846,13 @@ def _cleanup_app_files(
         _remove_path(Path(preview.input_history_path), result)
     if preview.workspace_path:
         _remove_path(Path(preview.workspace_path), result)
-    results = _project_results_dir(settings, preview.data_root)
+    results = Path(preview.results_path) if preview.results_path else None
     if results is not None and results.exists():
+        # Never delete the raw data directory itself, even if it was somehow
+        # recorded as results_path.
+        data_root = Path(preview.data_root).expanduser().resolve() if preview.data_root else None
+        if data_root is not None and results.resolve() == data_root:
+            return
         if purge_results:
             before = len(result.removed_paths)
             if _remove_path(results, result):

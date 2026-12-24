@@ -24,6 +24,7 @@ from bioa.services import (
     resolve_project,
     send_message,
     set_data_root,
+    set_output_dir,
     start_session,
 )
 from bioa.ui import render as R
@@ -31,6 +32,7 @@ from bioa.ui import render as R
 CLASSIC_HELP = """可用命令：
   /help                         显示帮助
   /cd <目录>                    切换工作目录（无需命名项目）
+  /output [<目录>|default]      设置/查看统一的分析结果输出目录
   /new <名称> [数据目录]        新建并切换项目
   /use <名称或ID>               切换项目
   /projects                     列出项目
@@ -212,6 +214,40 @@ class ClassicCLI:
             )
         )
 
+    def _cmd_output(self, arg: str) -> None:
+        raw = arg.strip().strip('"').strip("'")
+        if not raw:
+            self._refresh()
+            out = self.view.get("output_dir") or "（未设置）"
+            mode = "自定义" if self.view.get("output_dir_custom") else "默认"
+            self.console.print(
+                Text(
+                    f"当前分析结果输出目录：{out}（{mode}）。"
+                    "用法：/output <目录> 或 /output default",
+                    style=R.SUBTLE,
+                )
+            )
+            return
+        try:
+            set_output_dir(self.project.id, raw)
+        except Exception as exc:
+            self.console.print(Text(f"设置输出目录失败：{exc}", style=R.ERROR))
+            return
+        self._refresh()
+        out = self.view.get("output_dir") or "（未设置）"
+        if raw.lower() in ("default", "reset", "auto"):
+            self.console.print(
+                Text(f"已恢复默认输出目录：{out}（所有技能写入同一目录）", style=R.SUCCESS)
+            )
+        else:
+            self.console.print(
+                Text(
+                    f"已设置分析结果输出目录：{out}"
+                    "（所有技能产物直接写入该目录，不再按技能分文件夹）",
+                    style=R.SUCCESS,
+                )
+            )
+
     def _prompt(self) -> str:
         p = self.console.input("[bold #D97757]❯[/] ")
         return p.strip()
@@ -289,6 +325,8 @@ class ClassicCLI:
         try:
             if cmd == "/cd":
                 self._cmd_cd(arg)
+            elif cmd == "/output" or cmd == "/out" or cmd == "/results-dir":
+                self._cmd_output(arg)
             elif cmd == "/new":
                 if not arg:
                     self.console.print("用法: /new <名称> [数据目录]")

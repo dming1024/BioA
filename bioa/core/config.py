@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # workspace layout.
     output_mode: str = "project"
     results_dirname: str = "BioA_results"
+    # Optional explicit output directory (absolute or relative to data_root);
+    # overrides <data_root>/<results_dirname> when set.
+    output_dir: str = ""
     # Environment / package management
     pkg_backend: str = "auto"  # auto | conda | rscript
     auto_install_r_packages: bool = True

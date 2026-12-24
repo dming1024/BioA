@@ -101,6 +101,8 @@ def help_renderable() -> Group:
     commands = [
         ("/help", "显示帮助与快捷键"),
         ("/cd <目录>", "切换工作目录（比 /new 更轻量，无需命名项目）"),
+        ("/output [<目录>|default]", "设置/查看统一的分析结果输出目录（所有技能写入同一目录）"),
+        ("/jobs [cancel <id>|all]", "查看后台分析任务进度，或取消正在运行的后台任务"),
         ("/new <名称> [数据目录]", "新建并切换项目"),
         ("/use <名称|ID>", "切换或恢复已有项目"),
         ("/projects", "列出全部项目"),
@@ -132,7 +134,7 @@ def help_renderable() -> Group:
         ("Ctrl+J / Alt+Enter", "输入框内换行"),
         ("↑ / ↓", "回溯上一条 / 下一条历史输入（类似 bash）"),
         ("Tab", "补全当前斜杠命令"),
-        ("确认 / y", "待确认方案时发送即执行（也可点击按钮或 /confirm）"),
+        ("确认 / y", "待确认方案时发送即执行（在后台运行，可继续交互）"),
         ("Ctrl+B", "展开 / 收起项目侧栏"),
         ("Ctrl+L", "清空对话显示"),
         ("Ctrl+C", "复制选中内容；无选中时清空输入；连续两次退出"),
@@ -150,7 +152,8 @@ def help_renderable() -> Group:
         Panel(cmd_table, title="[bold]斜杠命令[/bold]", border_style=BORDER, title_align="left"),
         Panel(key_table, title="[bold]快捷键[/bold]", border_style=BORDER, title_align="left"),
         Text(
-            "提示：直接回答追问即可；参数齐全后会生成待确认方案，确认后才真正运行 R 脚本。",
+            "提示：直接回答追问即可；参数齐全后会生成待确认方案，确认后在后台运行 R 脚本，"
+            "界面保持可交互（/jobs 查看进度）。",
             style=MUTED,
         ),
     )
@@ -348,7 +351,58 @@ def projects_renderable(projects: list[Any], current_id: str | None) -> Renderab
     return table
 
 
-def status_summary(project: dict[str, Any], view: dict[str, Any], settings) -> Group:
+def jobs_renderable(jobs: list[Any]) -> RenderableType:
+    if not jobs:
+        return _empty("（当前没有后台任务）")
+    table = Table(show_header=True, box=None, padding=(0, 2), expand=True)
+    table.add_column("任务", style=MUTED, no_wrap=True)
+    table.add_column("状态", style=TEXT, no_wrap=True)
+    table.add_column("技能", style=f"bold {ACCENT_SOFT}", no_wrap=True)
+    table.add_column("进度", style=SUBTLE, overflow="fold")
+    table.add_column("耗时", style=MUTED, no_wrap=True)
+    status_colors = {
+        "running": ACCENT,
+        "cancelling": WARNING,
+        "completed": SUCCESS,
+        "failed": ERROR,
+        "cancelled": WARNING,
+    }
+    status_labels = {
+        "running": "运行中",
+        "cancelling": "取消中",
+        "completed": "已完成",
+        "failed": "失败",
+        "cancelled": "已取消",
+    }
+    for job in jobs:
+        status = str(getattr(job, "status", ""))
+        color = status_colors.get(status, SUBTLE)
+        progress = (
+            getattr(job, "current_message", None)
+            or getattr(job, "label", None)
+            or "-"
+        )
+        detail = getattr(job, "detail", None)
+        if detail:
+            progress = f"{progress} · {detail}"
+        elapsed = getattr(job, "elapsed_s", lambda: 0.0)()
+        table.add_row(
+            str(getattr(job, "job_id", ""))[:12],
+            f"[{color}]{status_labels.get(status, status)}[/{color}]",
+            str(getattr(job, "skill", None) or "-"),
+            str(progress)[:80],
+            f"{float(elapsed or 0):.1f}s",
+        )
+    return table
+
+
+def status_summary(
+    project: dict[str, Any],
+    view: dict[str, Any],
+    settings,
+    *,
+    jobs: list[Any] | None = None,
+) -> Group:
     pending = view.get("pending")
     rows = Text()
     if project.get("blank"):
@@ -359,6 +413,13 @@ def status_summary(project: dict[str, Any], view: dict[str, Any], settings) -> G
         rows.append(f"{project.get('name')}  ({project.get('id')})\n", style=f"bold {ACCENT_SOFT}")
     rows.append("数据  ", style=MUTED)
     rows.append(f"{project.get('data_root') or '（未设置）'}\n", style=SUBTLE)
+    rows.append("输出  ", style=MUTED)
+    output_dir = (
+        project.get("output_dir")
+        or view.get("output_dir")
+        or "（未设置）"
+    )
+    rows.append(f"{output_dir}\n", style=SUBTLE)
     rows.append("模型  ", style=MUTED)
     rows.append(
         f"{settings.model_label} ({settings.llm_provider})\n",
@@ -373,6 +434,23 @@ def status_summary(project: dict[str, Any], view: dict[str, Any], settings) -> G
     rows.append("待确认 ", style=MUTED)
     if pending:
         rows.append(f"技能 {pending.get('skill')} (任务 {str(pending.get('task_id'))[:8]})\n", style=WARNING)
+    else:
+        rows.append("无\n", style=SUBTLE)
+    active_jobs = [j for j in (jobs or []) if getattr(j, "active", False)]
+    rows.append("后台任务 ", style=MUTED)
+    if active_jobs:
+        rows.append(f"{len(active_jobs)} 个运行中\n", style=f"bold {ACCENT_SOFT}")
+        for job in active_jobs[:5]:
+            stage = (
+                getattr(job, "current_message", None)
+                or getattr(job, "label", None)
+                or "分析"
+            )
+            rows.append(
+                f"  {getattr(job, 'job_id', '')}  "
+                f"{getattr(job, 'skill', None) or '-'}  {stage}\n",
+                style=SUBTLE,
+            )
     else:
         rows.append("无\n", style=SUBTLE)
     rows.append("数据目录  ", style=MUTED)

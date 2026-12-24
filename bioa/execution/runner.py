@@ -228,49 +228,99 @@ def run_skill(
 
     started = time.monotonic()
     from bioa.agent.progress import emit_progress
+    from bioa.core.cancellation import is_cancelled
 
     emit_progress(
         "r",
         f"R 脚本计算中：{contract.name}",
         detail=f"Rscript · 超时上限 {timeout:.0f}s",
     )
+    if is_cancelled():
+        _write_log(workspace, contract, "", "cancelled by user", None)
+        raise ExecutionError(f"skill {contract.name!r} cancelled by user")
+    stdout_path = workspace.logs / "stdout.tmp"
+    stderr_path = workspace.logs / "stderr.tmp"
+    stdout = ""
+    stderr = ""
+    cancelled = False
+    timed_out = False
     try:
-        proc = subprocess.run(
-            [rscript, str(script_path)],
-            cwd=workspace_root,
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
+        with stdout_path.open("w", encoding="utf-8", errors="replace") as out_fh, \
+                stderr_path.open("w", encoding="utf-8", errors="replace") as err_fh:
+            proc = subprocess.Popen(
+                [rscript, str(script_path)],
+                cwd=workspace_root,
+                env=env,
+                stdout=out_fh,
+                stderr=err_fh,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            while proc.poll() is None:
+                if is_cancelled():
+                    cancelled = True
+                    _terminate_process(proc)
+                    break
+                if time.monotonic() - started > timeout:
+                    timed_out = True
+                    _terminate_process(proc)
+                    break
+                time.sleep(0.1)
+        try:
+            stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
+            stderr = stderr_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            stdout = ""
+            stderr = ""
+        exit_code = proc.returncode if proc.returncode is not None else -1
     except FileNotFoundError as exc:
         raise ExecutionError(
             f"R interpreter not found: {rscript}\n{reason_r_missing_message()}"
         ) from exc
-    except subprocess.TimeoutExpired as exc:
-        _write_log(workspace, contract, "", f"timed out after {timeout}s", None)
+    finally:
+        for _tmp in (stdout_path, stderr_path):
+            try:
+                _tmp.unlink()
+            except OSError:
+                pass
+    duration = time.monotonic() - started
+    if timed_out:
+        _write_log(
+            workspace,
+            contract,
+            stdout,
+            (stderr + "\n" if stderr else "") + f"timed out after {timeout}s",
+            None,
+        )
         raise ExecutionError(
             f"skill {contract.name!r} timed out after {timeout}s"
-        ) from exc
-    duration = time.monotonic() - started
-    _write_log(workspace, contract, proc.stdout, proc.stderr, proc.returncode)
+        )
+    if cancelled:
+        _write_log(
+            workspace,
+            contract,
+            stdout,
+            (stderr + "\n" if stderr else "") + "cancelled by user",
+            exit_code,
+        )
+        raise ExecutionError(f"skill {contract.name!r} cancelled by user")
+    _write_log(workspace, contract, stdout, stderr, exit_code)
     emit_progress(
         "r",
         f"R 脚本完成：{contract.name}",
-        detail=f"退出码 {proc.returncode} · 耗时 {duration:.1f}s",
+        detail=f"退出码 {exit_code} · 耗时 {duration:.1f}s",
     )
 
     artifacts: list[ArtifactInfo] = []
-    if proc.returncode == 0:
+    if exit_code == 0:
         artifacts = validate_outputs(contract, workspace.root)
 
     return RunResult(
         skill=contract.name,
-        exit_code=proc.returncode,
-        stdout=proc.stdout,
-        stderr=proc.stderr,
+        exit_code=exit_code,
+        stdout=stdout,
+        stderr=stderr,
         params=resolved_params,
         inputs=resolved_inputs,
         input_hashes=input_hashes,
@@ -279,6 +329,23 @@ def run_skill(
         script_path=script_path,
         duration_s=duration,
     )
+
+
+def _terminate_process(proc: subprocess.Popen) -> None:
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def _base_env() -> dict[str, str]:

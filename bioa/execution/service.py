@@ -5,7 +5,7 @@ endpoint (confirm-then-execute). The service **flushes** but never commits; the
 caller owns the transaction so chat can record messages/state atomically.
 
 Results are stored per *analysis project*: every run's declared outputs are
-promoted into ``<workspaces>/<project_id>/outputs/<skill>/`` while the raw
+promoted into the shared project results directory while the raw
 per-run technical files stay archived under
 ``<workspaces>/<project_id>/_runs/<run_id>/``.
 """
@@ -362,7 +362,7 @@ def _write_run_manifest(
         encoding="utf-8",
     )
     project_manifest = (
-        project_workspace.outputs / contract.name / f"run_manifest_{run_id}.json"
+        project_workspace.outputs / f"run_manifest_{run_id}.json"
     )
     project_manifest.parent.mkdir(parents=True, exist_ok=True)
     project_manifest.write_text(
@@ -390,8 +390,8 @@ def _copy_visual_metadata(
     source = run_workspace.outputs / "metadata.json"
     if not source.is_file():
         return None
-    target = project_workspace.outputs / contract.name / "metadata.json"
-    target.parent.mkdir(parents=True, exist_ok=True)
+    outputs_root = project_workspace.outputs
+    outputs_root.mkdir(parents=True, exist_ok=True)
     data: dict[str, Any] | None = None
     try:
         loaded = json.loads(source.read_text(encoding="utf-8"))
@@ -400,7 +400,17 @@ def _copy_visual_metadata(
     except (OSError, json.JSONDecodeError):
         data = None
     if data is None:
-        shutil.copyfile(source, target)
+        text = source.read_text(encoding="utf-8")
+        target = outputs_root / "metadata.json"
+        target.write_text(text, encoding="utf-8")
+        # Keep a per-skill copy so a later figure skill does not overwrite the
+        # visualization metadata of an earlier one in the shared folder.
+        try:
+            (outputs_root / f"metadata_{contract.name}.json").write_text(
+                text, encoding="utf-8"
+            )
+        except OSError:
+            pass
         return target
     if promoted:
         by_orig: dict[str, str] = {}
@@ -416,9 +426,15 @@ def _copy_visual_metadata(
         for fig in data.get("figures") or []:
             if isinstance(fig, dict) and fig.get("file") in by_orig:
                 fig["file"] = by_orig[fig["file"]]
-    target.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    target = outputs_root / "metadata.json"
+    target.write_text(payload, encoding="utf-8")
+    try:
+        (outputs_root / f"metadata_{contract.name}.json").write_text(
+            payload, encoding="utf-8"
+        )
+    except OSError:
+        pass
     return target
 
 
@@ -481,10 +497,10 @@ def migrate_project_outputs(
     data_dir: str | Path,
     output_root: str | Path | None,
 ) -> int:
-    """Copy legacy installation-workspace outputs into the project folder.
+    """Flatten/migrate legacy per-skill outputs into the shared results folder.
 
     Updates ``Artifact.path`` records plus project/task context and message
-    payloads that reference the old output prefix.  Safe to call repeatedly;
+    payloads that reference old output paths.  Safe to call repeatedly;
     already-migrated artifacts are skipped.  Returns the number of artifacts
     whose DB path was updated.
     """
@@ -493,8 +509,6 @@ def migrate_project_outputs(
     new_root = Path(output_root).resolve()
     old_project_root = (Path(data_dir) / "workspaces" / project_id).resolve()
     old_outputs = old_project_root / "outputs"
-    if old_outputs == new_root:
-        return 0
     artifacts = list(
         db.execute(
             select(Artifact)
@@ -503,31 +517,15 @@ def migrate_project_outputs(
         ).scalars()
     )
     moved: dict[str, str] = {}
-    for artifact in artifacts:
-        old_path = Path(artifact.path)
-        try:
-            if not old_path.is_file():
-                continue
-            old_resolved = old_path.resolve()
-        except OSError:
-            continue
-        try:
-            old_resolved.relative_to(new_root)
-            continue  # already under the new project results root
-        except ValueError:
-            pass
-        try:
-            rel = old_resolved.relative_to(old_outputs)
-        except ValueError:
-            meta = artifact.meta_json if isinstance(artifact.meta_json, dict) else {}
-            skill = str(meta.get("skill") or "migrated")
-            rel = Path(skill) / old_resolved.name
+    from bioa.execution.workspace import sha256_file
+
+    def _copy_flattened(old_resolved: Path, rel: Path) -> Path | None:
         dest = (new_root / rel).resolve()
+        if dest == old_resolved:
+            return None
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists():
-                from bioa.execution.workspace import sha256_file
-
                 if sha256_file(dest) != sha256_file(old_resolved):
                     suffix = dest.suffix
                     stem = dest.name[: -len(suffix)] if suffix else dest.name
@@ -538,12 +536,57 @@ def migrate_project_outputs(
             else:
                 shutil.copyfile(old_resolved, dest)
         except OSError:
+            return None
+        return dest
+
+    for artifact in artifacts:
+        old_path = Path(artifact.path)
+        try:
+            if not old_path.is_file():
+                continue
+            old_resolved = old_path.resolve()
+        except OSError:
+            continue
+        meta = artifact.meta_json if isinstance(artifact.meta_json, dict) else {}
+        skill = str(meta.get("skill") or "").strip()
+
+        # 1) Artifact already lives under the project results root but in a
+        #    legacy per-skill subfolder -> flatten into the shared folder.
+        try:
+            rel_existing = old_resolved.relative_to(new_root)
+        except ValueError:
+            rel_existing = None
+        if rel_existing is not None:
+            if not skill or len(rel_existing.parts) < 2 or rel_existing.parts[0] != skill:
+                continue
+            flattened = Path(*rel_existing.parts[1:])
+            if rel_existing == flattened:
+                continue
+            dest = _copy_flattened(old_resolved, flattened)
+            if dest is None:
+                continue
+            artifact.path = str(dest)
+            meta2 = dict(meta)
+            meta2["migrated_from"] = str(old_resolved)
+            artifact.meta_json = meta2
+            moved[str(old_resolved)] = str(dest)
+            continue
+
+        # 2) Artifact lives in the legacy installation workspace -> copy into
+        #    the flat project results folder.
+        try:
+            rel = old_resolved.relative_to(old_outputs)
+        except ValueError:
+            rel = Path(old_resolved.name)
+        if skill and len(rel.parts) > 1 and rel.parts[0] == skill:
+            rel = Path(*rel.parts[1:])
+        dest = _copy_flattened(old_resolved, rel)
+        if dest is None:
             continue
         artifact.path = str(dest)
-        if isinstance(artifact.meta_json, dict):
-            meta = dict(artifact.meta_json)
-            meta["migrated_from"] = str(old_resolved)
-            artifact.meta_json = meta
+        meta2 = dict(meta)
+        meta2["migrated_from"] = str(old_resolved)
+        artifact.meta_json = meta2
         moved[str(old_resolved)] = str(dest)
 
     if not moved:
@@ -602,7 +645,6 @@ def migrate_project_outputs(
     db.flush()
     return len(moved)
 
-
 def execute_and_record(
     db: Session,
     task: Task,
@@ -625,6 +667,7 @@ def execute_and_record(
     attempt_no: int = 1,
     plan_hash: str | None = None,
     provenance_extra: dict[str, Any] | None = None,
+    commit_before_execute: bool = False,
 ) -> ExecutionOutcome:
     _enforce_pre_execution_safety(contract, inputs, params)
     run_id = uuid.uuid4().hex[:12]
@@ -659,6 +702,10 @@ def execute_and_record(
         db.add(execution_row)
         db.flush()
         execution_id = execution_row.id
+        if commit_before_execute:
+            # Release the SQLite write transaction before the potentially
+            # long R process so the UI can keep reading/writing in parallel.
+            db.commit()
 
     timeout = float(contract.timeout_hint) if contract.timeout_hint else 600.0
     env_extra = (

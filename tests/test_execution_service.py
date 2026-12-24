@@ -172,7 +172,8 @@ def test_execute_and_record_with_relative_data_dir(tmp_path, monkeypatch):
         assert outcome.result.ok is True, outcome.result.stderr
         assert outcome.workspace == Path("data") / "workspaces" / "proj-1"
         for artifact in outcome.result.artifacts:
-            assert artifact.path.startswith("outputs/differential_expression/")
+            assert artifact.path.startswith("outputs/")
+            assert "differential_expression/" not in artifact.path
             assert (outcome.workspace / artifact.path).resolve().is_file()
         rows = list(
             db.execute(select(Artifact).where(Artifact.task_id == task.id)).scalars()

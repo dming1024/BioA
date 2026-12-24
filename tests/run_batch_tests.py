@@ -438,8 +438,13 @@ def _execute_case(
     if not figure_paths:
         result["errors"].append("no valid figure artifacts produced")
 
-    skill_dir = data_dir / "BioA_results" / str(actual_skill or "")
+    # Results from every skill share one flat BioA_results directory.
+    skill_dir = data_dir / "BioA_results"
     metadata_path = skill_dir / "metadata.json"
+    if not metadata_path.is_file() and actual_skill:
+        alt_meta = skill_dir / f"metadata_{actual_skill}.json"
+        if alt_meta.is_file():
+            metadata_path = alt_meta
     metadata: dict[str, Any] | None = None
     if metadata_path.is_file():
         try:

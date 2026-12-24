@@ -61,6 +61,7 @@ from bioa.agent.interpret import (
 )
 from bioa.agent.llm import DisabledProvider, LLMProvider
 from bioa.agent.progress import emit_progress
+from bioa.core.cancellation import is_cancelled
 from bioa.agent.memory import (
     add_project_message,
     artifact_catalog,
@@ -164,7 +165,8 @@ from bioa.execution.service import (
     execute_and_record,
     migrate_project_outputs,
 )
-from bioa.execution.workspace import resolve_project_output_root
+from bioa.execution.outputs import OUTPUT_DIR_KEY, resolve_output_root
+from bioa.execution.workspace import RESULTS_MARKER
 from bioa.skills.contract import (
     ParamSpec,
     SkillContract,
@@ -282,6 +284,171 @@ def _is_data_root_only_message(content: str | None, raw_token: str) -> bool:
 
 def _has_valid_data_root(project: Project) -> bool:
     return bool(project.data_root) and Path(project.data_root).expanduser().is_dir()
+
+_OUTPUT_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/])(?:~|/|\.{1,2}/)[^\s,;'\"()\[\]{}<>，。、；：！？\u4e00-\u9fff]+",
+)
+_OUTPUT_KEYWORDS = (
+    "结果", "输出", "产物", "导出", "result", "results", "output", "export",
+)
+_OUTPUT_SAVE_KEYWORDS = (
+    "保存", "存到", "放到", "放在", "写入", "写到", "存至", "输出到", "save", "write",
+)
+_OUTPUT_DATA_KEYWORDS = ("数据", "原数据", "raw data", "dataset", "data")
+_OUTPUT_FILLER_WORDS = _DATA_ROOT_FILLER_WORDS + (
+    "结果", "输出", "产物", "分析", "分析结果", "所有", "全部", "每个", "技能",
+    "使用", "写入", "写到", "保存", "存到", "放到", "放在", "导出", "到", "至",
+    "作为", "的", "以后", "后续", "统一", "目录", "文件夹", "路径", "output",
+    "results", "result", "save", "to", "into", "in", "as", "directory", "folder",
+    "the", "my", "please", "请", "帮我", "把", "将", "dir", "dirs", "path",
+    "at", "for", "中", "里", "里面",
+)
+
+
+@dataclass(frozen=True)
+class OutputDirCandidate:
+    raw: str
+    resolved: str
+    exists: bool
+
+
+def _find_output_dir_candidate(
+    content: str | None,
+    *,
+    base_dir: str | Path | None = None,
+) -> OutputDirCandidate | None:
+    """Detect an explicit results directory in natural-language instructions.
+
+    Examples: "结果保存到 /path/out", "输出目录：./results",
+    "放到 /tmp/bioa_out，比较 treated 和 control".  The path is intentionally
+    allowed to not exist yet (it will be created).
+    """
+    text = content or ""
+    if not text:
+        return None
+    base = Path(base_dir).expanduser() if base_dir else Path.cwd()
+    for match in _OUTPUT_PATH_RE.finditer(text):
+        raw = match.group(0).strip().rstrip(".,;:)]}>，。；：！？）】")
+        raw = re.sub(r"[\x00-\x1f\x7f]", "", raw)
+        if not raw or "://" in raw:
+            continue
+        # Inspect a short window around the path for output-directory intent.
+        before = text[max(0, match.start() - 64): match.start()]
+        after = text[match.end(): match.end() + 32]
+        clause_before = re.split(r"[，,。；;！!？?\n]", before)[-1].lower()
+        clause_after = re.split(r"[，,。；;！!？?\n]", after)[0].lower()
+        has_output_kw = any(k in clause_before or k in clause_after for k in _OUTPUT_KEYWORDS)
+        has_save_kw = any(k in clause_before or k in clause_after for k in _OUTPUT_SAVE_KEYWORDS)
+        has_data_kw = any(k in clause_before for k in _OUTPUT_DATA_KEYWORDS)
+        if not has_output_kw and not (has_save_kw and not has_data_kw):
+            continue
+        try:
+            candidate = Path(raw).expanduser()
+            if not candidate.is_absolute():
+                candidate = base / candidate
+            resolved = str(candidate.resolve())
+        except (OSError, RuntimeError, ValueError):
+            continue
+        exists = Path(resolved).is_dir()
+        if Path(resolved).exists() and not exists:
+            # A file path is not a directory; let validation report it.
+            pass
+        return OutputDirCandidate(raw=raw, resolved=resolved, exists=exists)
+    # Fallback: bare relative folder names such as "结果保存到 results".
+    directive = re.search(
+        r"(?:(?:分析)?结果|输出|产物|results?|output)"
+        r"[^,，。.;；\n]{0,16}?"
+        r"(?:目录|文件夹|路径|保存到|存到|放到|放在|写入|写到|导出到|输出到|设为|改为)"
+        r"\s*[:：=]?\s*([A-Za-z0-9_.~][A-Za-z0-9_.~/\\-]*)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if directive:
+        raw = directive.group(1).strip().rstrip(".,;:)]}>，。；：！？）】")
+        if raw and Path(raw).suffix.lower() not in _DATA_FILE_SUFFIXES:
+            try:
+                candidate = Path(raw).expanduser()
+                if not candidate.is_absolute():
+                    candidate = base / candidate
+                resolved = str(candidate.resolve())
+                return OutputDirCandidate(
+                    raw=raw,
+                    resolved=resolved,
+                    exists=Path(resolved).is_dir(),
+                )
+            except (OSError, RuntimeError, ValueError):
+                return None
+    return None
+
+
+def _remove_output_token(text: str, raw: str) -> str:
+    if not raw:
+        return text
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_./~-])"
+        + re.escape(raw)
+        + r"(?![A-Za-z0-9_./~-])"
+    )
+    new_text, count = pattern.subn(" ", text, count=1)
+    if count:
+        return new_text
+    return text.replace(raw, " ", 1)
+
+
+def _strip_output_dir_phrase(content: str | None, raw: str) -> str:
+    text = content or ""
+    if not raw:
+        return text
+    return _remove_output_token(text, raw).strip()
+
+
+def _is_output_dir_only_message(content: str | None, raw: str) -> bool:
+    rest = _remove_output_token(content or "", raw)
+    changed = True
+    while changed:
+        changed = False
+        for word in _OUTPUT_FILLER_WORDS:
+            if word and word.lower() in rest.lower():
+                # Case-insensitive replacement preserving unrelated text.
+                rest = re.sub(re.escape(word), "", rest, flags=re.IGNORECASE)
+                changed = True
+    return not rest.strip(" \t\r\n.,;:!?，。；：！？'\"“”‘’()（）[]【】")
+
+
+def _activate_output_dir(
+    db: Session,
+    project: Project,
+    resolved: str,
+    *,
+    source: str = "user_text",
+) -> str:
+    target = Path(resolved).expanduser().resolve()
+    if target.exists() and not target.is_dir():
+        raise ValueError(f"输出路径不是目录：{target}")
+    if project.data_root:
+        try:
+            if target == Path(project.data_root).expanduser().resolve():
+                raise ValueError("结果目录不能与数据目录相同，请使用子目录或独立目录")
+        except OSError:
+            pass
+    target.mkdir(parents=True, exist_ok=True)
+    marker = target / RESULTS_MARKER
+    try:
+        if not marker.exists():
+            marker.write_text("BioA results directory\n", encoding="utf-8")
+    except OSError:
+        pass
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key=OUTPUT_DIR_KEY,
+        value=str(target),
+        status="user_confirmed",
+        source=source,
+        evidence=str(target),
+    )
+    db.flush()
+    return str(target)
 
 
 def _inputs_satisfied(contract: SkillContract, ctx_map: dict[str, Any]) -> bool:
@@ -3108,12 +3275,10 @@ def _execute_task(
     task.state = "executing"
     clear_pending_proposal(db, project.id)
     db.flush()
-    output_root = resolve_project_output_root(
-        project.data_root,
-        mode=settings.output_mode,
-        dirname=settings.results_dirname,
-        create=True,
-    )
+    # Persist the executing state before preparing environments / running R so
+    # other UI actions can read and write the database while analysis runs.
+    db.commit()
+    output_root = resolve_output_root(db, project, settings, create=True)
     legacy_r = rscript_path()
     required_r = _contract_required_r_packages(contract)
     legacy_missing_pkgs = (
@@ -3308,6 +3473,7 @@ def _execute_task(
                 approval_id=approval_id,
                 attempt_no=attempt_no,
                 provenance_extra=post_hoc_meta or None,
+                commit_before_execute=True,
             ),
             install=_install_missing_packages,
         )
@@ -3560,6 +3726,9 @@ def _execute_task(
         artifacts=recorded,
     )
     _record_expression_suggestion(db, project.id, outcome.summary)
+    # Release the write transaction before the (potentially slow) LLM
+    # interpretation step so the UI remains fully interactive.
+    db.commit()
     preview = _preview_table(contract, outcome.run_workspace)
     artifact_names = [a.artifact for a in outcome.result.artifacts]
     emit_progress("interpret", "整理分析结果", detail="生成结果摘要与解读")
@@ -4053,12 +4222,7 @@ def _handle_report_request(
     builder = ProfessionalReportBuilder(provider=provider)
     artifact = builder.build_for_project(db, project, settings)
 
-    output_root = resolve_project_output_root(
-        project.data_root,
-        mode=settings.output_mode,
-        dirname=settings.results_dirname,
-        create=True,
-    )
+    output_root = resolve_output_root(db, project, settings, create=True)
     if output_root is not None:
         reports_dir = output_root / "reports"
     else:
@@ -5663,12 +5827,7 @@ def _handle_workflow_confirm(
     delete_project_field(db, project.id, f"pending_plan_record:{task.id}")
     task.state = "executing"
     db.flush()
-    output_root = resolve_project_output_root(
-        project.data_root,
-        mode=settings.output_mode,
-        dirname=settings.results_dirname,
-        create=True,
-    )
+    output_root = resolve_output_root(db, project, settings, create=True)
     return _execute_workflow_plan(
         db,
         project=project,
@@ -5699,6 +5858,8 @@ def _execute_workflow_plan(
     approval_id: str | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> ProjectChatResult:
+    if cancel_check is None:
+        cancel_check = is_cancelled
     effective_plan_id = plan_id
     effective_approval_id = approval_id
     effective_plan_hash: str | None = None
@@ -5797,6 +5958,7 @@ def _execute_workflow_plan(
             return {"status": "failed", "error": env_error}
         task.state = "executing"
         db.flush()
+        db.commit()
         upstream_ids = [
             step_result_ids[d] for d in step.depends_on if d in step_result_ids
         ]
@@ -5830,6 +5992,7 @@ def _execute_workflow_plan(
                 plan_id=effective_plan_id,
                 approval_id=effective_approval_id,
                 attempt_no=_step_index,
+                commit_before_execute=True,
             )
 
         try:
@@ -5950,6 +6113,7 @@ def _execute_workflow_plan(
             text = format_install_report(report)
             if text:
                 execution_notes.append(text)
+        db.commit()
         return {
             "status": "succeeded",
             "result_ref": outcome.result_id or outcome.run_id,
@@ -6275,12 +6439,7 @@ def _handle_workflow_resume(
     task.state = "executing"
     clear_pending_proposal(db, project.id)
     db.flush()
-    output_root = resolve_project_output_root(
-        project.data_root,
-        mode=settings.output_mode,
-        dirname=settings.results_dirname,
-        create=True,
-    )
+    output_root = resolve_output_root(db, project, settings, create=True)
     return _execute_workflow_plan(
         db,
         project=project,
@@ -6337,12 +6496,7 @@ def _handle_project_chat_impl(
     # before loading artifacts/memory so every downstream view sees new paths.
     legacy_outputs = Path(settings.data_dir) / "workspaces" / project.id / "outputs"
     if legacy_outputs.is_dir():
-        target_root = resolve_project_output_root(
-            project.data_root,
-            mode=settings.output_mode,
-            dirname=settings.results_dirname,
-            create=True,
-        )
+        target_root = resolve_output_root(db, project, settings, create=True)
         if target_root is not None:
             try:
                 migrate_project_outputs(db, project.id, settings.data_dir, target_root)
@@ -6451,6 +6605,75 @@ def _handle_project_chat_impl(
                 settings=settings,
                 llm=llm,
             )
+
+    # --- conversational output-directory instruction ---------------------
+    output_candidate = (
+        _find_output_dir_candidate(content, base_dir=project.data_root)
+        if action == "message" and content and not attachments
+        else None
+    )
+    if output_candidate is not None:
+        try:
+            resolved_output = _activate_output_dir(
+                db, project, output_candidate.resolved, source="user_text"
+            )
+        except Exception as exc:
+            question = f"输出目录设置失败：{exc}"
+            assistant = add_project_message(
+                db,
+                project_id=project.id,
+                task_id=pending["task_id"] if pending else None,
+                role="agent",
+                message_type="question",
+                content=question,
+                payload={"missing_fields": ["output_dir"]},
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id,
+                state=pending["state"] if pending else "idle",
+                intent="set_output_dir",
+                action=action,
+                skill=pending["skill"] if pending else None,
+                task_id=pending["task_id"] if pending else None,
+                assistant=assistant,
+                question=question,
+                missing_fields=["output_dir"],
+                context=list_project_context(db, project.id),
+                note=f"invalid output_dir candidate: {output_candidate.resolved}",
+            )
+        if _is_output_dir_only_message(content, output_candidate.raw):
+            reply = (
+                f"已设置分析结果输出目录：{resolved_output}。\n"
+                "所有技能的分析结果都会直接写入该目录（不再按技能创建单独文件夹）。"
+            )
+            assistant = add_project_message(
+                db,
+                project_id=project.id,
+                task_id=pending["task_id"] if pending else None,
+                role="agent",
+                message_type="text",
+                content=reply,
+                payload={
+                    "intent": "set_output_dir",
+                    "output_dir": resolved_output,
+                },
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id,
+                state=pending["state"] if pending else "idle",
+                intent="set_output_dir",
+                action=action,
+                skill=pending["skill"] if pending else None,
+                task_id=pending["task_id"] if pending else None,
+                assistant=assistant,
+                context=list_project_context(db, project.id),
+                note=f"output_dir set: {resolved_output}",
+            )
+        # The same message also contains an analysis request: strip the output
+        # path token so it is not mistaken for the data directory, then plan.
+        content = _strip_output_dir_phrase(content, output_candidate.raw) or content
 
     # --- conversational data-directory confirmation ---------------------
     data_root_candidate = (

@@ -20,7 +20,8 @@ from bioa.db.models import Project, ProvenanceRecord, Task
 from bioa.execution.env_manager import EnvManager
 from bioa.execution.r_packages import rscript_path
 from bioa.execution.service import execute_and_record
-from bioa.execution.workspace import resolve_project_output_root, sha256_file
+from bioa.execution.outputs import resolve_output_root
+from bioa.execution.workspace import sha256_file
 from bioa.skills.registry import discover
 
 
@@ -154,12 +155,7 @@ def replay_run(
         )
         db.add(replay_task)
         db.flush()
-        output_root = resolve_project_output_root(
-            project.data_root,
-            mode=cfg.output_mode,
-            dirname=cfg.results_dirname,
-            create=True,
-        )
+        output_root = resolve_output_root(db, project, cfg, create=True)
         outcome = execute_and_record(
             db,
             replay_task,
@@ -216,9 +212,7 @@ def replay_run(
                 for a in outcome.result.artifacts
             ],
             "manifest_path": str(
-                outcome.workspace
-                / contract.name
-                / f"run_manifest_{outcome.run_id}.json"
+                outcome.workspace / f"run_manifest_{outcome.run_id}.json"
             ),
             "replay_task_id": replay_task.id,
             "environment": env_res.to_dict(),

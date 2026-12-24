@@ -13,13 +13,18 @@ class Base(DeclarativeBase):
 def make_engine(url: str):
     engine = create_engine(
         url,
-        connect_args={"check_same_thread": False} if url.startswith("sqlite") else {},
+        connect_args=(
+            {"check_same_thread": False, "timeout": 30}
+            if url.startswith("sqlite")
+            else {}
+        ),
     )
     if url.startswith("sqlite"):
         @event.listens_for(engine, "connect")
         def _pragma(dbapi_conn, _record):  # noqa: ANN001
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA busy_timeout=30000")
             cur.execute("PRAGMA foreign_keys=ON")
             cur.close()
     return engine

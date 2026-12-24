@@ -24,20 +24,26 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal
+from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from bioa import __version__
+from bioa.agent.interview import is_affirmative
 from bioa.core.config import Settings, get_settings
 from bioa.services import (
+    JobInfo,
     HistoryEntry,
     ProjectInfo,
     TurnResult,
+    cancel_job,
     create_project,
     delete_project,
+    get_job,
     history,
     input_history_file,
+    list_jobs,
     list_projects,
     project_cleanup_preview,
     project_view,
@@ -45,6 +51,8 @@ from bioa.services import (
     resolve_project,
     send_message,
     set_data_root,
+    set_output_dir,
+    start_background_turn,
     start_session,
 )
 from bioa.ui import render as R
@@ -71,6 +79,7 @@ logger = logging.getLogger("bioa.tui")
 COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/help", "", "显示帮助与快捷键"),
     ("/cd", "<目录>", "切换工作目录（无需命名项目）"),
+    ("/output", "[<目录>|default]", "设置/查看统一的分析结果输出目录"),
     ("/new", "<名称> [目录]", "新建并切换项目"),
     ("/use", "<名称|ID>", "切换或恢复已有项目"),
     ("/projects", "", "列出全部项目"),
@@ -80,6 +89,7 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/context", "", "查看已确认的上下文记忆"),
     ("/artifacts", "", "列出分析产物"),
     ("/tasks", "", "列出任务记录"),
+    ("/jobs", "[cancel <id>|all]", "查看或取消后台分析任务"),
     ("/attach", "<key>=<path>", "为下一条消息附加输入文件"),
     ("/clear-attach", "", "清空待发送附件"),
     ("/confirm", "", "确认并执行待确认方案"),
@@ -92,9 +102,26 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/exit", "", "退出 BioA"),
 ]
 _COMMAND_NAMES = {spec[0] for spec in COMMAND_SPECS}
-_ALIASES = {"/quit": "/exit", "/q": "/exit", "/info": "/status", "/cwd": "/cd", "/pwd": "/cd"}
+_ALIASES = {
+    "/quit": "/exit",
+    "/q": "/exit",
+    "/info": "/status",
+    "/cwd": "/cd",
+    "/pwd": "/cd",
+    "/out": "/output",
+    "/results-dir": "/output",
+    "/result-dir": "/output",
+}
 HISTORY_LIMIT = 60
 INPUT_HISTORY_LIMIT = 500
+
+
+class BackgroundJobFinished(Message):
+    """Thread-safe notification posted when a background job completes."""
+
+    def __init__(self, job: JobInfo) -> None:
+        super().__init__()
+        self.job = job
 
 
 def _usage(cmd: str) -> str:
@@ -161,14 +188,15 @@ class BioAApp(App):
             info = project or resolve_project(project_key, data_root=data_root)
             blank = bool(blank_session) if blank_session is not None else False
         self._blank_session = blank
+        self.view: dict[str, Any] = project_view(info.id, self.settings)
         self.project: dict[str, Any] = {
             "id": info.id,
             "name": info.name,
             "data_root": info.data_root,
+            "output_dir": self.view.get("output_dir"),
             "blank": blank,
         }
         self.llm = llm
-        self.view: dict[str, Any] = project_view(info.id, self.settings)
         self.pending_proposal: dict[str, Any] | None = self.view.get("pending")
         self.active_card: ProposalCard | None = None
         self.attachments: dict[str, str] = {}
@@ -176,6 +204,10 @@ class BioAApp(App):
         self._thinking: ThinkingIndicator | None = None
         self._progress_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._progress_timer: Any | None = None
+        self._tracked_jobs: set[str] = set()
+        self._handled_jobs: set[str] = set()
+        self._jobs_timer: Any | None = None
+        self._jobs_signature: tuple[Any, ...] = ()
         self._slash_choices: list[tuple[str, str, str]] = []
         self._slash_ids: list[str] = []
         self._slash_index = 0
@@ -212,9 +244,29 @@ class BioAApp(App):
         # Ctrl+B or /sidebar and hidden by default at every terminal width.
         self._set_sidebar_visible(False)
         self._load_input_history()
+        try:
+            existing_jobs = list_jobs()
+            self._handled_jobs = {j.job_id for j in existing_jobs if j.finished}
+            for job in existing_jobs:
+                if job.active and job.project_id == str(self.project.get("id")):
+                    self._tracked_jobs.add(job.job_id)
+            if self._tracked_jobs:
+                self._ensure_jobs_timer()
+        except Exception:
+            logger.debug("failed to restore background job tracking", exc_info=True)
         self._refresh_chrome()
         await self._load_transcript()
         self.call_after_refresh(self.composer.focus)
+
+    @property
+    def active_jobs(self) -> list[JobInfo]:
+        """Currently running background jobs for the active project."""
+        try:
+            return list_jobs(
+                project_id=str(self.project.get("id")), active_only=True
+            )
+        except Exception:
+            return []
 
     def on_resize(self, event: events.Resize) -> None:
         if not self._mounted or self._sidebar_user_toggled:
@@ -409,9 +461,14 @@ class BioAApp(App):
             logger.exception("failed to refresh project view")
             return
         self.pending_proposal = self.view.get("pending")
+        proj = self.view.get("project") or {}
+        if proj:
+            self.project["output_dir"] = proj.get("output_dir") or self.view.get("output_dir")
+        self.project["output_dir"] = self.project.get("output_dir") or self.view.get("output_dir")
 
-    def _refresh_chrome(self) -> None:
-        self._refresh_view_data()
+    def _refresh_chrome(self, *, refresh_data: bool = True) -> None:
+        if refresh_data:
+            self._refresh_view_data()
         self.topbar.update_bar(
             self.project, self.settings, pending=bool(self.pending_proposal)
         )
@@ -419,16 +476,22 @@ class BioAApp(App):
         self._update_status()
 
     def _update_status(self, state: str | None = None) -> None:
+        jobs = self.active_jobs
         if state is None:
             state = (
                 "busy"
                 if self.busy
+                else "background"
+                if jobs
                 else "pending"
                 if self.pending_proposal
                 else "idle"
             )
         self.status_bar.set_status(
-            state, project=self.project, settings=self.settings
+            state,
+            project=self.project,
+            settings=self.settings,
+            jobs=jobs,
         )
 
     def _flash_status(self, message: str, style: str = R.WARNING) -> None:
@@ -598,6 +661,17 @@ class BioAApp(App):
         self.attachments.clear()
         self.input_area.set_attachments(self.attachments)
         self.conversation.add_widget(UserMessage(text, classes="msg-user"))
+        if (
+            self.pending_proposal is not None
+            and not attachments
+            and is_affirmative(text)
+        ):
+            await self._start_background_confirm(
+                pending=self.pending_proposal,
+                content=text,
+                action="message",
+            )
+            return
         await self._run_turn(
             content=text,
             action="message",
@@ -644,6 +718,187 @@ class BioAApp(App):
         await self._remove_thinking()
         await self._apply_turn(turn)
 
+    # ------------------------------------------------------ background jobs
+    async def _start_background_confirm(
+        self,
+        *,
+        pending: dict[str, Any] | None = None,
+        content: str | None = None,
+        action: str = "confirm",
+        label: str | None = None,
+    ) -> None:
+        """Launch a confirmed skill run in the background without blocking UI."""
+        pending = pending if pending is not None else (self.pending_proposal or {})
+        skill = pending.get("skill") if isinstance(pending, dict) else None
+        if not label:
+            label = f"后台执行：{skill}" if skill else "后台执行分析"
+        if self.active_card is not None and self.active_card.active:
+            await self.active_card.mark_resolved("confirmed")
+            self.active_card = None
+        self.pending_proposal = None
+        if isinstance(self.view, dict):
+            self.view["pending"] = None
+        try:
+            job = start_background_turn(
+                str(self.project["id"]),
+                content=content,
+                action=action,
+                attachments={},
+                settings=self.settings,
+                llm=self.llm,
+                label=label,
+                skill=skill,
+                send_fn=send_message,
+                on_done=self._on_job_done_thread,
+            )
+        except Exception as exc:
+            await self._finish_error(str(exc))
+            return
+        self._tracked_jobs.add(job.job_id)
+        self._handled_jobs.discard(job.job_id)
+        self._ensure_jobs_timer()
+        self._refresh_chrome(refresh_data=False)
+        output_hint = f" 输出目录：{job.output_root}。" if job.output_root else ""
+        self._show_system(
+            Text(
+                f"已转入后台执行：{skill or job.label}（{job.job_id}）。{output_hint}"
+                "界面保持可交互，可继续输入；/jobs 查看进度，/status 查看状态，"
+                "/jobs cancel <id> 可取消。",
+                style=f"bold {R.INFO}",
+            )
+        )
+        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+        self.composer.focus()
+
+    def _ensure_jobs_timer(self) -> None:
+        if self._jobs_timer is not None:
+            return
+        try:
+            self._jobs_timer = self.set_interval(0.1, self._poll_jobs)
+        except Exception:
+            self._jobs_timer = None
+
+    def _poll_jobs(self) -> None:
+        """Poll the background job registry on the UI thread."""
+        try:
+            jobs = list_jobs()
+        except Exception:
+            return
+        active_for_project = False
+        signature: list[tuple[Any, ...]] = []
+        for job in jobs:
+            if job.project_id == str(self.project.get("id")) and job.active:
+                active_for_project = True
+                signature.append(
+                    (
+                        job.job_id,
+                        job.status,
+                        job.current_stage,
+                        job.current_message,
+                        job.detail,
+                    )
+                )
+            if job.job_id in self._tracked_jobs and job.finished:
+                if job.job_id not in self._handled_jobs:
+                    self._handled_jobs.add(job.job_id)
+                    self._tracked_jobs.discard(job.job_id)
+                    self._schedule_job_finished(job)
+            elif (
+                job.project_id == str(self.project.get("id"))
+                and job.finished
+                and job.job_id not in self._handled_jobs
+            ):
+                self._handled_jobs.add(job.job_id)
+                self._schedule_job_finished(job)
+        sig = tuple(signature)
+        if sig != self._jobs_signature:
+            self._jobs_signature = sig
+            self._update_status()
+        tracked_active = any(
+            (job is not None and job.active)
+            for job in (get_job(jid) for jid in list(self._tracked_jobs))
+        )
+        if not tracked_active and not active_for_project and self._jobs_timer is not None:
+            try:
+                self._jobs_timer.stop()
+            except Exception:
+                pass
+            self._jobs_timer = None
+
+    def _on_job_done_thread(self, job: JobInfo) -> None:
+        """Worker-thread completion callback -> post a UI-thread message."""
+        try:
+            self.post_message(BackgroundJobFinished(job))
+        except Exception:
+            # Polling in _poll_jobs remains the fallback.
+            pass
+
+    @on(BackgroundJobFinished)
+    async def _on_background_job_finished_event(
+        self, event: BackgroundJobFinished
+    ) -> None:
+        event.stop()
+        job = event.job
+        if job.job_id in self._handled_jobs:
+            return
+        self._handled_jobs.add(job.job_id)
+        self._tracked_jobs.discard(job.job_id)
+        await self._on_job_finished(job)
+
+    def _accept_finished_job(self, job: JobInfo) -> None:
+        if job.job_id in self._handled_jobs:
+            return
+        self._handled_jobs.add(job.job_id)
+        self._tracked_jobs.discard(job.job_id)
+        self._schedule_job_finished(job)
+
+    def _schedule_job_finished(self, job: JobInfo) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(self._on_job_finished(job))
+        except RuntimeError:
+            try:
+                self.call_later(self._on_job_finished, job)
+            except Exception:
+                pass
+
+    async def _on_job_finished(self, job: JobInfo) -> None:
+        self._tracked_jobs.discard(job.job_id)
+        duration = f"{job.duration_s:.1f}s" if job.duration_s else ""
+        suffix = f" · {duration}" if duration else ""
+        if job.project_id != str(self.project.get("id")):
+            self._show_system(
+                Text(
+                    f"后台任务 {job.job_id} 已结束（状态：{job.status}{suffix}），"
+                    f"所属项目 {job.project_id[:8]} 已更新。",
+                    style=R.SUBTLE,
+                )
+            )
+            self._update_status()
+            return
+        self._refresh_view_data()
+        turn = job.result
+        if job.status == "cancelled":
+            notice = f"后台任务已取消：{job.skill or job.label}（{job.job_id}{suffix}）"
+            style = R.WARNING
+        elif job.status == "failed" or job.error or (
+            turn is not None and getattr(turn, "message_type", None) == "error"
+        ):
+            notice = f"后台任务失败：{job.skill or job.label}（{job.job_id}{suffix}）"
+            style = R.ERROR
+        else:
+            notice = f"后台任务完成：{job.skill or job.label}（{job.job_id}{suffix}）"
+            style = R.SUCCESS
+        self._show_system(Text(notice, style=f"bold {style}"))
+        if turn is not None:
+            await self._render_turn_message(turn, from_background=True)
+        elif job.error:
+            self.conversation.add_widget(
+                AssistantMessage(f"请求失败：{job.error}", kind="error")
+            )
+        self._refresh_chrome()
+        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+
     def _drain_progress(self) -> None:
         """Apply queued worker-thread progress events on the UI thread."""
         thinking = self._thinking
@@ -686,46 +941,67 @@ class BioAApp(App):
         self._update_status("error")
         self.composer.focus()
 
-    async def _apply_turn(self, turn: TurnResult) -> None:
-        self.busy = False
+    async def _render_turn_message(
+        self,
+        turn: TurnResult,
+        *,
+        from_background: bool = False,
+        keep_pending: bool = False,
+    ) -> None:
         if turn.proposal and turn.awaiting_approval:
-            if self.active_card is not None and self.active_card.active:
+            if (
+                not from_background
+                and self.active_card is not None
+                and self.active_card.active
+            ):
                 await self.active_card.mark_resolved("superseded")
             card = ProposalCard(
                 turn.proposal, active=True, task_id=turn.task_id, classes="msg-proposal"
             )
             self.active_card = card
             self.conversation.add_widget(card)
-        else:
-            if self.active_card is not None and self.active_card.active:
-                if turn.state == "cancelled":
-                    status = "cancelled"
-                elif turn.action == "confirm" or turn.execution is not None:
-                    status = "confirmed"
-                else:
-                    status = "superseded"
-                await self.active_card.mark_resolved(status)
-                self.active_card = None
-            if not (turn.state == "cancelled" and turn.assistant.strip() in (
-                "已取消待确认的分析方案。",
-            )):
-                kind = turn.message_type
-                if kind not in ("text", "question", "result", "error"):
-                    kind = "text"
-                meta = {
-                    "skill": turn.skill,
-                    "task_id": turn.task_id,
-                    "state": turn.state,
-                    "execution": turn.execution,
-                    "execution_ok": turn.execution_ok,
-                }
-                widget = AssistantMessage(
-                    turn.assistant,
-                    kind=kind,
-                    artifacts=turn.artifacts if kind == "result" else None,
-                    meta=meta,
-                )
-                self.conversation.add_widget(widget)
+            return
+        if (
+            not from_background
+            and not keep_pending
+            and self.active_card is not None
+            and self.active_card.active
+        ):
+            if turn.state == "cancelled":
+                status = "cancelled"
+            elif turn.action == "confirm" or turn.execution is not None:
+                status = "confirmed"
+            else:
+                status = "superseded"
+            await self.active_card.mark_resolved(status)
+            self.active_card = None
+        if not (turn.state == "cancelled" and turn.assistant.strip() in (
+            "已取消待确认的分析方案。",
+        )):
+            kind = turn.message_type
+            if kind not in ("text", "question", "result", "error"):
+                kind = "text"
+            meta = {
+                "skill": turn.skill,
+                "task_id": turn.task_id,
+                "state": turn.state,
+                "execution": turn.execution,
+                "execution_ok": turn.execution_ok,
+            }
+            widget = AssistantMessage(
+                turn.assistant,
+                kind=kind,
+                artifacts=turn.artifacts if kind == "result" else None,
+                meta=meta,
+            )
+            self.conversation.add_widget(widget)
+
+    async def _apply_turn(self, turn: TurnResult) -> None:
+        self.busy = False
+        keep_pending = (
+            turn.intent == "set_output_dir" and self.pending_proposal is not None
+        )
+        await self._render_turn_message(turn, keep_pending=keep_pending)
         self.composer.disabled = False
         self._refresh_chrome()
         if turn.message_type == "error":
@@ -748,6 +1024,8 @@ class BioAApp(App):
             self._show_system(R.help_renderable())
         elif cmd == "/cd":
             await self._cmd_cd(arg)
+        elif cmd == "/output":
+            await self._cmd_output(arg)
         elif cmd == "/new":
             await self._cmd_new(arg)
         elif cmd == "/use":
@@ -775,6 +1053,8 @@ class BioAApp(App):
         elif cmd == "/tasks":
             self._refresh_view_data()
             self._show_system(self._panel("任务记录", R.tasks_renderable(self.view)))
+        elif cmd == "/jobs":
+            self._cmd_jobs(arg)
         elif cmd == "/attach":
             self._cmd_attach(arg)
         elif cmd == "/clear-attach":
@@ -790,7 +1070,14 @@ class BioAApp(App):
             await self._cancel_proposal()
         elif cmd == "/status":
             self._refresh_view_data()
-            self._show_system(R.status_summary(self.project, self.view, self.settings))
+            self._show_system(
+                R.status_summary(
+                    self.project,
+                    self.view,
+                    self.settings,
+                    jobs=self.active_jobs,
+                )
+            )
         elif cmd == "/sidebar":
             self.action_toggle_sidebar()
         elif cmd == "/copy":
@@ -810,6 +1097,9 @@ class BioAApp(App):
         elif cmd == "/exit":
             if self.busy:
                 self._flash_status("分析运行中，完成后再退出")
+                return
+            if self.active_jobs:
+                self._flash_status("后台任务运行中，请等待完成或用 /jobs cancel all 取消")
                 return
             self.exit()
 
@@ -881,6 +1171,9 @@ class BioAApp(App):
         if self.busy:
             self._flash_status("正在运行，请稍候…")
             return
+        if self.active_jobs:
+            self._flash_status("后台任务运行中，请等待完成后再切换工作目录")
+            return
         raw = arg.strip()
         if raw.lower() in ("-", "~"):
             raw = raw if raw == "~" else ""
@@ -922,7 +1215,112 @@ class BioAApp(App):
         self.call_after_refresh(self.conversation.scroll_end, animate=False)
         self.composer.focus()
 
+    async def _cmd_output(self, arg: str) -> None:
+        """View or set the unified results directory for all skills."""
+        raw = arg.strip().strip('"').strip("'")
+        if not raw:
+            self._refresh_view_data()
+            out = self.view.get("output_dir") or self.project.get("output_dir") or "（未设置）"
+            mode = "自定义" if self.view.get("output_dir_custom") else "默认"
+            self._show_system(
+                Text(
+                    f"当前分析结果输出目录：{out}（{mode}）\n"
+                    "用法：/output <目录> 设置统一输出目录；/output default 恢复默认。\n"
+                    "所有技能的结果都会直接写入该目录，不再按技能创建单独文件夹。",
+                    style=R.SUBTLE,
+                )
+            )
+            return
+        try:
+            await asyncio.to_thread(set_output_dir, str(self.project["id"]), raw)
+        except Exception as exc:
+            self._show_system(Text(f"设置输出目录失败：{exc}", style=R.ERROR))
+            return
+        self._refresh_view_data()
+        self._refresh_chrome(refresh_data=False)
+        out = self.view.get("output_dir") or self.project.get("output_dir") or "（未设置）"
+        if raw.lower() in ("default", "reset", "auto"):
+            message = f"已恢复默认输出目录：{out}（所有技能写入同一目录）"
+        else:
+            message = (
+                f"已设置分析结果输出目录：{out}"
+                "（所有技能产物直接写入该目录，不再按技能分文件夹）"
+            )
+        self._show_system(Text(message, style=R.SUCCESS))
+        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+        self.composer.focus()
+
+    def _cmd_jobs(self, arg: str) -> None:
+        try:
+            tokens = shlex.split(arg.strip())
+        except ValueError:
+            tokens = arg.split()
+        if tokens and tokens[0].lower() in ("cancel", "stop", "取消", "停止"):
+            if len(tokens) < 2:
+                self._show_system(
+                    Text(
+                        "用法：/jobs cancel <id> 或 /jobs cancel all",
+                        style=R.WARNING,
+                    )
+                )
+                return
+            target = tokens[1].strip()
+            current_id = str(self.project.get("id"))
+            candidates = {
+                j.job_id: j
+                for j in list_jobs(active_only=True)
+                if j.project_id == current_id or j.job_id in self._tracked_jobs
+            }
+            if target.lower() in ("all", "*", "全部"):
+                selected = list(candidates.values())
+            else:
+                selected = [
+                    j
+                    for j in candidates.values()
+                    if j.job_id == target or j.job_id.startswith(target)
+                ]
+            if not selected:
+                self._show_system(
+                    Text("没有匹配的运行中后台任务。输入 /jobs 查看列表。", style=R.MUTED)
+                )
+                return
+            cancelled = [j.job_id for j in selected if cancel_job(j.job_id)]
+            self._show_system(
+                Text(
+                    "已请求取消后台任务：" + "、".join(cancelled)
+                    if cancelled
+                    else "无法取消所选任务（可能已完成）。",
+                    style=R.WARNING if cancelled else R.MUTED,
+                )
+            )
+            self._update_status()
+            return
+        jobs = list_jobs(project_id=str(self.project.get("id")))
+        seen = {j.job_id for j in jobs}
+        for jid in list(self._tracked_jobs):
+            job = get_job(jid)
+            if job is not None and job.job_id not in seen:
+                jobs.append(job)
+                seen.add(job.job_id)
+        self._show_system(
+            self._panel(
+                "后台任务",
+                R.jobs_renderable(jobs),
+            )
+        )
+        if jobs:
+            self._show_system(
+                Text(
+                    "取消任务：/jobs cancel <id> 或 /jobs cancel all；"
+                    "后台任务运行时仍可继续对话和其他命令。",
+                    style=R.MUTED,
+                )
+            )
+
     async def _cmd_new(self, arg: str) -> None:
+        if self.active_jobs:
+            self._flash_status("后台任务运行中，请等待完成或先用 /jobs cancel all 取消")
+            return
         if not arg:
             self._show_system(Text("用法: /new <名称> [数据目录]", style=R.WARNING))
             return
@@ -946,6 +1344,9 @@ class BioAApp(App):
             self._refresh_chrome()
 
     async def _cmd_use(self, arg: str) -> None:
+        if self.active_jobs:
+            self._flash_status("后台任务运行中，请等待完成或先用 /jobs cancel all 取消")
+            return
         if not arg:
             self._show_system(Text("用法: /use <名称|ID>", style=R.WARNING))
             return
@@ -957,6 +1358,9 @@ class BioAApp(App):
         await self._switch_project(info, notice=f"已切换到项目：{info.name}")
 
     async def _cmd_delete(self, arg: str) -> None:
+        if self.active_jobs:
+            self._flash_status("后台任务运行中，请等待完成或先用 /jobs cancel all 取消")
+            return
         try:
             targets, yes, purge = _parse_cleanup_args(arg)
         except ValueError as exc:
@@ -1016,6 +1420,9 @@ class BioAApp(App):
         self.call_after_refresh(self.conversation.scroll_end, animate=False)
 
     async def _cmd_reset(self, arg: str) -> None:
+        if self.active_jobs:
+            self._flash_status("后台任务运行中，请等待完成或先用 /jobs cancel all 取消")
+            return
         try:
             targets, yes, purge = _parse_cleanup_args(arg)
         except ValueError as exc:
@@ -1097,11 +1504,12 @@ class BioAApp(App):
         if not self.pending_proposal:
             self._show_system(Text("当前没有待确认的方案。", style=R.MUTED))
             return
-        if self.active_card is not None and self.active_card.active:
-            await self.active_card.mark_resolved("confirmed")
-            self.active_card = None
-        self.pending_proposal = None
-        await self._run_turn(action="confirm", label="正在执行 R 分析")
+        pending = self.pending_proposal
+        await self._start_background_confirm(
+            pending=pending,
+            content=None,
+            action="confirm",
+        )
 
     async def _cancel_proposal(self) -> None:
         if self.busy:
@@ -1255,6 +1663,11 @@ class BioAApp(App):
             self._history_draft = ""
             self.composer.focus()
             return
+        if self.active_jobs:
+            self._flash_status(
+                "后台任务运行中；/jobs 查看进度，/jobs cancel all 可取消"
+            )
+            return
         now = time.monotonic()
         if now - self._last_ctrl_c <= 1.5:
             self.exit()
@@ -1265,5 +1678,8 @@ class BioAApp(App):
     def action_quit_app(self) -> None:
         if self.busy:
             self._flash_status("分析正在运行，请等待完成")
+            return
+        if self.active_jobs:
+            self._flash_status("后台任务运行中，请等待完成或用 /jobs cancel all 取消")
             return
         self.exit()

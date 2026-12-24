@@ -108,7 +108,7 @@ BioA/
              生成 run_spec.json / run.R glue
              调用 Rscript 或 profile 环境 Rscript 执行技能
              bioa_finalize_outputs() 注入 style/figures/highlight，生成 metadata.json
-             提升产物到 BioA_results/<skill>/（冲突时 <name>_<run_id>）
+             将所有产物扁平提升到统一结果目录（冲突时 <name>_<run_id>）
              写 run_manifest.json + ProvenanceRecord
          - 记录产物/摘要/参数到项目记忆，记录 last_run_id / latest_run:<skill>
          - 结果解读（LLM 或确定性模板），handoff 生成下一步任务
@@ -135,14 +135,12 @@ SQLite 表（`bioa/db/models.py`）核心：
 项目模式（默认 `BIOA_OUTPUT_MODE=project`）：
 
 ```text
-<data_root>/
-└── BioA_results/                 # 用户可见结果根目录（含 .bioa_results 标记）
-    ├── <skill>/
-    │   ├── <declared artifacts>
-    │   ├── metadata.json                  # 绘图技能伴随元数据
-    │   ├── run_manifest_<run_id>.json     # 每次运行的可复现清单
-    │   └── logs/<skill>.log
-    └── logs/
+<用户指定目录，默认 <data_root>/BioA_results>/
+├── <declared artifacts>          # 所有技能共享同一目录（无 <skill>/ 子目录）
+├── metadata.json                 # 图表元数据（最新）
+├── metadata_<skill>.json         # 每个绘图技能各自的元数据副本
+├── run_manifest_<run_id>.json    # 每次运行的可复现清单
+└── logs/<skill>.log
 ```
 
 技术归档（`BIOA_DATA_DIR`）：

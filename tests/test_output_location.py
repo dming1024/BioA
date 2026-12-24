@@ -85,12 +85,9 @@ def test_results_written_into_project_results_folder(tmp_path):
     assert set(paths) == {"de_result", "de_summary", "volcano"}
     for path in paths.values():
         assert results_root.resolve() in path.parents, path
-    assert paths["de_result"] == (
-        results_root / "differential_expression" / "DE_result.csv"
-    ).resolve()
-    assert paths["volcano"].parent == (
-        results_root / "differential_expression"
-    ).resolve()
+    # All skill outputs live directly in the shared results directory.
+    assert paths["de_result"] == (results_root / "DE_result.csv").resolve()
+    assert paths["volcano"].parent == results_root.resolve()
     # Run archive stays in the installation data directory.
     runs_dir = (
         Path(settings.data_dir) / "workspaces" / project.id / "_runs"
@@ -126,7 +123,6 @@ def test_output_mode_app_keeps_legacy_workspace(tmp_path):
         / "workspaces"
         / project.id
         / "outputs"
-        / "differential_expression"
         / "DE_result.csv"
     )
     assert legacy.is_file()
@@ -173,7 +169,7 @@ def test_legacy_workspace_outputs_are_migrated_on_next_turn(tmp_path):
     reinit(settings)
     turn = send_message(project.id, content="查看有哪些产物", settings=settings)
     new_path = (
-        data_dir / "BioA_results" / "differential_expression" / "DE_result.csv"
+        data_dir / "BioA_results" / "DE_result.csv"
     ).resolve()
     assert new_path.is_file()
 

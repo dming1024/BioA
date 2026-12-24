@@ -59,7 +59,9 @@ BioA --cancel
 ### 2.1 启动与工作目录
 
 默认启动方式不需要项目名称或路径绑定：每次都从一个空白会话开始，直接在对话中说明数据在哪里即可。
-数据目录确定后，所有用户可见产物默认写入 `<数据目录>/BioA_results/`，原始数据保持只读不被修改。
+数据目录确定后，所有用户可见产物默认写入 `<数据目录>/BioA_results/`；所有技能共享同一个
+结果目录（不再按技能创建子文件夹）。也可以随时指定自己的结果目录，例如对话中写
+“结果保存到 `/path/to/out`”，或在 TUI 中使用 `/output /path/to/out`。原始数据保持只读不被修改。
 
 ```text
 ❯ 我的数据目录是 /path/to/my_project
@@ -111,22 +113,28 @@ BioA -p my_rnaseq --data-root /path/to/my_project \
 BioA -p my_rnaseq --confirm
 ```
 
-绑定后的目录布局：
+绑定后的目录布局（所有技能共用同一个结果目录）：
 
 ```text
 /path/to/my_project/
 ├── counts.csv / group.csv ...     # 用户原始数据（只读）
-└── BioA_results/                  # 默认结果目录（可用 BIOA_RESULTS_DIRNAME 修改）
-    ├── differential_expression/   # DE_result.csv, de_summary.json, volcano.png
-    ├── enrichment_analysis/
-    ├── explore_data/
-    ├── logs/
+└── BioA_results/                  # 默认结果目录（可用 BIOA_RESULTS_DIRNAME / BIOA_OUTPUT_DIR 修改）
+    ├── DE_result.csv              # 差异分析产物
+    ├── de_summary.json
+    ├── volcano.png
+    ├── enrichment_result.csv      # 富集分析产物（与 DE 在同一目录）
+    ├── run_manifest_<run_id>.json # 每次运行的可复现清单
+    ├── logs/                      # 技能执行日志
     └── .bioa_results              # 标记文件：输入发现自动跳过该目录
 ```
 
+用户指定的结果目录（`/output <目录>`、对话“结果保存到 /path/out”或 `BIOA_OUTPUT_DIR`）
+优先于默认目录。若文件同名但内容不同，会自动以 `_<run_id>` 后缀区分版本；每次运行的完整
+技术归档仍保存在 `<data_dir>/workspaces/<project_id>/_runs/<run_id>/`。
+
 若项目未绑定数据目录、目录不可写，或设置 `BIOA_OUTPUT_MODE=app`，会回退到安装目录的
-`data/workspaces/` 旧布局。旧项目已有的 workspace 产物会在下一次对话/执行时自动迁移到
-项目的 `BioA_results/` 并更新产物记录与历史消息中的路径。
+`data/workspaces/` 旧布局。旧项目已有的按技能分文件夹的产物会在下一次对话/执行时自动扁平化
+迁移到统一结果目录，并更新产物记录与历史消息中的路径。
 
 ---
 
@@ -168,6 +176,9 @@ BioA -p my_rnaseq --confirm
   择模式（再按 `F2` 恢复）。
 - 执行期间实时展示活动轨迹（如“理解需求 → 扫描工作目录 → 生成分析方案 → 执行前质控 →
   R 脚本计算中 → 整理分析结果”），当前步骤带动画与计时，已完成步骤折叠为 ✓ 清单，界面保持可滚动。
+- 确认方案后，技能在**后台**执行（独立线程 + R 子进程），不占用输入框：界面保持可交互，可继续
+  聊天、查看 `/status`、`/jobs` 或用 `/jobs cancel <id>` 取消；状态栏显示后台进度，完成后自动
+  在对话中显示完成通知与结果产物。
 
 ### 3.2 待确认方案
 
@@ -189,6 +200,7 @@ BioA -p my_rnaseq --confirm
 |---|---|
 | `/help` | 帮助与快捷键（也可按 `F1`） |
 | `/cd <目录>` | 切换当前工作目录（数据路径），无需命名或绑定项目；无参数显示当前目录 |
+| `/output [<目录>\|default]` | 设置/查看统一的分析结果输出目录（所有技能写入同一目录）；`default` 恢复默认 `BioA_results` |
 | `/new <名称> [数据目录]` | 新建并切换项目（可选的高级方式） |
 | `/use <名称\|ID>` | 切换或恢复已有项目 |
 | `/projects` | 列出全部项目 |
@@ -198,6 +210,7 @@ BioA -p my_rnaseq --confirm
 | `/context` | 查看已确认的上下文记忆 |
 | `/artifacts` | 列出分析产物 |
 | `/tasks` | 列出任务记录 |
+| `/jobs [cancel <id>\|all]` | 查看后台分析任务进度，或取消运行中的后台任务 |
 | `/attach <key>=<path>` | 为下一条消息附加输入文件，如 `/attach counts=/data/counts.csv` |
 | `/clear-attach` | 清空待发送附件 |
 | `/confirm` / `/cancel` | 确认执行 / 取消待确认方案 |
@@ -396,8 +409,8 @@ BioA --replay <run_id>
 BioA --replay <run_id> --json
 ```
 
-- 每次技能执行都会生成 `run_manifest_<run_id>.json`（位于项目结果目录
-  `BioA_results/<skill>/`），记录输入哈希、参数、技能/Python/R 版本、平台、随机种子与
+- 每次技能执行都会生成 `run_manifest_<run_id>.json`（位于统一结果目录根下，默认
+  `<数据目录>/BioA_results/`），记录输入哈希、参数、技能/Python/R 版本、平台、随机种子与
   产物哈希；同一 manifest 也保存在 `_runs/<run_id>/run_manifest.json`。
 - 社区技能与内置技能使用同一套契约校验；同名内置技能不可被覆盖。第三方技能包含本地
   可执行脚本，请只安装可信来源。
@@ -509,6 +522,7 @@ BioA --delete-project demo --yes --purge-results  # 同时删除数据目录下�
 | `BIOA_LOG_LEVEL` | `INFO` | 日志级别（写入 `<data_dir>/logs/bioa.log`，不污染 TUI） |
 | `BIOA_OUTPUT_MODE` | `project` | 结果输出位置：`project` 写入项目数据目录的 `BioA_results/`；`app` 使用安装目录 `data/workspaces/` 旧布局 |
 | `BIOA_RESULTS_DIRNAME` | `BioA_results` | 项目数据目录下的结果子目录名（仅 `output_mode=project` 生效） |
+| `BIOA_OUTPUT_DIR` | 空 | 统一结果输出目录（绝对路径，或相对数据目录）；设置后优先于 `<data_root>/BioA_results` |
 | `BIOA_CRAN_MIRROR` | 空 | 优先尝试的 CRAN 镜像（未设置时依次使用 cloud.r-project.org、清华、中科大、阿里云镜像） |
 | `BIOA_PKG_BACKEND` | `auto` | R 包安装后端：`auto`（Conda 环境中优先 conda）/`conda`/`rscript` |
 | `BIOA_AUTO_INSTALL_R_PACKAGES` | `true` | 确认执行分析前，是否自动尝试安装技能缺少的必需 R 包 |

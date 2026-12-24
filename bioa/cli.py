@@ -55,6 +55,7 @@ from bioa.services import (
     resolve_project,
     send_message,
     set_data_root,
+    set_output_dir,
     start_session,
 )
 from bioa.onboarding import run_init
@@ -748,6 +749,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skill", help="显式指定技能名（单次模式）")
     parser.add_argument("--new", metavar="NAME", help="新建项目（可配合 --data-root）")
     parser.add_argument("--data-root", metavar="DIR", help="为项目绑定数据目录")
+    parser.add_argument(
+        "--output-dir",
+        metavar="DIR",
+        help="指定统一的分析结果输出目录（所有技能结果写入同一目录，不再按技能分文件夹）",
+    )
     parser.add_argument("--list-projects", action="store_true", help="列出项目后退出")
     parser.add_argument(
         "--delete-project",
@@ -1073,6 +1079,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, LookupError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
+
+    if args.output_dir:
+        try:
+            set_output_dir(
+                project.id, args.output_dir, relative_to_data_root=False
+            )
+        except Exception as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            return 2
 
     if args.new and not one_shot:
         root_text = f" · 数据目录 {project.data_root}" if project.data_root else ""
