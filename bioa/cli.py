@@ -55,6 +55,7 @@ from bioa.services import (
     resolve_project,
     send_message,
     set_data_root,
+    start_session,
 )
 from bioa.onboarding import run_init
 from bioa.skills.contract import SkillContractError
@@ -610,14 +611,27 @@ def _select_project(args: argparse.Namespace) -> ProjectInfo:
     return resolve_project(None)
 
 
-def _launch_tui(settings: Settings, project: ProjectInfo) -> int:
+def _launch_tui(
+    settings: Settings,
+    project: ProjectInfo | None,
+    *,
+    blank_session: bool = False,
+) -> int:
     try:
         from bioa.ui.tui import BioAApp
     except Exception as exc:
         print(f"无法加载 TUI（{exc}），回退到经典模式。", file=sys.stderr)
-        return ClassicCLI(settings=settings, project=project).run_repl()
+        return ClassicCLI(
+            settings=settings,
+            project=project or start_session(),
+            blank_session=blank_session,
+        ).run_repl()
     try:
-        app = BioAApp(settings=settings, project=project)
+        app = BioAApp(
+            settings=settings,
+            project=project,
+            blank_session=blank_session if project is not None else None,
+        )
         app.run()
         return 0
     except KeyboardInterrupt:
@@ -625,7 +639,11 @@ def _launch_tui(settings: Settings, project: ProjectInfo) -> int:
     except Exception as exc:
         print(f"TUI 启动失败：{exc}", file=sys.stderr)
         print("已回退到经典命令行模式。", file=sys.stderr)
-        return ClassicCLI(settings=settings, project=project).run_repl()
+        return ClassicCLI(
+            settings=settings,
+            project=project or start_session(),
+            blank_session=blank_session,
+        ).run_repl()
 
 
 def _run_benchmark(
@@ -696,8 +714,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="BioA — 终端优先的生物信息学分析 Agent（输入 BioA 直接启动）",
         epilog=(
             "示例:\n"
-            "  BioA                                  启动 TUI（自动恢复最近项目）\n"
-            "  BioA /path/to/data                    绑定数据目录并启动 TUI\n"
+            "  BioA                                  启动空白会话（直接在对话中给出数据路径）\n"
+            "  BioA /path/to/data                    以指定目录启动 TUI\n"
             '  BioA -m "比较 treated 和 control 做差异分析"   单次执行\n'
             "  BioA --confirm                        确认待执行方案\n"
             "  BioA --classic                        纯文本交互模式\n"
@@ -1040,8 +1058,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     init_runtime(settings)
 
+    fresh_session = (
+        not one_shot
+        and not args.new
+        and not args.project
+        and not args.data_root
+        and not args.prompt
+    )
     try:
-        project = _select_project(args)
+        if fresh_session:
+            project = start_session()
+        else:
+            project = _select_project(args)
     except (ValueError, LookupError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 2
@@ -1075,9 +1103,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("错误：--tui 需要交互式终端（stdin/stdout 均为 TTY）。", file=sys.stderr)
         return 2
     if args.classic or not interactive:
-        cli = ClassicCLI(settings=settings, project=project, console=Console())
+        cli = ClassicCLI(
+            settings=settings,
+            project=project,
+            console=Console(),
+            blank_session=fresh_session,
+        )
         return cli.run_repl()
-    return _launch_tui(settings, project)
+    return _launch_tui(settings, project, blank_session=fresh_session)
 
 
 if __name__ == "__main__":

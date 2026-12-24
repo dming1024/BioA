@@ -5,8 +5,10 @@
 BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚本执行、输入体检与适配、
 项目级持续上下文、确认后执行），**移除网页前端与 HTTP 服务层**，把全部体验收敛到终端：
 
-- 任意目录输入 `BioA` 即启动全屏 TUI，自动恢复最近项目（首次自动创建 `default`）；
-- TUI 参考 Claude Code 的交互：滚动对话、Markdown 结果、思考动画、斜杠命令自动补全、
+- 任意目录输入 `BioA` 即启动全屏 TUI 的**空白会话**：无需预先命名或绑定项目/路径，
+  直接在对话中给出数据目录，或用 `/cd` 随时切换工作目录；
+- TUI 参考 Claude Code 的交互：滚动对话、Markdown 结果、**实时展示计算过程的活动轨迹**
+  （理解需求 → 扫描目录 → 生成方案 → 执行 R 技能 → 整理结果）、斜杠命令自动补全、
   待确认方案卡片、可折叠项目侧栏（默认隐藏，按需展开）、精简状态栏与快捷键；
 - 同时提供单次命令、`--json` 脚本模式和 `--classic` 纯文本回退；
 - 核心统计始终由 `skills/<name>/lib/analysis.R` 中的预置脚本完成，LLM 只负责
@@ -22,7 +24,7 @@ BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚�
 |---|---|---|
 | 交互入口 | Web 工作台 + HTTP API + CLI | 全屏 TUI + 经典 CLI + 单次命令 |
 | 启动方式 | `cd backend && .venv/bin/python -m app.cli --project demo` | 任意目录直接 `BioA` |
-| 项目选择 | 每次必须 `--project` | 自动恢复最近项目；首次自动建 `default` |
+| 项目选择 | 每次必须 `--project` | 默认启动空白会话，无需绑定；对话中给路径或 `/cd` 切换；显式项目参数仍兼容 |
 | 网页/HTTP | FastAPI + React/Vite | 已移除，无 Web 依赖 |
 | 配置前缀 | `RDA_` | `BIOA_`（相对路径固定在 BioA 根目录，不依赖启动目录） |
 | 运行依赖 | FastAPI / Uvicorn / SQLAlchemy / React | SQLAlchemy + Textual + Rich（无 FastAPI） |
@@ -34,13 +36,13 @@ BioA 保留 RDA 的核心分析能力（LLM 意图路由、技能契约、R 脚�
 ## 2. 快速开始
 
 ```bash
-# 在任意目录直接启动 TUI
+# 在任意目录直接启动 TUI（空白会话，无需绑定项目/路径）
 BioA
 
-# 把数据目录绑定到当前项目并启动 TUI
+# 可选：以指定数据目录启动 TUI
 BioA /path/to/data
 
-# 指定项目（不存在会自动创建）
+# 可选：显式指定项目（不存在会自动创建）
 BioA -p demo
 
 # 单次模式：发送需求（项目缺省时自动使用最近项目 / default）
@@ -54,10 +56,21 @@ BioA --cancel
 > 本机已经安装 `BioA` 命令（`~/.local/bin/BioA -> /root/r_agent/BioA/.venv/bin/BioA`）。
 > 迁移或重装后在本目录执行 `./install.sh` 即可重新建立虚拟环境并注册命令。
 
-### 2.1 启动与绑定项目路径
+### 2.1 启动与工作目录
 
-建议把项目目录（原始数据所在目录）绑定为项目的 `data_root`；绑定后所有用户可见产物默认写入
-`<项目目录>/BioA_results/`，原始数据保持只读不被修改。
+默认启动方式不需要项目名称或路径绑定：每次都从一个空白会话开始，直接在对话中说明数据在哪里即可。
+数据目录确定后，所有用户可见产物默认写入 `<数据目录>/BioA_results/`，原始数据保持只读不被修改。
+
+```text
+❯ 我的数据目录是 /path/to/my_project
+❯ /cd /path/to/my_project
+❯ 比较 treated 和 control 做差异分析
+```
+
+也可以在一条消息中同时给出路径和需求（支持绝对路径、`~/...` 以及 `./dir`、`project/data` 等
+含目录分隔符的相对路径）。
+
+以下显式项目方式仍然保留，适合需要长期命名/复用多套分析的场景：
 
 ```bash
 # 方式 1：把项目目录绑定到当前/最近项目并启动 TUI（首次会自动建 default 项目）
@@ -74,10 +87,10 @@ BioA -p my_rnaseq
 BioA --list-projects
 ```
 
-也可以进入 TUI 后再绑定：
+也可以在进入 TUI 后再切换工作目录或使用命名项目：
 
 ```text
-❯ 我的数据目录是 /path/to/my_project
+❯ /cd /path/to/my_project
 ❯ /new my_rnaseq /path/to/my_project
 ❯ /use my_rnaseq
 ❯ /status
@@ -122,7 +135,7 @@ BioA -p my_rnaseq --confirm
 ### 3.1 界面布局
 
 ```text
-✻ BioA  terminal agent        项目 demo · /data/rnaseq · 待确认        ● deepseek-flash
+✻ BioA  terminal agent        工作目录 /data/rnaseq · 待确认            ● deepseek-flash
 ┌ 对话时间线 ────────────────────────────────────────────────────────────────┐
 │  欢迎页（精简） / 历史记录 / 用户消息                                      │
 │  ⏺ ✻ BioA 回复（Markdown）                                                │
@@ -141,18 +154,20 @@ BioA -p my_rnaseq --confirm
 > `Ctrl+B` 或 `/sidebar` 可按需展开项目面板，`/files`、`/artifacts`、`/context`、
 > `/status` 查看更详细的项目信息。
 
-- 界面采用简洁的 Claude 风格：默认隐藏侧栏与上下文面板，启动后只显示项目标题、欢迎提示、
-  对话时间线和输入框；需要时用 `Ctrl+B` 或 `/sidebar` 展开项目面板，用 `/files`、
-  `/artifacts`、`/context`、`/status` 按需查看项目信息。
-- 启动时自动加载当前项目最近 60 条历史记录；若退出时存在待确认方案，会恢复为可确认的卡片。
-- 输入框支持类似 bash 的历史回溯：`↑` / `↓` 切换此前发送过的输入（含斜杠命令），按项目持久化
-  到 `<data_dir>/input_history/`，重启后仍可用；按 `Esc` 可关闭斜杠补全菜单后继续回溯。
+- 界面采用简洁的 Claude 风格：默认隐藏侧栏与上下文面板，启动后只显示空白欢迎提示、
+  工作目录状态、对话时间线和输入框；需要时用 `Ctrl+B` 或 `/sidebar` 展开项目面板，用
+  `/files`、`/artifacts`、`/context`、`/status` 按需查看信息。
+- 默认每次启动都是空白会话，不自动加载历史项目上下文；显式使用 `BioA -p <项目>` 等参数时仍会
+  恢复该项目的最近 60 条历史记录与待确认方案。
+- 输入框支持类似 bash 的历史回溯：`↑` / `↓` 切换此前发送过的输入（含斜杠命令），按会话持久化
+  到 `<data_dir>/input_history/`；按 `Esc` 可关闭斜杠补全菜单后继续回溯。
 - 全部可见对话内容（用户消息、Markdown 回复、方案卡片、系统面板等）均可复制：鼠标拖动选中后
   按 `Ctrl+C` / `Ctrl+Shift+C`，或使用 `/copy` 复制整段对话历史、`/copy last` 复制最后一条回复、
   `/copy <序号>` 复制指定消息。复制同时尝试终端 OSC 52（含 tmux 透传）与系统剪贴板，并总是保
   存备用副本 `<data_dir>/clipboard/last_copy.txt`；若终端拦截鼠标选择，可按 `F2` 切换终端原生选
   择模式（再按 `F2` 恢复）。
-- 执行期间显示 `✻ BioA 正在思考… (秒)` 动画，界面保持可滚动。
+- 执行期间实时展示活动轨迹（如“理解需求 → 扫描工作目录 → 生成分析方案 → 执行前质控 →
+  R 脚本计算中 → 整理分析结果”），当前步骤带动画与计时，已完成步骤折叠为 ✓ 清单，界面保持可滚动。
 
 ### 3.2 待确认方案
 
@@ -173,7 +188,8 @@ BioA -p my_rnaseq --confirm
 | 命令 | 说明 |
 |---|---|
 | `/help` | 帮助与快捷键（也可按 `F1`） |
-| `/new <名称> [数据目录]` | 新建并切换项目 |
+| `/cd <目录>` | 切换当前工作目录（数据路径），无需命名或绑定项目；无参数显示当前目录 |
+| `/new <名称> [数据目录]` | 新建并切换项目（可选的高级方式） |
 | `/use <名称\|ID>` | 切换或恢复已有项目 |
 | `/projects` | 列出全部项目 |
 | `/delete <名称\|ID> [--yes] [--purge-results]` | 删除项目及其 BioA 记录（首次只显示预览，加 `--yes` 才执行；原始数据目录保留，`--purge-results` 同时删除 `BioA_results`） |

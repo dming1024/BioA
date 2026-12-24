@@ -23,11 +23,14 @@ from bioa.services import (
     reset_project,
     resolve_project,
     send_message,
+    set_data_root,
+    start_session,
 )
 from bioa.ui import render as R
 
 CLASSIC_HELP = """可用命令：
   /help                         显示帮助
+  /cd <目录>                    切换工作目录（无需命名项目）
   /new <名称> [数据目录]        新建并切换项目
   /use <名称或ID>               切换项目
   /projects                     列出项目
@@ -145,12 +148,14 @@ class ClassicCLI:
         project: ProjectInfo,
         llm: Any | None = None,
         console: Console | None = None,
+        blank_session: bool = False,
     ) -> None:
         self.settings = settings
         self.project = project
         self.llm = llm
         self.console = console or Console()
         self.attachments: dict[str, str] = {}
+        self._blank_session = bool(blank_session)
         self.view = project_view(project.id, settings)
 
     def _project_dict(self) -> dict[str, Any]:
@@ -158,10 +163,54 @@ class ClassicCLI:
             "id": self.project.id,
             "name": self.project.name,
             "data_root": self.project.data_root,
+            "blank": self._blank_session,
         }
+
+    def _on_progress(self, event: dict[str, Any]) -> None:
+        message = str(event.get("message") or "").strip()
+        if not message:
+            return
+        detail = event.get("detail")
+        line = f"  ↳ {message}" + (f" · {detail}" if detail else "")
+        try:
+            self.console.print(Text(line, style=R.MUTED))
+        except Exception:
+            pass
 
     def _refresh(self) -> None:
         self.view = project_view(self.project.id, self.settings)
+
+    def _cmd_cd(self, arg: str) -> None:
+        raw = arg.strip()
+        if not raw:
+            root = self.project.data_root
+            self.console.print(
+                Text(
+                    f"当前工作目录：{root}" if root else "当前未选择工作目录。用法：/cd <目录>",
+                    style=R.SUBTLE if root else R.WARNING,
+                )
+            )
+            return
+        raw = raw.strip('"').strip("'")
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            base = Path(self.project.data_root or Path.cwd())
+            candidate = base / candidate
+        try:
+            self.project = set_data_root(self.project.id, str(candidate))
+        except Exception as exc:
+            self.console.print(Text(f"切换工作目录失败：{exc}", style=R.ERROR))
+            return
+        self.attachments.clear()
+        self._refresh()
+        count = len(self.view.get("files", []))
+        detail = f"发现 {count} 个数据文件" if count else "暂未发现支持的数据文件"
+        self.console.print(
+            Text(
+                f"已切换工作目录：{self.project.data_root}（{detail}）",
+                style=R.SUCCESS,
+            )
+        )
 
     def _prompt(self) -> str:
         p = self.console.input("[bold #D97757]❯[/] ")
@@ -200,6 +249,9 @@ class ClassicCLI:
             if line == "/help":
                 self.console.print(CLASSIC_HELP)
                 continue
+            if line == "/cd" or line.startswith("/cd "):
+                self._cmd_cd(line[3:].strip())
+                continue
             if line.startswith("/"):
                 try:
                     self._handle_command(line)
@@ -216,6 +268,7 @@ class ClassicCLI:
                     attachments=attachments,
                     settings=self.settings,
                     llm=self.llm,
+                    progress=self._on_progress,
                 )
             except Exception as exc:
                 self.console.print(Text(f"请求失败：{exc}", style=R.ERROR))
@@ -226,10 +279,17 @@ class ClassicCLI:
     def _handle_command(self, line: str) -> None:
         parts = line.split(maxsplit=1)
         cmd = parts[0].lower()
-        cmd = {"/q": "/exit", "/info": "/status"}.get(cmd, cmd)
+        cmd = {
+            "/q": "/exit",
+            "/info": "/status",
+            "/cwd": "/cd",
+            "/pwd": "/cd",
+        }.get(cmd, cmd)
         arg = parts[1].strip() if len(parts) > 1 else ""
         try:
-            if cmd == "/new":
+            if cmd == "/cd":
+                self._cmd_cd(arg)
+            elif cmd == "/new":
                 if not arg:
                     self.console.print("用法: /new <名称> [数据目录]")
                     return
@@ -237,6 +297,7 @@ class ClassicCLI:
                 name = tokens[0]
                 data_root = " ".join(tokens[1:]) if len(tokens) > 1 else None
                 self.project = create_project(name, data_root)
+                self._blank_session = False
                 self.attachments.clear()
                 self.console.print(
                     Text(f"已创建并切换到项目: {self.project.name} ({self.project.id})", style=R.SUCCESS)
@@ -247,6 +308,7 @@ class ClassicCLI:
                     self.console.print("用法: /use <名称或ID>")
                     return
                 self.project = resolve_project(arg, create_missing=False)
+                self._blank_session = False
                 self.attachments.clear()
                 self.console.print(
                     Text(f"已切换到项目: {self.project.name} ({self.project.id})", style=R.SUCCESS)

@@ -50,6 +50,27 @@ def welcome_panel(project: dict[str, Any], view: dict[str, Any]) -> Panel:
     llm = view.get("llm", {})
     data_root = project.get("data_root")
     lines = Text()
+    if project.get("blank"):
+        lines.append("BioA", style=f"bold {ACCENT}")
+        lines.append(f"  v{__version__}", style=MUTED)
+        lines.append("   ·   terminal agent\n", style=MUTED)
+        lines.append("描述你的分析需求开始分析；可在对话中直接给出数据路径。\n", style=SUBTLE)
+        lines.append("/cd <目录>", style=ACCENT)
+        lines.append(" 切换工作目录", style=SUBTLE)
+        if data_root:
+            lines.append("  ·  ", style=MUTED)
+            lines.append(shorten_path(data_root, 56), style=SUBTLE)
+        lines.append("  ·  ", style=MUTED)
+        lines.append("/help", style=ACCENT)
+        lines.append(" 查看命令", style=SUBTLE)
+        return Panel(
+            lines,
+            title=brand_text(),
+            title_align="left",
+            border_style=ACCENT,
+            padding=(0, 1),
+            expand=True,
+        )
     lines.append("BioA", style=f"bold {ACCENT}")
     lines.append(f"  v{__version__}", style=MUTED)
     lines.append("   ·   项目 ", style=MUTED)
@@ -79,6 +100,7 @@ def welcome_panel(project: dict[str, Any], view: dict[str, Any]) -> Panel:
 def help_renderable() -> Group:
     commands = [
         ("/help", "显示帮助与快捷键"),
+        ("/cd <目录>", "切换工作目录（比 /new 更轻量，无需命名项目）"),
         ("/new <名称> [数据目录]", "新建并切换项目"),
         ("/use <名称|ID>", "切换或恢复已有项目"),
         ("/projects", "列出全部项目"),
@@ -329,8 +351,12 @@ def projects_renderable(projects: list[Any], current_id: str | None) -> Renderab
 def status_summary(project: dict[str, Any], view: dict[str, Any], settings) -> Group:
     pending = view.get("pending")
     rows = Text()
-    rows.append("项目  ", style=MUTED)
-    rows.append(f"{project.get('name')}  ({project.get('id')})\n", style=f"bold {ACCENT_SOFT}")
+    if project.get("blank"):
+        rows.append("会话  ", style=MUTED)
+        rows.append("空白会话（自动保存，无需绑定项目）\n", style=f"bold {ACCENT_SOFT}")
+    else:
+        rows.append("项目  ", style=MUTED)
+        rows.append(f"{project.get('name')}  ({project.get('id')})\n", style=f"bold {ACCENT_SOFT}")
     rows.append("数据  ", style=MUTED)
     rows.append(f"{project.get('data_root') or '（未设置）'}\n", style=SUBTLE)
     rows.append("模型  ", style=MUTED)

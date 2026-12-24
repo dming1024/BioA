@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
 import shlex
 import time
 from pathlib import Path
@@ -43,6 +44,8 @@ from bioa.services import (
     reset_project,
     resolve_project,
     send_message,
+    set_data_root,
+    start_session,
 )
 from bioa.ui import render as R
 from bioa.ui.clipboard import copy_text, copy_with_fallback, copy_to_system_clipboard
@@ -67,6 +70,7 @@ logger = logging.getLogger("bioa.tui")
 # (command, args_hint, description)
 COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/help", "", "显示帮助与快捷键"),
+    ("/cd", "<目录>", "切换工作目录（无需命名项目）"),
     ("/new", "<名称> [目录]", "新建并切换项目"),
     ("/use", "<名称|ID>", "切换或恢复已有项目"),
     ("/projects", "", "列出全部项目"),
@@ -88,7 +92,7 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/exit", "", "退出 BioA"),
 ]
 _COMMAND_NAMES = {spec[0] for spec in COMMAND_SPECS}
-_ALIASES = {"/quit": "/exit", "/q": "/exit", "/info": "/status"}
+_ALIASES = {"/quit": "/exit", "/q": "/exit", "/info": "/status", "/cwd": "/cd", "/pwd": "/cd"}
 HISTORY_LIMIT = 60
 INPUT_HISTORY_LIMIT = 500
 
@@ -146,14 +150,22 @@ class BioAApp(App):
         project_key: str | None = None,
         data_root: str | None = None,
         llm: Any | None = None,
+        blank_session: bool | None = None,
     ) -> None:
         super().__init__()
         self.settings = settings or get_settings()
-        info = project or resolve_project(project_key, data_root=data_root)
+        if project is None and project_key is None and data_root is None:
+            info = start_session()
+            blank = True if blank_session is None else bool(blank_session)
+        else:
+            info = project or resolve_project(project_key, data_root=data_root)
+            blank = bool(blank_session) if blank_session is not None else False
+        self._blank_session = blank
         self.project: dict[str, Any] = {
             "id": info.id,
             "name": info.name,
             "data_root": info.data_root,
+            "blank": blank,
         }
         self.llm = llm
         self.view: dict[str, Any] = project_view(info.id, self.settings)
@@ -162,6 +174,8 @@ class BioAApp(App):
         self.attachments: dict[str, str] = {}
         self.busy = False
         self._thinking: ThinkingIndicator | None = None
+        self._progress_queue: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._progress_timer: Any | None = None
         self._slash_choices: list[tuple[str, str, str]] = []
         self._slash_ids: list[str] = []
         self._slash_index = 0
@@ -605,7 +619,11 @@ class BioAApp(App):
         self._update_status("busy")
         thinking = ThinkingIndicator(label)
         self._thinking = thinking
+        self._progress_queue = queue.Queue()
         self.conversation.add_widget(thinking)
+        if self._progress_timer is not None:
+            self._progress_timer.stop()
+        self._progress_timer = self.set_interval(0.08, self._drain_progress)
         try:
             turn = await asyncio.to_thread(
                 send_message,
@@ -616,15 +634,39 @@ class BioAApp(App):
                 explicit_skill=explicit_skill,
                 settings=self.settings,
                 llm=self.llm,
+                progress=self._progress_queue.put,
             )
         except Exception as exc:  # keep the UI alive on any backend error
             logger.exception("turn failed")
             await self._finish_error(str(exc))
             return
+        self._drain_progress()
         await self._remove_thinking()
         await self._apply_turn(turn)
 
+    def _drain_progress(self) -> None:
+        """Apply queued worker-thread progress events on the UI thread."""
+        thinking = self._thinking
+        while True:
+            try:
+                event = self._progress_queue.get_nowait()
+            except queue.Empty:
+                break
+            if thinking is not None:
+                try:
+                    thinking.apply_event(event)
+                except Exception:
+                    logger.debug("failed to apply progress event", exc_info=True)
+
     async def _remove_thinking(self) -> None:
+        timer = self._progress_timer
+        self._progress_timer = None
+        if timer is not None:
+            try:
+                timer.stop()
+            except Exception:
+                pass
+        self._drain_progress()
         thinking = self._thinking
         self._thinking = None
         if thinking is not None:
@@ -704,6 +746,8 @@ class BioAApp(App):
             return
         if cmd == "/help":
             self._show_system(R.help_renderable())
+        elif cmd == "/cd":
+            await self._cmd_cd(arg)
         elif cmd == "/new":
             await self._cmd_new(arg)
         elif cmd == "/use":
@@ -831,6 +875,52 @@ class BioAApp(App):
             self._show_system(Text("当前没有可复制的内容。", style=R.MUTED))
             return
         self._copy_payload(text, label)
+
+    async def _cmd_cd(self, arg: str) -> None:
+        """Switch the working directory without naming/binding a project."""
+        if self.busy:
+            self._flash_status("正在运行，请稍候…")
+            return
+        raw = arg.strip()
+        if raw.lower() in ("-", "~"):
+            raw = raw if raw == "~" else ""
+        if not raw:
+            root = self.project.get("data_root")
+            self._show_system(
+                Text(
+                    f"当前工作目录：{root}" if root else "当前未选择工作目录。用法：/cd <目录>",
+                    style=R.SUBTLE if root else R.WARNING,
+                )
+            )
+            return
+        raw = raw.strip('"').strip("'")
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            base = Path(self.project.get("data_root") or Path.cwd())
+            candidate = base / candidate
+        try:
+            info = await asyncio.to_thread(
+                set_data_root, str(self.project["id"]), str(candidate)
+            )
+        except Exception as exc:
+            self._show_system(Text(f"切换工作目录失败：{exc}", style=R.ERROR))
+            return
+        self.project["data_root"] = info.data_root
+        self._refresh_chrome()
+        file_count = len(self.view.get("files", []))
+        detail = (
+            f"发现 {file_count} 个数据文件"
+            if file_count
+            else "暂未发现支持的数据文件"
+        )
+        self._show_system(
+            Text(
+                f"已切换工作目录：{info.data_root}（{detail}）",
+                style=R.SUCCESS,
+            )
+        )
+        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+        self.composer.focus()
 
     async def _cmd_new(self, arg: str) -> None:
         if not arg:
@@ -1036,10 +1126,12 @@ class BioAApp(App):
         await self._cancel_proposal()
 
     async def _switch_project(self, info: ProjectInfo, notice: str | None = None) -> None:
+        self._blank_session = False
         self.project = {
             "id": info.id,
             "name": info.name,
             "data_root": info.data_root,
+            "blank": False,
         }
         self.pending_proposal = None
         self.active_card = None

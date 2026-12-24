@@ -78,12 +78,22 @@ class TopBar(Horizontal):
 
         proj = Text()
         if project:
-            proj.append("项目 ", style=R.MUTED)
-            proj.append(str(project.get("name")), style=f"bold {R.TEXT}")
-            proj.append("  ·  ", style=R.MUTED)
-            proj.append(
-                str(project.get("data_root") or "未设置数据目录"), style=R.SUBTLE
-            )
+            if project.get("blank"):
+                proj.append("工作目录 ", style=R.MUTED)
+                proj.append(
+                    str(
+                        project.get("data_root")
+                        or "未选择 · 直接在对话中给出数据路径，或用 /cd 切换"
+                    ),
+                    style=R.SUBTLE,
+                )
+            else:
+                proj.append("项目 ", style=R.MUTED)
+                proj.append(str(project.get("name")), style=f"bold {R.TEXT}")
+                proj.append("  ·  ", style=R.MUTED)
+                proj.append(
+                    str(project.get("data_root") or "未设置数据目录"), style=R.SUBTLE
+                )
         if pending:
             proj.append("  ·  ", style=R.MUTED)
             proj.append("待确认", style=f"bold {R.WARNING}")
@@ -174,11 +184,21 @@ class SystemMessage(CopyableStatic):
 
 
 class ThinkingIndicator(Static):
+    """Claude-style live activity trace.
+
+    Shows a spinner + elapsed time for the active step and keeps a compact
+    checklist of completed steps so long analyses visibly progress instead of
+    appearing frozen.
+    """
+
     _FRAMES = ("✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳")
 
     def __init__(self, label: str = "BioA 正在思考", **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._label = label
+        self._current = label
+        self._detail: str | None = None
+        self._events: list[dict[str, Any]] = []
         self._started = time.monotonic()
         self._frame = 0
         self._timer = None
@@ -191,14 +211,69 @@ class ThinkingIndicator(Static):
         if self._timer is not None:
             self._timer.stop()
 
+    def set_stage(
+        self,
+        message: str,
+        *,
+        detail: str | None = None,
+        stage: str | None = None,
+    ) -> None:
+        now = time.monotonic()
+        if self._events:
+            self._events[-1].setdefault("done_at", now)
+        self._events.append(
+            {
+                "stage": stage,
+                "message": message,
+                "detail": detail,
+                "at": now,
+            }
+        )
+        self._current = message
+        self._detail = detail
+        if getattr(self, "is_mounted", False):
+            self._tick()
+
+    # Compatibility name used by callers that pass a structured event dict.
+    def apply_event(self, event: dict[str, Any]) -> None:
+        self.set_stage(
+            str(event.get("message") or self._label),
+            detail=(
+                str(event["detail"])
+                if event.get("detail") is not None
+                else None
+            ),
+            stage=(
+                str(event["stage"])
+                if event.get("stage") is not None
+                else None
+            ),
+        )
+
     def _tick(self) -> None:
-        elapsed = time.monotonic() - self._started
+        now = time.monotonic()
+        elapsed = now - self._started
         frame = self._FRAMES[self._frame % len(self._FRAMES)]
         self._frame += 1
         t = Text()
         t.append(f"{frame} ", style=f"bold {R.ACCENT}")
-        t.append(f"{self._label}… ", style=R.ACCENT_SOFT)
+        t.append(f"{self._current}… ", style=R.ACCENT_SOFT)
+        if self._detail:
+            t.append(f"{self._detail}  ", style=R.SUBTLE)
         t.append(f"{elapsed:.1f}s", style=R.MUTED)
+        completed = self._events[:-1] if self._events else []
+        if completed:
+            for item in completed[-8:]:
+                at = item.get("at", now)
+                done_at = item.get("done_at", at)
+                t.append("\n")
+                t.append("  ✓ ", style=f"bold {R.SUCCESS}")
+                t.append(str(item.get("message") or ""), style=R.SUBTLE)
+                detail = item.get("detail")
+                if detail:
+                    t.append(f" · {detail}", style=R.MUTED)
+                if done_at > at:
+                    t.append(f"  ({(done_at - at):.1f}s)", style=R.MUTED)
         self.update(t)
 
 
@@ -519,7 +594,14 @@ class StatusBar(Horizontal):
 
         mid = Text()
         if project:
-            mid.append(str(project.get("name", "")), style=f"bold {R.TEXT}")
+            if project.get("blank"):
+                data_root = project.get("data_root")
+                mid.append(
+                    shorten_path(data_root, 48) if data_root else "空白会话 · 未选择工作目录",
+                    style=R.SUBTLE,
+                )
+            else:
+                mid.append(str(project.get("name", "")), style=f"bold {R.TEXT}")
         self.query_one("#status-project", Static).update(mid)
 
         right = Text()

@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
+from bioa.agent.progress import emit_progress
 from bioa.skills.base import (
     BaseSkill,
     DeclarativeSkill,
@@ -102,6 +103,11 @@ class SkillExecutor:
         # Deterministic pre-flight gate: preconditions, scientific constraints,
         # matrix semantics and design identifiability are evaluated BEFORE the
         # RUNNING/R stage.  Blockers therefore prevent any R execution.
+        emit_progress(
+            "qc",
+            f"执行前质控：{contract.name}",
+            detail="检查输入、参数与实验设计",
+        )
         pre_blockers, pre_warnings = preflight_blockers(
             contract, params=resolved_params, inputs=context.inputs
         )
@@ -138,10 +144,20 @@ class SkillExecutor:
         transition(LifecycleStage.READY)
         transition(LifecycleStage.RUNNING)
 
+        emit_progress(
+            "run",
+            f"执行 R 技能：{contract.name}",
+            detail="启动分析脚本",
+        )
         context.preflight_checked = True
         result = skill.execute(context)
 
         transition(LifecycleStage.OUTPUT_VALIDATION)
+        emit_progress(
+            "validate",
+            f"校验输出：{contract.name}",
+            detail="检查产物完整性与科学 QC",
+        )
         if result.status == SkillStatus.SUCCESS:
             result = skill.validate_outputs(result)
         if result.status in (SkillStatus.SUCCESS, SkillStatus.PARTIAL_SUCCESS):

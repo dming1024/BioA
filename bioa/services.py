@@ -12,7 +12,7 @@ import shutil
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from sqlalchemy import delete, func, select, update
 
@@ -24,6 +24,7 @@ from bioa.agent.memory import (
     pending_proposal,
     upsert_project_field,
 )
+from bioa.agent.progress import progress_scope
 from bioa.agent.project_chat import ProjectChatResult, handle_project_chat
 from bioa.core.config import Settings, get_settings
 from bioa.core.logging import setup_logging
@@ -182,6 +183,19 @@ def create_project(name: str, data_root: str | None = None) -> ProjectInfo:
         db.commit()
         db.refresh(project)
         return _project_info(project)
+
+
+def start_session(data_root: str | None = None) -> ProjectInfo:
+    """Create a fresh, blank working session (Claude-style launcher).
+
+    Unlike :func:`resolve_project`, this never resumes an existing project and
+    carries no history, context or pending proposals.  The generated internal
+    name lets each turn keep its own durable records without asking the user to
+    name or bind a project up front.
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    suffix = os.urandom(2).hex()
+    return create_project(f"session-{stamp}-{suffix}", data_root)
 
 
 def resolve_project(
@@ -437,24 +451,30 @@ def send_message(
     explicit_skill: str | None = None,
     settings: Settings | None = None,
     llm: Any | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> TurnResult:
-    """Run one conversational turn. Safe to call from a worker thread."""
+    """Run one conversational turn. Safe to call from a worker thread.
+
+    ``progress`` receives small structured events describing what the agent is
+    doing; UI layers (TUI/CLI) render them live while the turn is running.
+    """
     cfg = settings or get_settings()
     provider = llm if llm is not None else get_llm_provider(cfg)
     with db_base.SessionLocal() as db:
         project = db.get(Project, project_id)
         if project is None:
             raise LookupError(f"未找到项目: {project_id}")
-        result = handle_project_chat(
-            db,
-            project,
-            content=content,
-            action=action,
-            attachments=dict(attachments or {}),
-            explicit_skill=explicit_skill,
-            settings=cfg,
-            llm=provider,
-        )
+        with progress_scope(progress):
+            result = handle_project_chat(
+                db,
+                project,
+                content=content,
+                action=action,
+                attachments=dict(attachments or {}),
+                explicit_skill=explicit_skill,
+                settings=cfg,
+                llm=provider,
+            )
         snapshot = _snapshot(result)
         project = db.get(Project, project_id)
         if project is not None:

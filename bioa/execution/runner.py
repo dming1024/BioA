@@ -227,6 +227,13 @@ def run_skill(
     }
 
     started = time.monotonic()
+    from bioa.agent.progress import emit_progress
+
+    emit_progress(
+        "r",
+        f"R 脚本计算中：{contract.name}",
+        detail=f"Rscript · 超时上限 {timeout:.0f}s",
+    )
     try:
         proc = subprocess.run(
             [rscript, str(script_path)],
@@ -249,6 +256,11 @@ def run_skill(
         ) from exc
     duration = time.monotonic() - started
     _write_log(workspace, contract, proc.stdout, proc.stderr, proc.returncode)
+    emit_progress(
+        "r",
+        f"R 脚本完成：{contract.name}",
+        detail=f"退出码 {proc.returncode} · 耗时 {duration:.1f}s",
+    )
 
     artifacts: list[ArtifactInfo] = []
     if proc.returncode == 0:

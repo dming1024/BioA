@@ -60,6 +60,7 @@ from bioa.agent.interpret import (
     interpret_result,
 )
 from bioa.agent.llm import DisabledProvider, LLMProvider
+from bioa.agent.progress import emit_progress
 from bioa.agent.memory import (
     add_project_message,
     artifact_catalog,
@@ -184,6 +185,11 @@ _DATA_ROOT_QUESTION = (
 _PATH_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_.:/])(?:~|/)[^\s,;'\"()\[\]{}<>，。、；：！？\u4e00-\u9fff]+"
 )
+_RELATIVE_PATH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.:/~-])"
+    r"(?:\.{1,2}/[^\s,;'\"()\[\]{}<>，。、；：！？一-鿿]+"
+    r"|(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]*)"
+)
 _DATA_FILE_SUFFIXES = {".csv", ".tsv", ".txt", ".gmt", ".rds", ".h5ad", ".xlsx"}
 _DATA_FILE_GZ_SUFFIXES = (".csv.gz", ".tsv.gz", ".txt.gz", ".gmt.gz")
 
@@ -239,6 +245,25 @@ def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
             continue
         if invalid is None:
             invalid = DataRootCandidate(raw=raw, resolved=resolved, is_dir=False)
+    # Relative paths with an explicit directory component (e.g. ./data or
+    # project/data) are resolved against the process working directory.  Only
+    # existing paths qualify so ordinary prose containing "/" is ignored.
+    for match in _RELATIVE_PATH_TOKEN_RE.finditer(text):
+        raw = match.group(0).strip().rstrip(".,;:)]}>，。；：！？）】")
+        if not raw or "://" in raw:
+            continue
+        try:
+            path = (Path.cwd() / Path(raw).expanduser()).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if path.is_dir():
+            return DataRootCandidate(raw=raw, resolved=str(path), is_dir=True)
+        if path.is_file() and _looks_like_data_file(path):
+            return DataRootCandidate(
+                raw=raw,
+                resolved=str(path.parent.resolve()),
+                is_dir=True,
+            )
     return invalid
 
 
@@ -2993,6 +3018,11 @@ def _execute_task(
     approval_id: str | None = None,
     attempt_no: int = 1,
 ) -> ProjectChatResult:
+    emit_progress(
+        "prepare",
+        f"准备执行分析：{contract.name}",
+        detail="读取已批准的参数与输入",
+    )
     roots = combined_roots(project.data_root, settings.allowed_root_list())
     trusted, artifact_by_path = _trusted_artifact_map(db, project.id)
     extra_notes: list[str] = []
@@ -3249,6 +3279,11 @@ def _execute_task(
         [str(x) for x in raw_upstream_ids if x]
         if isinstance(raw_upstream_ids, list) else None
     )
+    emit_progress(
+        "execute",
+        f"运行分析技能：{contract.name}",
+        detail="准备输入并启动计算",
+    )
     try:
         outcome, install_reports = _execute_with_r_package_install(
             lambda: execute_and_record(
@@ -3301,6 +3336,11 @@ def _execute_task(
             note=_join_notes(note, str(exc)),
         )
 
+    emit_progress(
+        "result",
+        "计算完成",
+        detail=f"退出码 {outcome.result.exit_code} · 耗时 {outcome.result.duration_s:.1f}s",
+    )
     execution = _execution_payload(outcome, task.id)
     artifacts = _run_artifacts_payload(outcome)
     install_notes = [
@@ -3522,6 +3562,7 @@ def _execute_task(
     _record_expression_suggestion(db, project.id, outcome.summary)
     preview = _preview_table(contract, outcome.run_workspace)
     artifact_names = [a.artifact for a in outcome.result.artifacts]
+    emit_progress("interpret", "整理分析结果", detail="生成结果摘要与解读")
     text, interpret_degraded, interpret_note = interpret_result(
         skill=contract.name,
         summary=outcome.summary,
@@ -3997,6 +4038,7 @@ def _handle_report_request(
     llm: LLMProvider | None,
 ) -> ProjectChatResult:
     """Generate a professional NSFChelp-style HTML report from saved results."""
+    emit_progress("report", "生成专业分析报告", detail="汇总已有分析结果与图表")
     from datetime import datetime, timezone
 
     from bioa.presentation.professional_report import (
@@ -5719,6 +5761,17 @@ def _execute_workflow_plan(
 
     def step_runner(step: Any, current_plan: WorkflowPlan) -> dict[str, Any]:
         contract = registry.get(step.skill)
+        try:
+            _progress_index = [
+                s.step_id for s in current_plan.steps
+            ].index(step.step_id) + 1
+        except ValueError:
+            _progress_index = 1
+        emit_progress(
+            "workflow",
+            f"工作流步骤 {_progress_index}/{len(current_plan.steps)}：{contract.name}",
+            detail="准备该步骤的输入与环境",
+        )
         inputs: dict[str, Path] = {}
         for key, raw in (step.inputs or {}).items():
             text = str(raw)
@@ -6254,6 +6307,17 @@ def _handle_project_chat_impl(
 ) -> ProjectChatResult:
     if action not in VALID_ACTIONS:
         raise ValueError(f"invalid action {action!r}")
+    emit_progress(
+        "understand",
+        "理解需求",
+        detail=(
+            "确认并执行待确认方案"
+            if action == "confirm"
+            else "取消待确认方案"
+            if action == "cancel"
+            else "读取请求"
+        ),
+    )
 
     registry = discover(settings.skills_dir, extra_dirs=[getattr(settings, "community_skills_dir", "")])
     if explicit_skill is not None and explicit_skill not in registry:
@@ -6287,6 +6351,18 @@ def _handle_project_chat_impl(
     files = discover_project_files(db, project, roots)
     artifacts = artifact_catalog(db, project.id)
     files = _augment_files_with_artifacts(files, artifacts)
+    if project.data_root:
+        emit_progress(
+            "discover",
+            "扫描工作目录",
+            detail=(
+                f"发现 {len(files)} 个数据文件"
+                if files
+                else "目录中未发现支持的数据文件"
+            ),
+        )
+    else:
+        emit_progress("discover", "等待工作目录", detail="可直接在对话中给出数据路径")
     memory = memory_snapshot(db, project.id)
     pending = pending_proposal(db, project.id)
     memory_ctx = {
@@ -7195,6 +7271,11 @@ def _handle_project_chat_impl(
 
     # --- planning / extraction ------------------------------------------
     provider = None if isinstance(llm, DisabledProvider) else llm
+    emit_progress(
+        "plan",
+        "生成分析方案",
+        detail="规则模式" if provider is None else "调用模型理解请求",
+    )
     if provider is None:
         extraction = rule_project_extraction(
             content,
@@ -7248,6 +7329,15 @@ def _handle_project_chat_impl(
                     extraction.note, fallback_note
                 )
                 extraction = rule_extraction
+
+    if extraction.skill:
+        emit_progress("plan", "方案已生成", detail=f"技能：{extraction.skill}")
+    else:
+        emit_progress(
+            "plan",
+            "规划完成",
+            detail=f"意图：{extraction.intent or 'text'}",
+        )
 
     if extraction.intent == "cancel":
         _cancel_pending(db, project.id, pending)
@@ -7474,6 +7564,11 @@ def _handle_project_chat_impl(
                 for p in extraction.params
                 if p.key in presentation_param_keys(contract.name)
             }
+            emit_progress(
+                "rerender",
+                "重新渲染图表",
+                detail="仅更新展示样式，不重新计算统计量",
+            )
             update = apply_presentation_update(
                 db,
                 project=project,
@@ -7891,6 +7986,7 @@ def handle_project_chat(
     llm: LLMProvider | None,
 ) -> ProjectChatResult:
     """Wrapper around the conversational engine with typed state persistence."""
+    emit_progress("session", "载入会话")
     project_id = project.id
     state = None
     try:

@@ -82,6 +82,9 @@ class OpenAICompatProvider:
     timeout: float = 60.0
 
     def _post(self, body: dict[str, Any]) -> dict[str, Any]:
+        from bioa.agent.progress import emit_progress
+
+        emit_progress("llm", "调用模型", detail=f"{self.model}")
         url = self.base_url.rstrip("/") + "/chat/completions"
         request = urllib.request.Request(
             url,
@@ -111,6 +114,7 @@ class OpenAICompatProvider:
             raise LLMError(f"LLM request failed: {last_exc}") from last_exc
         if not isinstance(payload, dict):
             raise LLMError("malformed LLM response: payload is not an object")
+        emit_progress("llm", "模型已返回", detail=f"{self.model}")
         return payload
 
     def complete_json(self, system: str, user: str) -> str:
