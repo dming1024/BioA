@@ -119,6 +119,29 @@
   df
 }
 
+.rda_maybe_transpose_counts <- function(df, meta) {
+  if (ncol(df) < 2L || nrow(df) < 2L) return(list(df = df, transposed = FALSE))
+  ids <- unique(.rda_norm_id(c(
+    meta$titles %||% character(0),
+    meta$geo_acc %||% character(0)
+  )))
+  ids <- ids[nzchar(ids)]
+  if (!length(ids)) return(list(df = df, transposed = FALSE))
+  col_ids <- .rda_norm_id(colnames(df)[-1L])
+  row_ids <- .rda_norm_id(as.character(df[[1L]]))
+  col_hits <- sum(col_ids %in% ids)
+  row_hits <- sum(row_ids %in% ids)
+  if (row_hits >= 2L && row_hits > col_hits) {
+    sample_ids <- as.character(df[[1L]])
+    gene_ids <- colnames(df)[-1L]
+    mat_t <- t(as.matrix(df[, -1L, drop = FALSE]))
+    out <- data.frame(gene = gene_ids, stringsAsFactors = FALSE)
+    for (j in seq_along(sample_ids)) out[[sample_ids[[j]]]] <- mat_t[, j]
+    return(list(df = out, transposed = TRUE))
+  }
+  list(df = df, transposed = FALSE)
+}
+
 .rda_sanitize_col <- function(name, used) {
   x <- gsub("[^A-Za-z0-9_.-]+", "_", name)
   x <- gsub("^_+|_+$", "", x)
@@ -492,6 +515,14 @@ run_geo_series_matrix_extract <- function(inputs, params, output_dir) {
     expression_source <- "series_matrix"
   } else if (use_counts) {
     counts_df <- .rda_read_table(counts_path)
+    healed <- .rda_maybe_transpose_counts(counts_df, meta)
+    counts_df <- healed$df
+    if (isTRUE(healed$transposed)) {
+      warnings <- c(warnings, paste0(
+        "counts matrix appeared transposed (sample IDs in first column, gene IDs ",
+        "across header); auto-transposed to gene x sample"
+      ))
+    }
     cleaned <- .rda_clean_gene_matrix(counts_df, duplicate_policy)
     expression_source <- "supplementary_counts"
   } else {

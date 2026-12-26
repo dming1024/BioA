@@ -87,9 +87,42 @@ def detect_delimiter(first_line: str) -> str:
     return best if counts[best] > 0 else ","
 
 
+def _is_xlsx_path(path: Path) -> bool:
+    return path.suffix.lower() in (".xlsx", ".xlsm")
+
+
+def _reject_legacy_xls(path: Path) -> None:
+    if path.suffix.lower() == ".xls":
+        raise AdapterError(
+            f"旧版 .xls 二进制表格暂不能自动解析（{path.name}）。"
+            "请在 Excel/WPS 中“另存为 .xlsx 或 CSV”后重试，或先用其他工具转换为 UTF-8 CSV。"
+        )
+
+
+def _read_xlsx_table(
+    path: Path, *, max_rows: int | None = None
+) -> tuple[list[str], list[list[str]]]:
+    """Lazy wrapper around :mod:`bioa.data.table_io` XLSX reader.
+
+    Imported lazily to avoid a circular import (``table_io`` reuses the text
+    helpers defined in this module).
+    """
+    try:
+        from bioa.data.table_io import TableIOError, read_xlsx
+    except Exception as exc:  # pragma: no cover - import guard
+        raise AdapterError(f"无法加载 XLSX 解析器：{exc}") from exc
+    try:
+        return read_xlsx(path, max_rows=max_rows)
+    except TableIOError as exc:
+        raise AdapterError(f"无法读取 XLSX 文件 {path.name}：{exc}") from exc
+
+
 def read_table(path: str | Path) -> tuple[list[str], list[list[str]]]:
-    """Read a delimited text table with delimiter auto-detection."""
+    """Read a CSV/TSV/TXT(.gz) or XLSX table with auto-detection."""
     path = Path(path)
+    _reject_legacy_xls(path)
+    if _is_xlsx_path(path):
+        return _read_xlsx_table(path)
     with _open_text(path) as fh:
         lines = fh.readlines()
     if not lines:
@@ -123,6 +156,11 @@ def read_table_sample(
 ) -> tuple[list[str], list[list[str]], bool]:
     """Read header + at most ``max_rows`` data rows; returns (header, rows, truncated)."""
     path = Path(path)
+    _reject_legacy_xls(path)
+    if _is_xlsx_path(path):
+        header, rows = _read_xlsx_table(path, max_rows=max_rows + 1)
+        truncated = len(rows) > max_rows
+        return header, rows[:max_rows], truncated
     header: list[str] | None = None
     rows: list[list[str]] = []
     truncated = False
@@ -161,6 +199,10 @@ def read_first_column_values(
 ) -> list[str]:
     """Stream only the first column of a delimited file (skip header row)."""
     path = Path(path)
+    _reject_legacy_xls(path)
+    if _is_xlsx_path(path):
+        _header, rows = _read_xlsx_table(path, max_rows=max_rows)
+        return [row[0] if row else "" for row in rows]
     values: list[str] = []
     with _open_text(path) as fh:
         first_line = ""
@@ -426,6 +468,25 @@ def apply_plan(
     return header, rows
 
 
+def _copy_semantics_sidecars(source: Path, out_path: Path) -> None:
+    """Carry companion artifact-metadata sidecars onto adapted copies."""
+    candidates = [
+        (source.with_name(source.name + ".bioa_meta.json"),
+         out_path.with_name(out_path.name + ".bioa_meta.json")),
+        (source.with_name(source.name + ".metadata.json"),
+         out_path.with_name(out_path.name + ".metadata.json")),
+        (source.parent / (source.stem + ".metadata.json"),
+         out_path.parent / (out_path.stem + ".metadata.json")),
+    ]
+    for src, dst in candidates:
+        if not src.is_file():
+            continue
+        try:
+            dst.write_bytes(src.read_bytes())
+        except OSError:
+            continue
+
+
 def execute_adaptation(
     plans: dict[str, list[dict[str, Any]]],
     sources: dict[str, str | Path],
@@ -447,6 +508,7 @@ def execute_adaptation(
         header, rows = apply_plan(header, rows, plan)
         out_path = out_dir / f"{key}.csv"
         write_csv(out_path, header, rows)
+        _copy_semantics_sidecars(source, out_path)
         records.append(
             {
                 "input": key,

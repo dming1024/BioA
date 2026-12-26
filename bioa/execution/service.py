@@ -142,7 +142,7 @@ def _run_scientific_qc(
 ) -> tuple[Any, Any, list[str]]:
     """Run post-analysis QC; exceptions are recorded, never silently dropped."""
     from bioa.execution.preflight import resolve_profile
-    from bioa.validation.input_qc import run_input_qc
+    from bioa.validation.input_qc import is_confirmatory_analysis, run_input_qc
     from bioa.validation.output_qc import run_output_qc
 
     qc_errors: list[str] = []
@@ -158,6 +158,7 @@ def _run_scientific_qc(
             params=params,
             expression_scale=str(params.get("expression_type") or "") or None,
             skill_name=contract.name,
+            confirmatory=is_confirmatory_analysis(contract.name, params),
         )
     except Exception as exc:
         input_qc = None

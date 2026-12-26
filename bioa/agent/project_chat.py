@@ -30,6 +30,7 @@ from bioa.agent.context import (
     Readiness,
     build_proposal,
     compute_readiness,
+    delete_field,
     get_context_map,
     list_context,
     required_keys,
@@ -131,7 +132,15 @@ from bioa.execution.adapters import sha256_file
 from bioa.execution.file_preview import format_file_preview, preview_file
 from bioa.execution.geo_metadata import (
     derive_group_table,
+    infer_group_field,
     parse_series_matrix,
+    resolve_group_field,
+    suggest_contrast_from_groups,
+)
+from bioa.execution.image_view import (
+    image_descriptor,
+    requests_terminal_image_view,
+    resolve_project_image,
 )
 from bioa.execution.paths import (
     PathNotAllowedError,
@@ -143,7 +152,18 @@ from bioa.execution.preflight import (
     describe_group_candidates,
     prepare_input_adaptation,
     profile_input,
+    resolve_profile,
     validate_contrast_against_group,
+)
+from bioa.data.group_table import (
+    group_subset_clarification,
+    read_group_table_info,
+)
+from bioa.data.selection import (
+    build_sample_selection,
+    selection_display_parts,
+    validate_stored_selection,
+    wants_clear_group_selection,
 )
 from bioa.execution.runner import ExecutionError
 from bioa.execution.env_manager import EnvManager
@@ -208,7 +228,89 @@ _DATA_ROOT_FILLER_WORDS = (
     "好的", "在", "是", "为", "的", "吧", "呢", "了", "一下", "，", ",",
     "。", ".", ":", "：", ";", "；", "!", "！", "?", "？", "'", '"',
     "“", "”", "‘", "’", "(", ")", "（", "）", "[", "]", "【", "】",
+    "新建", "创建", "建立", "新建一个", "创建一个", "新的", "新", "一个",
+    "工作", "工作目录", "作为", "当作", "文件夹", "目录名",
+    "create", "new", "make", "set", "working", "directory", "folder",
+    "please", "as", "to", "in", "the",
+    # Current-folder / natural-language file location phrasing.
+    "文件", "数据文件", "表格", "当前", "现在", "本", "这个", "该", "此",
+    "这里", "这儿", "本地", "下面", "底下", "里面", "里", "中", "内", "下",
+    "就", "都在", "都是", "都有", "都", "放", "存放", "包含", "包括",
+    "帮我", "帮忙", "找", "找一下", "找找", "扫描", "扫描一下", "看看", "查看",
+    "说错", "写错", "搞错", "弄错", "错了", "不对", "有误", "名字", "名称",
+    "呀", "啊", "嘛", "哦", "哈", "结果", "分析", "分析结果", "结果文件",
+    "file", "files", "data", "dataset", "table", "tables", "are", "is",
+    "stored", "located", "placed", "saved", "kept", "found", "find", "scan",
+    "check", "here", "there", "under", "below", "inside", "on", "at", "all",
+    "just", "current", "present", "this", "cwd", "pwd",
 )
+_CURRENT_DIR_RE = re.compile(
+    r"(?:当前|现在|本|这个|该|此)\s*(?:工作)?(?:文件夹|目录|路径)"
+    r"|(?:current|present|this)\s+(?:working\s+)?(?:folder|directory|dir)\b"
+    r"|\b(?:cwd|pwd)\b",
+    re.IGNORECASE,
+)
+_CURRENT_DIR_LOOSE_RE = re.compile(
+    r"这里|这儿|本地(?:文件夹|目录)?|\bhere\b",
+    re.IGNORECASE,
+)
+_FILE_CONTEXT_RE = re.compile(
+    r"文件|数据|表格|表达|files?|data(?:set)?|tables?|counts?|group",
+    re.IGNORECASE,
+)
+_CURRENT_DIR_PREFIX_RE = re.compile(
+    r"(?:当前|现在|本|这个|该|此)\s*(?:工作)?(?:文件夹|目录|路径)"
+    r"(?:下|里|中|下面|里面|底下)?的?$"
+    r"|(?:文件夹|目录)(?:下|里|中|下面|里面|底下)?的?$",
+    re.IGNORECASE,
+)
+_FOLDER_HINT_AFTER_RE = re.compile(
+    r"(?:工作目录|文件夹|目录|工作区|folder|directory|dir)"
+    r"\s*(?:名(?:字|称)?)?\s*(?:下|里|中|下面|里面|底下)?\s*(?:的)?\s*"
+    r"(?:(?:是|为|叫|:|：)\s*)?[\\/]?[\"']?"
+    r"([A-Za-z0-9_.~-][A-Za-z0-9_.~/\\-]*)[\"']?",
+    re.IGNORECASE,
+)
+_FOLDER_HINT_BEFORE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.~/-])([A-Za-z0-9_.~-][A-Za-z0-9_.~-]*)\s*"
+    r"(?:文件夹|目录|(?:\bfolder|\bdirectory|\bdir)\b)",
+    re.IGNORECASE,
+)
+_FOLDER_HINT_STOPWORDS = {
+    "of", "the", "a", "an", "and", "or", "to", "in", "on", "at", "for",
+    "with", "is", "are", "was", "were", "this", "that", "current", "here",
+    "please", "my", "our", "your", "folder", "directory", "dir", "files",
+    "file", "contains", "contain", "has", "have", "includes", "include",
+    "holds", "stores", "there", "below", "under", "inside", "new", "create",
+    "make", "set", "open", "use", "working", "scan", "check", "find",
+}
+_FOLDER_NAME_CLAUSE_RE = re.compile(
+    r"(?:文件夹|目录)\s*名(?:字|称)?\s*(?:是|为|叫|:|：)?\s*[\"']?"
+    r"[A-Za-z0-9_.~/\\-]+[\"']?",
+    re.IGNORECASE,
+)
+_CREATE_DIR_KEYWORDS = (
+    "新建", "创建", "建立", "新开", "建一个", "mkdir", "create", "make",
+    "新目录", "新工作目录", "新文件夹",
+)
+_CREATE_DIR_TARGET_WORDS = (
+    "工作目录", "目录", "文件夹", "工作区", "directory", "folder", "dir",
+)
+_CREATE_DIR_TOKEN_RE = re.compile(
+    r"(?:工作目录|目录|文件夹|工作区|directory|folder)"
+    r"\s*(?:为|到|在|是|:|：)?\s*[\"']?([^\s\"'，。；：,;!?！？)]+)",
+    re.IGNORECASE,
+)
+
+
+def _wants_create_working_dir(content: str | None) -> bool:
+    """True when the user explicitly asks to create a new working directory."""
+    text = (content or "").lower()
+    if not text:
+        return False
+    return any(k in text for k in _CREATE_DIR_KEYWORDS) and any(
+        k in text for k in _CREATE_DIR_TARGET_WORDS
+    )
 
 
 @dataclass(frozen=True)
@@ -218,10 +320,122 @@ class DataRootCandidate:
     is_dir: bool
 
 
-def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
+def _current_dir_match(text: str) -> re.Match[str] | None:
+    match = _CURRENT_DIR_RE.search(text)
+    if match is not None:
+        return match
+    if _FILE_CONTEXT_RE.search(text):
+        return _CURRENT_DIR_LOOSE_RE.search(text)
+    return None
+
+
+def _preceded_by_folder_word(text: str, position: int) -> bool:
+    """True when a /token is glued to "当前文件夹/..." style phrases."""
+    prefix = text[max(0, position - 32):position]
+    if not prefix or prefix[-1].isspace():
+        return False
+    return _CURRENT_DIR_PREFIX_RE.search(prefix) is not None
+
+
+def _dir_has_data_files(root: Path, *, max_entries: int = 150) -> bool:
+    """Cheap bounded scan used to choose between project root and process CWD."""
+    try:
+        if not root.is_dir():
+            return False
+    except OSError:
+        return False
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    seen = 0
+    while stack and seen < max_entries:
+        directory, depth = stack.pop()
+        try:
+            children = sorted(directory.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for child in children:
+            if seen >= max_entries:
+                break
+            if child.name.startswith("."):
+                continue
+            seen += 1
+            try:
+                is_dir = child.is_dir()
+            except OSError:
+                continue
+            if is_dir:
+                if depth < 3:
+                    stack.append((child, depth + 1))
+                continue
+            if _looks_like_data_file(child):
+                return True
+    return False
+
+
+def _preferred_current_dir(base: Path) -> Path:
+    """Pick the folder the user means by "当前文件夹".
+
+    BioA's working directory (``base``) wins when it exists, except that an
+    unset/stale empty project root falls back to the process CWD when that
+    folder actually contains data files.
+    """
+    try:
+        base_res = base.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        base_res = Path.cwd()
+    try:
+        cwd = Path.cwd().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return base_res
+    try:
+        base_is_dir = base_res.is_dir()
+        cwd_is_dir = cwd.is_dir()
+    except OSError:
+        return base_res
+    if not base_is_dir and cwd_is_dir:
+        return cwd
+    if base_is_dir and cwd_is_dir and base_res != cwd:
+        if _dir_has_data_files(cwd) and not _dir_has_data_files(base_res):
+            return cwd
+    return base_res if base_is_dir else cwd
+
+
+def _folder_hint_matches(text: str) -> list[tuple[str, str]]:
+    hints: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for pattern in (_FOLDER_HINT_AFTER_RE, _FOLDER_HINT_BEFORE_RE):
+        for match in pattern.finditer(text):
+            token = match.group(1).strip().rstrip(".,;:)]}>，。；：！？）】")
+            if not token or token.lower() in _FOLDER_HINT_STOPWORDS:
+                continue
+            if "://" in token or token in seen:
+                continue
+            # "directory /tmp/x" is an absolute path handled elsewhere, not a
+            # relative folder name attached to a keyword.
+            group_start = match.start(1)
+            if group_start > 0 and text[group_start - 1] in "/\\":
+                before = text[group_start - 2] if group_start >= 2 else ""
+                if not before or before.isspace() or before in "，,。.;；:：":
+                    continue
+            seen.add(token)
+            hints.append((match.group(0).strip(), token))
+    return hints
+
+
+def _find_data_root_candidate(
+    content: str | None,
+    *,
+    base_dir: str | Path | None = None,
+    allow_create: bool = False,
+) -> DataRootCandidate | None:
     text = content or ""
+    base = Path(base_dir).expanduser() if base_dir else Path.cwd()
+    current_ref = _current_dir_match(text)
     invalid: DataRootCandidate | None = None
     for match in _PATH_TOKEN_RE.finditer(text):
+        if _preceded_by_folder_word(text, match.start()):
+            # "当前文件夹/data" or "当前目录/data" is relative to the
+            # current folder, not the filesystem root.
+            continue
         raw = match.group(0).strip().rstrip(".,;:)]}>，。；：！？）】")
         raw = re.sub(r"[\x00-\x1f\x7f]", "", raw)
         if not raw or "://" in raw:
@@ -231,6 +445,8 @@ def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
             resolved = str(path.resolve())
         except (OSError, RuntimeError, ValueError):
             continue
+        if allow_create and not path.exists() and not _looks_like_data_file(path):
+            return DataRootCandidate(raw=raw, resolved=resolved, is_dir=False)
         if path.is_file():
             # A user-supplied data file path implies its containing directory
             # is the data storage directory (e.g. an existing DE result table).
@@ -248,14 +464,15 @@ def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
         if invalid is None:
             invalid = DataRootCandidate(raw=raw, resolved=resolved, is_dir=False)
     # Relative paths with an explicit directory component (e.g. ./data or
-    # project/data) are resolved against the process working directory.  Only
-    # existing paths qualify so ordinary prose containing "/" is ignored.
+    # project/data) are resolved against the base working directory.  Only
+    # existing paths qualify so ordinary prose containing "/" is ignored,
+    # unless the user explicitly asked to create a new directory.
     for match in _RELATIVE_PATH_TOKEN_RE.finditer(text):
         raw = match.group(0).strip().rstrip(".,;:)]}>，。；：！？）】")
         if not raw or "://" in raw:
             continue
         try:
-            path = (Path.cwd() / Path(raw).expanduser()).resolve()
+            path = (base / Path(raw).expanduser()).resolve()
         except (OSError, RuntimeError, ValueError):
             continue
         if path.is_dir():
@@ -266,18 +483,110 @@ def _find_data_root_candidate(content: str | None) -> DataRootCandidate | None:
                 resolved=str(path.parent.resolve()),
                 is_dir=True,
             )
+        if allow_create and not path.exists():
+            return DataRootCandidate(raw=raw, resolved=str(path), is_dir=False)
+    # Folder names mentioned in natural language, e.g. "当前文件夹/data",
+    # "当前文件夹下的 data 目录", "data 文件夹".  Existing folders are used
+    # directly; a misspelled name falls back to scanning the current folder.
+    hint_matches = _folder_hint_matches(text)
+    hint_invalid: DataRootCandidate | None = None
+    for raw_match, token in hint_matches:
+        try:
+            token_path = Path(token).expanduser()
+            if not token_path.is_absolute():
+                token_path = base / token_path
+            path = token_path.resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if path.is_dir():
+            return DataRootCandidate(
+                raw=raw_match or token, resolved=str(path), is_dir=True
+            )
+        if path.is_file() and _looks_like_data_file(path):
+            return DataRootCandidate(
+                raw=raw_match or token,
+                resolved=str(path.parent.resolve()),
+                is_dir=True,
+            )
+        if allow_create and not path.exists():
+            return DataRootCandidate(
+                raw=raw_match or token, resolved=str(path), is_dir=False
+            )
+        candidate = DataRootCandidate(
+            raw=raw_match or token, resolved=str(path), is_dir=False
+        )
+        if hint_invalid is None:
+            hint_invalid = candidate
+        if invalid is None:
+            invalid = candidate
+    if allow_create and invalid is None and hint_invalid is None:
+        # Also accept a bare directory name after keywords such as
+        # "新建工作目录 bio_work".
+        for match in _CREATE_DIR_TOKEN_RE.finditer(text):
+            raw = match.group(1).strip().rstrip(".,;:)]}>，。；：！？）】")
+            if not raw or "://" in raw or raw in _CREATE_DIR_TARGET_WORDS:
+                continue
+            if raw in _CREATE_DIR_KEYWORDS or not re.search(
+                r"[\w./~-]", raw
+            ):
+                continue
+            try:
+                path = (base / Path(raw).expanduser()).resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if path.is_dir():
+                return DataRootCandidate(raw=raw, resolved=str(path), is_dir=True)
+            if path.exists() and not path.is_dir():
+                continue
+            return DataRootCandidate(raw=raw, resolved=str(path), is_dir=False)
+    # "文件就在当前文件夹下" / "current folder": scan that folder even when
+    # it is not written as an explicit path, and even when an accompanying
+    # folder name was misspelled or does not exist.
+    if current_ref is not None:
+        target = _preferred_current_dir(base)
+        try:
+            if target.is_dir():
+                raw = current_ref.group(0).strip() or "当前文件夹"
+                if hint_matches:
+                    raw = hint_matches[0][0] or raw
+                return DataRootCandidate(
+                    raw=raw, resolved=str(target), is_dir=True
+                )
+        except OSError:
+            pass
+    # A misspelled bare folder ("dataa 文件夹") should not block discovery:
+    # fall back to scanning the current folder when it holds data files.
+    if hint_invalid is not None and not allow_create:
+        target = _preferred_current_dir(base)
+        try:
+            if _dir_has_data_files(target):
+                return DataRootCandidate(
+                    raw=hint_invalid.raw,
+                    resolved=str(target),
+                    is_dir=True,
+                )
+        except OSError:
+            pass
     return invalid
 
 
 def _is_data_root_only_message(content: str | None, raw_token: str) -> bool:
     rest = content or ""
     rest = rest.replace(raw_token, "")
+    rest = _FOLDER_NAME_CLAUSE_RE.sub(" ", rest)
+    filler_words = sorted(
+        (word for word in _DATA_ROOT_FILLER_WORDS if word),
+        key=len,
+        reverse=True,
+    )
     changed = True
     while changed:
         changed = False
-        for word in _DATA_ROOT_FILLER_WORDS:
-            if word and word in rest:
-                rest = rest.replace(word, "")
+        for word in filler_words:
+            pattern = re.compile(re.escape(word), re.IGNORECASE)
+            new_rest, count = pattern.subn("", rest)
+            if count:
+                rest = new_rest
                 changed = True
     return not rest.strip(" \t\r\n.,;:!?，。；：！？'\"“”‘’()（）[]【】")
 
@@ -404,14 +713,23 @@ def _strip_output_dir_phrase(content: str | None, raw: str) -> str:
 
 def _is_output_dir_only_message(content: str | None, raw: str) -> bool:
     rest = _remove_output_token(content or "", raw)
+    filler_words = sorted(
+        (word for word in _OUTPUT_FILLER_WORDS if word),
+        key=len,
+        reverse=True,
+    )
     changed = True
     while changed:
         changed = False
-        for word in _OUTPUT_FILLER_WORDS:
-            if word and word.lower() in rest.lower():
+        for word in filler_words:
+            if word.lower() in rest.lower():
                 # Case-insensitive replacement preserving unrelated text.
-                rest = re.sub(re.escape(word), "", rest, flags=re.IGNORECASE)
-                changed = True
+                new_rest, count = re.subn(
+                    re.escape(word), "", rest, flags=re.IGNORECASE
+                )
+                if count:
+                    rest = new_rest
+                    changed = True
     return not rest.strip(" \t\r\n.,;:!?，。；：！？'\"“”‘’()（）[]【】")
 
 
@@ -558,6 +876,136 @@ def _augment_files_with_artifacts(
     return out
 
 
+_ANALYSIS_INTENT_RE = re.compile(
+    r"(?:差异|differential|deg|deseq2?|edger|limma|比较|对比|compare|contrast|"
+    r"分析|analy[sz]e?|analysis|富集|enrich\w*|聚类|cluster\w*|热图|heatmap|"
+    r"可视化|visuali[sz]e|pca|\bvs\.?\b|_vs_)",
+    re.IGNORECASE,
+)
+
+
+def _request_wants_analysis(text: str | None) -> bool:
+    """True when the user's original request asks for downstream analysis."""
+    return bool(_ANALYSIS_INTENT_RE.search(text or ""))
+
+
+def _task_origin_request_text(
+    db: Session, project_id: str, task: Task | None
+) -> str:
+    """Return the original user request text that started a task/handoff chain."""
+    if task is None:
+        return ""
+    try:
+        req = get_project_value(db, project_id, f"analysis_request:{task.id}")
+        if isinstance(req, dict):
+            text = str(req.get("text") or "").strip()
+            if text and text not in ("(confirm)", "(cancel)", "(message)"):
+                return text
+    except Exception:
+        pass
+    title = str(task.title or "").strip()
+    if title and not title.startswith("续接 ") and title not in ("确认执行", "请继续"):
+        return title
+    return ""
+
+
+def _infer_group_field_param(
+    db: Session,
+    *,
+    task: Task,
+    contract: SkillContract,
+    series_matrix_path: str,
+    contrast: str | None,
+    origin_text: str | None,
+    auto_select: bool,
+    notes: list[str],
+) -> str | None:
+    """Infer and store an optional ``group_field`` param for extract tasks."""
+    if "group_field" not in contract.params:
+        return None
+    ctx = get_context_map(db, task.id)
+    row = ctx.get("group_field")
+    if row is not None and (row.value_json or {}).get("value"):
+        return str((row.value_json or {}).get("value"))
+    meta = parse_series_matrix(series_matrix_path)
+    if not meta or not meta.get("characteristics"):
+        return None
+    field, _err = resolve_group_field(
+        meta,
+        contrast=contrast,
+        user_text=origin_text,
+        auto_select=auto_select,
+    )
+    if not field:
+        return None
+    if auto_select and not contrast:
+        _, reason = infer_group_field(meta)
+        evidence = (
+            f"inferred from series matrix characteristics field {field!r}"
+            + (f" ({reason})" if reason else "")
+        )
+    elif contrast:
+        evidence = f"resolved from contrast {contrast!r} against series matrix characteristics"
+    else:
+        evidence = "resolved from user request and series matrix characteristics"
+    upsert_field(
+        db,
+        task_id=task.id,
+        key="group_field",
+        value=field,
+        status="agent_inferred",
+        source="data_inspection",
+        evidence=evidence,
+        is_required=False,
+    )
+    note_text = f"inferred group_field={field!r}: {evidence}"
+    if note_text not in notes:
+        notes.append(note_text)
+    return field
+
+
+def _infer_contrast_from_groups(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    groups: dict[str, int],
+    notes: list[str],
+    evidence_prefix: str = "inferred from group values",
+) -> str | None:
+    """Store an agent-inferred required ``contrast`` param when unambiguous."""
+    if "contrast" not in contract.params:
+        return None
+    ctx = get_context_map(db, task.id)
+    row = ctx.get("contrast")
+    if row is not None and (row.value_json or {}).get("value"):
+        return str((row.value_json or {}).get("value"))
+    suggestion = suggest_contrast_from_groups(groups)
+    if not suggestion:
+        return None
+    try:
+        check_param_value(contract.params["contrast"], suggestion)
+    except SkillContractError:
+        return None
+    group_text = "、".join(f"{k}({v})" for k, v in sorted(groups.items()))
+    evidence = f"{evidence_prefix}: {group_text} → {suggestion}"
+    upsert_field(
+        db,
+        task_id=task.id,
+        key="contrast",
+        value=suggestion,
+        status="agent_inferred",
+        source="handoff_inference",
+        evidence=evidence,
+        is_required=True,
+    )
+    note_text = f"inferred contrast={suggestion} ({evidence})"
+    if note_text not in notes:
+        notes.append(note_text)
+    return suggestion
+
+
 def _derive_group_from_series_matrix(
     db: Session,
     *,
@@ -587,22 +1035,6 @@ def _derive_group_from_series_matrix(
     if not isinstance(counts_path, str) or not Path(counts_path).is_file():
         return
 
-    group_row = ctx_map.get("group")
-    group_path = (
-        (group_row.value_json or {}).get("value") if group_row is not None else None
-    )
-    if isinstance(group_path, str) and Path(group_path).is_file():
-        prof = profile_input(group_path, group_spec)
-        if prof.get("status") != "blocked":
-            return
-        notes.append(
-            f"discarded incompatible group input {Path(group_path).name}: "
-            + "; ".join(
-                str(i.get("message")) for i in prof.get("issues", [])[:2]
-                if i.get("severity") == "block"
-            )
-        )
-
     series_candidates = [
         f for f in files
         if f.get("path")
@@ -611,8 +1043,6 @@ def _derive_group_from_series_matrix(
             or "series_matrix" in str(f.get("name", "")).lower()
         )
     ]
-    if not series_candidates:
-        return
     contrast_row = ctx_map.get("contrast")
     contrast = (
         (contrast_row.value_json or {}).get("value")
@@ -621,11 +1051,61 @@ def _derive_group_from_series_matrix(
     if not isinstance(contrast, str):
         contrast = None
 
+    group_row = ctx_map.get("group")
+    group_path = (
+        (group_row.value_json or {}).get("value") if group_row is not None else None
+    )
+    if isinstance(group_path, str) and Path(group_path).is_file():
+        prof = profile_input(group_path, group_spec)
+        if prof.get("status") != "blocked":
+            # Keep the derived group table unless the user explicitly asks for
+            # a different characteristics field (e.g. "用 sex 分组").
+            existing_field = None
+            if group_row is not None and group_row.evidence_text:
+                m_ev = re.search(r"field '([^']+)'", group_row.evidence_text)
+                if m_ev:
+                    existing_field = m_ev.group(1)
+            desired_field = None
+            if (
+                user_content
+                and user_content.strip() not in ("(confirm)", "(cancel)", "确认", "确认执行")
+                and series_candidates
+            ):
+                meta = parse_series_matrix(series_candidates[0]["path"])
+                if meta:
+                    # Only override when the user actually names a
+                    # characteristics field; a contrast alone should not
+                    # replace an already-prepared group table.
+                    field, _err = resolve_group_field(
+                        meta,
+                        contrast=None,
+                        user_text=user_content,
+                        auto_select=False,
+                    )
+                    if field and field != existing_field:
+                        desired_field = field
+            if not desired_field:
+                return
+            notes.append(
+                f"re-deriving group table with user-requested field {desired_field!r} "
+                f"(was {existing_field!r})"
+            )
+        else:
+            notes.append(
+                f"discarded incompatible group input {Path(group_path).name}: "
+                + "; ".join(
+                    str(i.get("message")) for i in prof.get("issues", [])[:2]
+                    if i.get("severity") == "block"
+                )
+            )
+
     out_path = (
         Path(settings.data_dir) / "workspaces" / project.id
         / "normalized" / contract.name / task.id
         / "group_from_series_matrix.csv"
     )
+    origin_text = user_content or _task_origin_request_text(db, project.id, task)
+    wants_analysis = _request_wants_analysis(origin_text)
     for candidate in series_candidates:
         info, error = derive_group_table(
             candidate["path"],
@@ -633,12 +1113,23 @@ def _derive_group_from_series_matrix(
             out_path,
             contrast=contrast,
             user_text=user_content,
+            auto_select=wants_analysis or bool(contract.handoff),
         )
         if info is None:
             if error:
                 notes.append(f"group derivation from series_matrix skipped: {error}")
             continue
         required = set(required_keys(contract))
+        inferred = bool(info.get("inferred"))
+        evidence = (
+            f"derived from {candidate.get('rel_path') or candidate['name']} "
+            f"field {info['group_field']!r} ({info['sample_id_source']})"
+        )
+        if inferred:
+            reason = info.get("inference_reason") or ""
+            evidence += " [agent-inferred grouping field" + (
+                f": {reason}" if reason else ""
+            ) + "]"
         upsert_field(
             db,
             task_id=task.id,
@@ -646,10 +1137,7 @@ def _derive_group_from_series_matrix(
             value=info["path"],
             status="file_verified",
             source="derived",
-            evidence=(
-                f"derived from {candidate.get('rel_path') or candidate['name']} "
-                f"field {info['group_field']!r} ({info['sample_id_source']})"
-            ),
+            evidence=evidence,
             is_required="group" in required,
         )
         sha = sha256_file(info["path"])
@@ -666,6 +1154,8 @@ def _derive_group_from_series_matrix(
                     "group_field": info["group_field"],
                     "sample_id_source": info["sample_id_source"],
                     "series_matrix": candidate["path"],
+                    "inferred": inferred,
+                    "inference_reason": info.get("inference_reason") or "",
                 },
             )
         )
@@ -673,11 +1163,123 @@ def _derive_group_from_series_matrix(
         groups = ", ".join(
             f"{k}({v})" for k, v in sorted(info["groups"].items())
         )
-        notes.append(
+        note_text = (
             f"derived group table from series_matrix field {info['group_field']!r} "
             f"({info['n_samples']} samples: {groups})"
         )
+        if inferred:
+            note_text += (
+                f" — inferred grouping field ({info.get('inference_reason') or 'heuristic'}), "
+                "please verify in the proposal"
+            )
+        notes.append(note_text)
+        # When the user asked for differential analysis without spelling out a
+        # contrast, suggest the obvious case-vs-control comparison so the flow
+        # does not dead-end on a missing contrast parameter.
+        if wants_analysis and "contrast" in contract.params and not contrast:
+            _infer_contrast_from_groups(
+                db,
+                project=project,
+                task=task,
+                contract=contract,
+                groups=dict(info["groups"]),
+                notes=notes,
+                evidence_prefix=f"inferred from series_matrix field {info['group_field']!r}",
+            )
         return
+
+
+def _infer_geo_extract_params(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    readiness: Any,
+    notes: list[str],
+) -> None:
+    """Pre-fill extract params so a GEO metadata-only download never dead-ends.
+
+    When a series matrix ships metadata only and a supplementary counts input
+    is available, set ``expression_source=counts``; when characteristics fields
+    are categorical, propose a ``group_field`` (and, if the original request
+    asked for analysis, the obvious case-vs-control ``contrast``).  All values
+    are recorded as ``agent_inferred`` and still require user confirmation in
+    the proposal.
+    """
+    if contract.name != "geo_series_matrix_extract":
+        return
+    if "group_field" not in contract.params:
+        return
+    inputs = dict(getattr(readiness, "inputs", None) or {})
+    sm_path = inputs.get("series_matrix")
+    if not isinstance(sm_path, str) or not Path(sm_path).is_file():
+        return
+    meta = parse_series_matrix(sm_path)
+    if not meta:
+        return
+    ctx = get_context_map(db, task.id)
+    origin_text = _task_origin_request_text(db, project.id, task)
+    wants_analysis = _request_wants_analysis(origin_text)
+
+    counts_path = inputs.get("counts")
+    if (
+        meta.get("has_expression") is False
+        and isinstance(counts_path, str)
+        and Path(counts_path).is_file()
+        and "expression_source" not in ctx
+    ):
+        upsert_field(
+            db,
+            task_id=task.id,
+            key="expression_source",
+            value="counts",
+            status="agent_inferred",
+            source="data_inspection",
+            evidence=(
+                "series matrix contains metadata only; expression values come "
+                f"from {Path(counts_path).name}"
+            ),
+            is_required=False,
+        )
+        note = (
+            "series matrix 仅含样本元数据，已推断 expression_source=counts"
+        )
+        if note not in notes:
+            notes.append(note)
+
+    field = _infer_group_field_param(
+        db,
+        task=task,
+        contract=contract,
+        series_matrix_path=sm_path,
+        contrast=None,
+        origin_text=origin_text,
+        auto_select=True,
+        notes=notes,
+    )
+    if not field:
+        return
+    chars = meta.get("characteristics") or {}
+    groups: dict[str, int] = {}
+    for raw in chars.get(field, []):
+        value = str(raw).strip()
+        if value:
+            groups[value] = groups.get(value, 0) + 1
+    if (
+        wants_analysis
+        and "contrast" in contract.params
+        and len(groups) >= 2
+    ):
+        _infer_contrast_from_groups(
+            db,
+            project=project,
+            task=task,
+            contract=contract,
+            groups=groups,
+            notes=notes,
+            evidence_prefix=f"inferred from series_matrix field {field!r}",
+        )
 
 
 def _series_matrix_has_expression(path: str | Path) -> bool | None:
@@ -685,6 +1287,57 @@ def _series_matrix_has_expression(path: str | Path) -> bool | None:
     if not meta:
         return None
     return bool(meta.get("has_expression"))
+
+
+def _geo_group_field_question(
+    files: list[dict[str, Any]],
+    contract: SkillContract,
+    readiness: Any,
+) -> str | None:
+    """Explain available GEO characteristics fields instead of asking for a file."""
+    if "group" not in contract.inputs or "group" not in (readiness.missing_inputs or []):
+        return None
+    candidates = [
+        item for item in files
+        if item.get("path")
+        and (
+            item.get("role") == "series_matrix"
+            or "series_matrix" in str(item.get("name", "")).lower()
+        )
+        and Path(str(item["path"])).is_file()
+    ]
+    for item in candidates:
+        meta = parse_series_matrix(item["path"])
+        if not meta:
+            continue
+        chars = meta.get("characteristics") or {}
+        order = meta.get("field_order") or []
+        if not order:
+            continue
+        suggested, reason = infer_group_field(meta)
+        lines = [
+            f"检测到 GEO series matrix（{item.get('rel_path') or item.get('name')}），"
+            "可以从其样本元数据自动生成 sample,group 分组表。可用 characteristics 字段："
+        ]
+        for field in order[:10]:
+            vals = [str(v).strip() for v in chars.get(field, []) if str(v).strip()]
+            counts: dict[str, int] = {}
+            for val in vals:
+                counts[val] = counts.get(val, 0) + 1
+            top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+            shown = "、".join(f"{k}({v})" for k, v in top)
+            mark = "（推荐）" if suggested and field == suggested else ""
+            lines.append(f"- {field}{mark}：{shown}")
+        if suggested:
+            lines.append(
+                f"建议使用字段 {suggested!r}（{reason or '按字段名与取值分布推断'}），"
+                "并据此生成分组表后再做差异分析。"
+            )
+        lines.append(
+            "请直接回复要使用的字段名（例如 cancer status），或提供 sample,group 注释文件。"
+        )
+        return "\n".join(lines)
+    return None
 
 
 def _format_proposal_value(value: Any) -> str:
@@ -700,6 +1353,11 @@ def _proposal_text(proposal: dict[str, Any], description: str | None = None) -> 
         lines += [f"- {key}: {value}" for key, value in proposal["inputs"].items()]
     else:
         lines.append("- （无）")
+    selection = proposal.get("sample_selection")
+    if isinstance(selection, dict):
+        parts = selection_display_parts(selection)
+        if parts:
+            lines.append("样本筛选：" + "；".join(parts))
     lines.append("参数：")
     if proposal["params"]:
         lines += [
@@ -792,6 +1450,172 @@ _ADAPT_OP_LABELS = {
 }
 
 
+_SAMPLE_SELECTION_CONTEXT_KEY = "__sample_selection__"
+_LEGACY_GROUP_SELECTION_CONTEXT_KEY = "__group_selection__"
+_SAMPLE_SELECTION_ORIGIN_KEY = "__sample_selection_origin__"
+_LEGACY_GROUP_SELECTION_ORIGIN_KEY = "__group_selection_origin__"
+
+
+def _latest_user_message_text(db: Session, project_id: str) -> str:
+    for msg in reversed(list_project_messages(db, project_id, limit=6)):
+        if msg.role != "user":
+            continue
+        content = (msg.content or "").strip()
+        if content and content not in ("(confirm)", "(cancel)"):
+            return content
+    return ""
+
+
+def _input_keys(contract: SkillContract, inputs: dict[str, Any]) -> tuple[str | None, str | None]:
+    group_key: str | None = None
+    counts_key: str | None = None
+    if "group" in inputs:
+        group_key = "group"
+    for key, spec in contract.inputs.items():
+        if key not in inputs:
+            continue
+        prof = resolve_profile(spec)
+        if prof == "sample_group_table" and group_key is None:
+            group_key = key
+        elif prof == "counts_matrix" and counts_key is None:
+            counts_key = key
+    return group_key, counts_key
+
+
+def _counts_sample_columns(path: str | Path) -> list[str]:
+    try:
+        from bioa.data.profiler import DataProfiler
+
+        prof = DataProfiler().inspect(Path(path))
+        return [str(s) for s in (prof.sample_columns or []) if str(s).strip()]
+    except Exception:
+        return []
+
+
+def _selection_scope(contract: SkillContract, inputs: dict[str, Any]) -> dict[str, Any]:
+    """Available groups/samples for subset parsing across all input profiles.
+
+    Uses the shared preprocessing role analyzer so canonical group tables,
+    generic metadata/traits tables, counts/expression matrices and generic
+    numeric matrices are all recognized consistently.
+    """
+    from bioa.data.preprocessing import build_selection_scope
+
+    try:
+        return build_selection_scope(contract, inputs)
+    except Exception:
+        logger.debug("preprocessing selection scope failed; falling back", exc_info=True)
+    group_key, counts_key = _input_keys(contract, inputs)
+    groups: dict[str, list[str]] = {}
+    available_groups: list[str] = []
+    available_samples: list[str] = []
+    if group_key is not None:
+        group_path = inputs.get(group_key)
+        if isinstance(group_path, (str, Path)) and Path(group_path).is_file():
+            info = read_group_table_info(group_path)
+            if info:
+                groups = {
+                    str(k): [str(s) for s in v]
+                    for k, v in (info.get("groups") or {}).items()
+                }
+                available_groups = list(groups.keys())
+                available_samples = [str(s) for s in (info.get("samples") or [])]
+    if not available_samples and counts_key is not None:
+        counts_path = inputs.get(counts_key)
+        if isinstance(counts_path, (str, Path)) and Path(counts_path).is_file():
+            available_samples = _counts_sample_columns(counts_path)
+    return {
+        "group_key": group_key,
+        "counts_key": counts_key,
+        "groups": groups,
+        "available_groups": available_groups,
+        "available_samples": available_samples,
+    }
+
+
+def _stored_selection_context(db: Session, task_id: str) -> dict[str, Any] | None:
+    ctx = get_context_map(db, task_id)
+    for key in (
+        _SAMPLE_SELECTION_CONTEXT_KEY,
+        _LEGACY_GROUP_SELECTION_CONTEXT_KEY,
+    ):
+        row = ctx.get(key)
+        if row is not None:
+            value = (row.value_json or {}).get("value")
+            if isinstance(value, dict):
+                return value
+    return None
+
+
+def _resolve_sample_selection(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    inputs: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Resolve a user-requested sample/group subset for this task turn.
+
+    Supports group-level, sample-level and combined selection; the canonical
+    selection object is parsed from the latest user message and persisted in
+    task context so follow-up confirmations (e.g. "确认") keep the subset.
+    """
+    scope = _selection_scope(contract, inputs)
+    if not scope["available_groups"] and not scope["available_samples"]:
+        return None
+    text = _latest_user_message_text(db, project.id)
+    stored = _stored_selection_context(db, task.id)
+
+    if wants_clear_group_selection(text):
+        for key in (
+            _SAMPLE_SELECTION_CONTEXT_KEY,
+            _LEGACY_GROUP_SELECTION_CONTEXT_KEY,
+        ):
+            delete_field(db, task_id=task.id, key=key)
+        return None
+
+    parsed = build_sample_selection(
+        text,
+        available_groups=scope["available_groups"],
+        available_samples=scope["available_samples"],
+        groups=scope["groups"],
+    )
+    if parsed is None and isinstance(stored, dict):
+        parsed = validate_stored_selection(
+            stored,
+            available_groups=scope["available_groups"],
+            available_samples=scope["available_samples"],
+            groups=scope["groups"],
+        )
+    if parsed is None:
+        return None
+    compare_keys = (
+        "keep_groups",
+        "excluded_groups",
+        "keep_samples",
+        "excluded_samples",
+        "explicit_sample_filter",
+    )
+    same = isinstance(stored, dict) and all(
+        (stored.get(key) or None) == (parsed.get(key) or None)
+        for key in compare_keys
+    )
+    if not same:
+        upsert_field(
+            db,
+            task_id=task.id,
+            key=_SAMPLE_SELECTION_CONTEXT_KEY,
+            value=parsed,
+            status="user_confirmed",
+            source="user_text",
+            evidence=f"sample/group subset requested: {text[:160]}",
+            is_required=False,
+        )
+        delete_field(db, task_id=task.id, key=_LEGACY_GROUP_SELECTION_CONTEXT_KEY)
+    return parsed
+
+
 def _adapt_inputs_if_needed(
     db: Session,
     *,
@@ -819,6 +1643,61 @@ def _adapt_inputs_if_needed(
         / "normalized" / contract.name / task.id
     )
     _params_in = dict(getattr(readiness, "params", None) or {})
+    if wants_clear_group_selection(_latest_user_message_text(db, project.id)):
+        ctx_before = get_context_map(db, task.id)
+        sel_row = (
+            ctx_before.get(_SAMPLE_SELECTION_CONTEXT_KEY)
+            or ctx_before.get(_LEGACY_GROUP_SELECTION_CONTEXT_KEY)
+        )
+        origin_row = (
+            ctx_before.get(_SAMPLE_SELECTION_ORIGIN_KEY)
+            or ctx_before.get(_LEGACY_GROUP_SELECTION_ORIGIN_KEY)
+        )
+        origin = (origin_row.value_json or {}).get("value") if origin_row is not None else None
+        if sel_row is not None and isinstance(origin, dict):
+            required_keys_set = set(required_keys(contract))
+            for key, source in origin.items():
+                if key in contract.inputs and isinstance(source, str) and Path(source).is_file():
+                    upsert_field(
+                        db,
+                        task_id=task.id,
+                        key=key,
+                        value=source,
+                        status="user_confirmed",
+                        source="user_text",
+                        evidence="sample selection cleared; restored original input",
+                        is_required=key in required_keys_set,
+                    )
+            for key in (
+                _SAMPLE_SELECTION_CONTEXT_KEY,
+                _LEGACY_GROUP_SELECTION_CONTEXT_KEY,
+                _SAMPLE_SELECTION_ORIGIN_KEY,
+                _LEGACY_GROUP_SELECTION_ORIGIN_KEY,
+            ):
+                delete_field(db, task_id=task.id, key=key)
+            notes.append("sample selection cleared; restored original inputs")
+            readiness = compute_readiness(
+                contract, get_context_map(db, task.id), roots, trusted_paths=trusted
+            )
+    sample_selection = _resolve_sample_selection(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        inputs=readiness.inputs,
+    )
+    if sample_selection is None:
+        # The user asked to restrict to some groups ("只分析其中两个分组" /
+        # "指定分组") without naming concrete labels: ask which groups to keep
+        # instead of silently analyzing every group.
+        scope = _selection_scope(contract, readiness.inputs)
+        if scope.get("available_groups"):
+            question = group_subset_clarification(
+                _latest_user_message_text(db, project.id),
+                scope.get("available_groups") or [],
+            )
+            if question:
+                return readiness, None, question
     result = prepare_input_adaptation(
         contract,
         readiness.inputs,
@@ -830,7 +1709,54 @@ def _adapt_inputs_if_needed(
         # hard-gated in _proposal_from_context / execute_and_record; keep
         # structural + data-integrity QC active here.
         enforce_method_safety=False,
+        sample_selection=sample_selection,
     )
+    selection_info = result.get("selection")
+    if selection_info is None and isinstance(sample_selection, dict):
+        selection_info = sample_selection
+    if selection_info is not None:
+        task._bioa_sample_selection = selection_info
+    if result.get("records"):
+        selection_records = [
+            rec for rec in result.get("records") or [] if rec.get("selection")
+        ]
+        if selection_records:
+            ctx_now = get_context_map(db, task.id)
+            origin_row = (
+                ctx_now.get(_SAMPLE_SELECTION_ORIGIN_KEY)
+                or ctx_now.get(_LEGACY_GROUP_SELECTION_ORIGIN_KEY)
+            )
+            origin = (
+                (origin_row.value_json or {}).get("value")
+                if origin_row is not None else None
+            )
+            origin = dict(origin) if isinstance(origin, dict) else {}
+            for rec in selection_records:
+                # Remember the original user-provided path so "取消筛选/使用全部
+                # 样本" restores the raw file (even if format normalization
+                # ran before subset selection in a chained plan).
+                original = readiness.inputs.get(rec["input"])
+                origin.setdefault(
+                    rec["input"],
+                    str(original) if original is not None else rec["source"],
+                )
+            upsert_field(
+                db,
+                task_id=task.id,
+                key=_SAMPLE_SELECTION_ORIGIN_KEY,
+                value=origin,
+                status="user_confirmed",
+                source="user_text",
+                evidence="original inputs before sample/group subset selection",
+                is_required=False,
+            )
+        for rec in result.get("records") or []:
+            sel = rec.get("selection")
+            if sel:
+                parts = selection_display_parts(sel)
+                if parts:
+                    notes.append("sample selection: " + "；".join(parts))
+                break
     if result.get("records"):
         task._bioa_adaptation_records = list(result.get("records") or [])
     if result.get("pre_qc"):
@@ -873,6 +1799,15 @@ def _adapt_inputs_if_needed(
             is_required=key in required,
         )
         out_path = Path(rec["output"])
+        selection_meta = rec.get("selection") or (
+            result.get("selection")
+            if isinstance(result.get("selection"), dict)
+            else (
+                sample_selection
+                if isinstance(sample_selection, dict)
+                else None
+            )
+        )
         db.add(
             Artifact(
                 task_id=task.id,
@@ -888,6 +1823,9 @@ def _adapt_inputs_if_needed(
                     "original_path": rec["source"],
                     "original_sha256": rec["source_sha256"],
                     "ops": rec.get("ops") or [],
+                    "preprocessing_stage": rec.get("preprocessing_stage")
+                    or ("subset_selection" if rec.get("selection") else "format_adaptation"),
+                    **({"selection": selection_meta} if selection_meta else {}),
                 },
             )
         )
@@ -1396,6 +2334,19 @@ def _proposal_from_context(
     readiness = compute_readiness(
         contract, ctx_map, roots, trusted_paths=trusted
     )
+    if readiness.ready:
+        _infer_geo_extract_params(
+            db,
+            project=project,
+            task=task,
+            contract=contract,
+            readiness=readiness,
+            notes=notes,
+        )
+        ctx_map = get_context_map(db, task.id)
+        readiness = compute_readiness(
+            contract, ctx_map, roots, trusted_paths=trusted
+        )
     adaptation = None
     blocked_question = None
     if readiness.ready:
@@ -1433,10 +2384,53 @@ def _proposal_from_context(
         blocked_question = validate_contrast_against_group(
             contract, readiness.inputs, readiness.params
         )
+        if blocked_question:
+            selected_ctx = (
+                getattr(task, "_bioa_sample_selection", None)
+                or getattr(task, "_bioa_group_selection", None)
+            )
+            if isinstance(selected_ctx, dict) and selected_ctx:
+                from bioa.data.preprocessing import selection_summary
+
+                summary = selection_summary(selected_ctx)
+                if summary and "当前样本筛选" not in blocked_question:
+                    blocked_question = (
+                        f"当前样本筛选：{summary}。\n"
+                        f"所选子集未满足技能 {contract.name} 的输入要求，"
+                        "可放宽筛选条件多保留样本或分组后重试：\n"
+                        + blocked_question
+                    )
     proposal = build_proposal(contract, readiness) if (readiness.ready and blocked_question is None) else None
     if proposal is not None:
         if adaptation:
             proposal["adaptation"] = adaptation
+        sample_selection = (
+            getattr(task, "_bioa_sample_selection", None)
+            or getattr(task, "_bioa_group_selection", None)
+        )
+        if isinstance(sample_selection, dict) and (
+            sample_selection.get("keep_groups")
+            or sample_selection.get("keep_samples")
+            or sample_selection.get("explicit_sample_filter")
+        ):
+            clean_selection: dict[str, Any] = {}
+            for key in (
+                "schema",
+                "keep_groups",
+                "excluded_groups",
+                "keep_samples",
+                "excluded_samples",
+                "explicit_sample_filter",
+                "n_samples_selected",
+                "source_text",
+                "preprocessing_stage",
+            ):
+                value = sample_selection.get(key)
+                if value is not None:
+                    clean_selection[key] = (
+                        list(value) if isinstance(value, list) else value
+                    )
+            proposal["sample_selection"] = clean_selection
         if data_flow is not None:
             proposal["dataset_spec"] = data_flow.spec.model_dump(mode="json")
             proposal["dataset_spec_id"] = data_flow.spec.dataset_id
@@ -2435,6 +3429,49 @@ def _maybe_infer_expression_type(
         notes.append(note_text)
 
 
+def _select_handoff_file(
+    target_key: str,
+    entries: list[Any],
+    outcome_workspace: Path,
+) -> tuple[Path, str] | None:
+    """Choose the most suitable single file from a multiple-output artifact."""
+    scored: list[tuple[int, Path, str]] = []
+    for item in entries:
+        path = (outcome_workspace / item.path).resolve()
+        if not path.is_file():
+            continue
+        name = path.name.lower()
+        if name.endswith((".tar", ".tar.gz", ".tgz", ".zip", ".bz2", ".rar")):
+            continue
+        if not name.endswith((".csv", ".tsv", ".txt", ".csv.gz", ".tsv.gz", ".txt.gz")):
+            continue
+        score = -10
+        if target_key == "counts":
+            if any(k in name for k in ("count", "readcount", "raw_count")):
+                score += 12
+            if any(k in name for k in ("expr", "matrix")):
+                score += 6
+            if any(k in name for k in ("tpm", "fpkm", "cpm", "rpkm")):
+                score += 3
+            if any(k in name for k in ("meta", "sample", "clinical", "annot")):
+                score -= 8
+        else:
+            if target_key.lower() in name:
+                score += 8
+            if any(k in name for k in ("expr", "matrix", "count")):
+                score += 3
+        if name.endswith((".csv", ".tsv", ".csv.gz", ".tsv.gz")):
+            score += 2
+        scored.append((score, path, str(item.artifact)))
+    if not scored:
+        return None
+    scored.sort(key=lambda row: (-row[0], row[1].name))
+    best = scored[0]
+    if best[0] <= -10:
+        return None
+    return best[1], best[2]
+
+
 def _resolve_handoff_input_path(
     db: Session,
     *,
@@ -2456,15 +3493,16 @@ def _resolve_handoff_input_path(
         upstream = None
 
     # Multiple-output directories are registered as ``<artifact>:<file_name>``.
+    spec = target_contract.inputs.get(target_key)
+    prefix = f"{source_artifact}:"
+    prefixed = [
+        item for name, item in artifact_map.items()
+        if str(name).startswith(prefix)
+    ]
     # A downstream input that expects a path/directory can consume the parent
     # directory (e.g. tcga_download expression_files -> expression_import source).
-    spec = target_contract.inputs.get(target_key)
     if upstream is None and spec is not None and spec.kind in ("directory", "path"):
-        prefix = f"{source_artifact}:"
-        matching = [
-            item for name, item in artifact_map.items()
-            if str(name).startswith(prefix)
-        ]
+        matching = prefixed
         if matching:
             dirs = {
                 (outcome_workspace / item.path).resolve().parent
@@ -2477,6 +3515,15 @@ def _resolve_handoff_input_path(
                         f"upstream output {source_artifact} "
                         f"({len(matching)} files)"
                     )
+    # Single-file inputs can also select one file from a multiple-output
+    # directory (e.g. geo_download supplementary counts -> extract counts).
+    if upstream is None and spec is not None and spec.kind == "file" and prefixed:
+        chosen = _select_handoff_file(target_key, prefixed, outcome_workspace)
+        if chosen is not None:
+            chosen_path, chosen_name = chosen
+            return str(chosen_path), (
+                f"upstream output {chosen_name or source_artifact}"
+            )
 
     # Fall back to compatible project artifacts or discovered files (e.g. a
     # downloaded GEO supplementary counts file or a data_root counts matrix).
@@ -2557,11 +3604,13 @@ def _inherit_handoff_params(
     target_contract: SkillContract,
     outcome: ExecutionOutcome,
     resolved_inputs: dict[str, str],
+    request_text: str | None = None,
 ) -> dict[str, Any]:
     """Carry contrast/scale/method/design parameters across a skill handoff."""
     inherited: dict[str, Any] = {}
     evidence: dict[str, str] = {}
     source_params: dict[str, Any] = {}
+    inferred_keys: set[str] = set()
     source_result = getattr(outcome, "result", None)
     if source_result is not None:
         source_params.update(getattr(source_result, "params", None) or {})
@@ -2577,21 +3626,40 @@ def _inherit_handoff_params(
                 "user_confirmed", "file_verified", "agent_inferred"
             ):
                 source_params.setdefault(key, value)
-    # Deterministic request metadata (contrast/scale/method) from the active request.
+                if row.status == "agent_inferred":
+                    inferred_keys.add(key)
+    # Deterministic request metadata (contrast/scale/method) from the active
+    # request or, when the user just confirmed, from the original request text.
+    request_meta: dict[str, Any] = {}
+    try:
+        from bioa.agent.conversation_state import parse_request_metadata
+    except Exception:  # pragma: no cover - defensive
+        parse_request_metadata = None
     try:
         state = load_conversation_state(db, project.id)
         request = state.active_request
     except Exception:
         request = None
-    if request is not None:
-        if request.requested_contrasts:
-            source_params.setdefault("contrast", request.requested_contrasts[0])
-            if len(request.requested_contrasts) > 1:
-                source_params.setdefault("contrasts", list(request.requested_contrasts))
-        if request.requested_scale:
-            source_params.setdefault("expression_type", request.requested_scale)
-        if request.requested_method:
-            source_params.setdefault("method", request.requested_method)
+    if request is not None and request.text and request.text not in ("(confirm)", "(cancel)", "(message)"):
+        if parse_request_metadata is not None:
+            request_meta.update(parse_request_metadata(request.text))
+    if request_text and parse_request_metadata is not None:
+        parsed = parse_request_metadata(request_text)
+        for key in ("requested_contrasts", "requested_scale", "requested_method"):
+            if not request_meta.get(key) and parsed.get(key):
+                request_meta[key] = parsed[key]
+    contrasts = request_meta.get("requested_contrasts") or []
+    if contrasts:
+        source_params.setdefault("contrast", contrasts[0])
+        if len(contrasts) > 1:
+            source_params.setdefault("contrasts", list(contrasts))
+        inferred_keys.discard("contrast")
+    if request_meta.get("requested_scale"):
+        source_params.setdefault("expression_type", request_meta["requested_scale"])
+        inferred_keys.discard("expression_type")
+    if request_meta.get("requested_method"):
+        source_params.setdefault("method", request_meta["requested_method"])
+        inferred_keys.discard("method")
     design_keys = {
         "expression_type", "method", "inference_type", "contrast", "contrasts",
         "direction", "batch_column", "subject_column", "paired_column",
@@ -2658,16 +3726,30 @@ def _inherit_handoff_params(
     if inherited:
         required = set(required_keys(target_contract))
         for key, value in inherited.items():
-            upsert_field(
-                db,
-                task_id=target_task.id,
-                key=key,
-                value=value,
-                status="user_confirmed",
-                source="handoff",
-                evidence=evidence.get(key, f"inherited from {source_contract.name}"),
-                is_required=key in required,
-            )
+            if key in inferred_keys:
+                upsert_field(
+                    db,
+                    task_id=target_task.id,
+                    key=key,
+                    value=value,
+                    status="agent_inferred",
+                    source="upstream_summary",
+                    evidence=evidence.get(
+                        key, f"inferred upstream by {source_contract.name}; confirm in proposal"
+                    ),
+                    is_required=key in required,
+                )
+            else:
+                upsert_field(
+                    db,
+                    task_id=target_task.id,
+                    key=key,
+                    value=value,
+                    status="user_confirmed",
+                    source="handoff",
+                    evidence=evidence.get(key, f"inherited from {source_contract.name}"),
+                    is_required=key in required,
+                )
     return inherited
 
 
@@ -2703,6 +3785,9 @@ def _prepare_skill_handoffs(
         return name in artifact_map or any(
             str(key).startswith(f"{name}:") for key in artifact_map
         )
+
+    origin_text = _task_origin_request_text(db, project.id, source_task)
+    wants_downstream = _request_wants_analysis(origin_text)
 
     for handoff in source_contract.handoff:
         if handoff.when_outputs and not all(
@@ -2769,6 +3854,7 @@ def _prepare_skill_handoffs(
             target_contract=target_contract,
             outcome=outcome,
             resolved_inputs=resolved,
+            request_text=origin_text,
         )
         suggested = _infer_handoff_params(
             db,
@@ -2780,6 +3866,98 @@ def _prepare_skill_handoffs(
             required=required,
         )
         inherited = {**inherited, **suggested}
+        handoff_notes: list[str] = []
+        if target_contract.name == "geo_series_matrix_extract":
+            series_path = resolved.get("series_matrix")
+            if series_path:
+                meta = parse_series_matrix(series_path)
+                if (
+                    meta
+                    and meta.get("has_expression") is False
+                    and "counts" in resolved
+                ):
+                    ctx_e = get_context_map(db, target_task.id)
+                    if "expression_source" not in ctx_e:
+                        upsert_field(
+                            db,
+                            task_id=target_task.id,
+                            key="expression_source",
+                            value="counts",
+                            status="agent_inferred",
+                            source="upstream_summary",
+                            evidence=(
+                                "series matrix contains metadata only; expression "
+                                f"values come from {Path(resolved['counts']).name}"
+                            ),
+                            is_required=False,
+                        )
+                        handoff_notes.append(
+                            "series matrix 仅含样本元数据，已推断 expression_source=counts"
+                        )
+                ctx_after = get_context_map(db, target_task.id)
+                contrast_row = ctx_after.get("contrast")
+                contrast_val = (
+                    (contrast_row.value_json or {}).get("value")
+                    if contrast_row is not None else None
+                )
+                if not isinstance(contrast_val, str):
+                    contrast_val = inherited.get("contrast")
+                _infer_group_field_param(
+                    db,
+                    task=target_task,
+                    contract=target_contract,
+                    series_matrix_path=series_path,
+                    contrast=contrast_val if isinstance(contrast_val, str) else None,
+                    origin_text=origin_text,
+                    auto_select=wants_downstream,
+                    notes=handoff_notes,
+                )
+        if (
+            target_contract.name == "differential_expression"
+            and "group" in resolved
+            and wants_downstream
+        ):
+            ctx_d = get_context_map(db, target_task.id)
+            contrast_row = ctx_d.get("contrast")
+            has_contrast = bool(
+                contrast_row is not None
+                and (contrast_row.value_json or {}).get("value")
+            )
+            if not has_contrast:
+                groups: dict[str, int] = {}
+                try:
+                    group_path = resolved["group"]
+                    if Path(group_path).is_file():
+                        from bioa.agent.dataset_flow import parse_group_table
+
+                        parsed_gt = parse_group_table(group_path) or {}
+                        gvals = parsed_gt.get("groups") or {}
+                        if isinstance(gvals, dict):
+                            for name, val in gvals.items():
+                                if isinstance(val, (list, tuple)):
+                                    groups[str(name)] = len(val)
+                                elif isinstance(val, (int, float)):
+                                    groups[str(name)] = int(val)
+                                elif isinstance(val, str):
+                                    groups[str(name)] = 1 if val else 0
+                    if not groups:
+                        for cand in describe_group_candidates(group_path):
+                            vals = cand.get("values") or {}
+                            if isinstance(vals, dict) and len(vals) >= 2:
+                                groups = {str(k): int(v) for k, v in vals.items()}
+                                break
+                except Exception:
+                    groups = {}
+                if len(groups) >= 2:
+                    _infer_contrast_from_groups(
+                        db,
+                        project=project,
+                        task=target_task,
+                        contract=target_contract,
+                        groups=groups,
+                        notes=handoff_notes,
+                        evidence_prefix="inferred from group table",
+                    )
         upstream_ids = list(
             getattr(outcome, "contrast_result_ids", None)
             or (
@@ -2801,7 +3979,11 @@ def _prepare_skill_handoffs(
 
             req = build_analysis_request(
                 project_id=project.id,
-                text=f"续接 {handoff.skill}（来自 {source_name}）",
+                text=(
+                    origin_text
+                    if origin_text
+                    else f"续接 {handoff.skill}（来自 {source_name}）"
+                ),
                 action="message",
                 explicit_skill=handoff.skill,
                 task_id=target_task.id,
@@ -2854,6 +4036,9 @@ def _prepare_skill_handoffs(
                 "已继承上游参数："
                 + "、".join(f"{k}={v}" for k, v in sorted(inherited.items()))
             )
+        if handoff_notes:
+            lines.append("已推断的后续参数（请在确认前核对）：")
+            lines.extend(f"- {note}" for note in handoff_notes)
         if suggested.get("expression_type") and "expression_type" not in inherited:
             lines.append(
                 "已根据表达值分布推断 expression_type=other（非 counts，默认建议走 "
@@ -2879,6 +4064,7 @@ def _prepare_skill_handoffs(
             "inputs": resolved,
             "suggested_params": suggested,
             "inherited_params": inherited,
+            "inferred_notes": handoff_notes,
             "upstream_result_ids": upstream_ids,
             "from_skill": source_name,
         }
@@ -4160,7 +5346,10 @@ def _resume_task_after_data_root(
         source="agent",
     )
 
-    question = path_prefix + next_question(contract, readiness)
+    question = path_prefix + (
+        _geo_group_field_question(files, contract, readiness)
+        or next_question(contract, readiness)
+    )
     assistant = add_project_message(
         db,
         project_id=project.id,
@@ -4504,6 +5693,74 @@ def _handle_r_package_install(
             f"installed={report.installed}, already={report.already_present}, "
             f"failed={report.failed}",
         ),
+    )
+
+
+def _handle_terminal_image_view(
+    db: Session,
+    project: Project,
+    *,
+    pending: dict[str, Any] | None,
+    content: str | None,
+    settings: Settings,
+    roots: list[str],
+) -> ProjectChatResult:
+    """Reply with a terminal-renderable image descriptor for an existing figure."""
+    emit_progress("result", "准备终端图片", detail="查找最近的分析图片")
+    output_root: Path | None = None
+    try:
+        output_root = resolve_output_root(db, project, settings, create=False)
+    except Exception:
+        output_root = None
+    extra_dirs: list[Path] = [output_root] if output_root is not None else []
+    path, error = resolve_project_image(
+        content or "",
+        db=db,
+        project=project,
+        roots=roots,
+        extra_directories=extra_dirs,
+    )
+    if path is None:
+        answer = error or (
+            "当前项目中还没有找到可显示的图片。"
+            "请先完成绘图分析，或在消息中给出图片路径（例如：在终端查看 top_genes.png）。"
+        )
+        payload: dict[str, Any] = {"intent": "display_image"}
+        message_type = "text"
+        note = error or "no project image found"
+    else:
+        descriptor = image_descriptor(path)
+        answer = (
+            f"已在终端渲染图片：{descriptor['name']}。\n"
+            f"- 路径：{descriptor['path']}\n"
+            f"- 固定显示区域：{descriptor['width']}×{descriptor['max_height']} 字符\n"
+            "- 已打开全屏预览（支持 Kitty / iTerm2 / Sixel 时显示原图；否则自动使用"
+            "高分辨率半块渲染），按任意键返回对话。"
+        )
+        payload = {"intent": "display_image", "image": descriptor}
+        message_type = "result"
+        note = f"terminal image view: {descriptor['path']}"
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=pending["task_id"] if pending else None,
+        role="agent",
+        message_type=message_type,
+        content=answer,
+        payload=payload,
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state=pending["state"] if pending else "idle",
+        intent="display_image",
+        action="message",
+        skill=pending["skill"] if pending else None,
+        task_id=pending["task_id"] if pending else None,
+        assistant=assistant,
+        context=list_project_context(db, project.id),
+        degraded=False,
+        note=note,
     )
 
 
@@ -6606,6 +7863,22 @@ def _handle_project_chat_impl(
                 llm=llm,
             )
 
+    # --- terminal image display request -----------------------------------
+    if (
+        action == "message"
+        and content
+        and not attachments
+        and requests_terminal_image_view(content)
+    ):
+        return _handle_terminal_image_view(
+            db,
+            project,
+            pending=pending,
+            content=content,
+            settings=settings,
+            roots=roots,
+        )
+
     # --- conversational output-directory instruction ---------------------
     output_candidate = (
         _find_output_dir_candidate(content, base_dir=project.data_root)
@@ -6676,11 +7949,40 @@ def _handle_project_chat_impl(
         content = _strip_output_dir_phrase(content, output_candidate.raw) or content
 
     # --- conversational data-directory confirmation ---------------------
+    create_intent = bool(
+        action == "message"
+        and content
+        and not attachments
+        and _wants_create_working_dir(content)
+    )
     data_root_candidate = (
-        _find_data_root_candidate(content)
+        _find_data_root_candidate(
+            content,
+            base_dir=project.data_root or Path.cwd(),
+            allow_create=create_intent,
+        )
         if action == "message" and content and not attachments
         else None
     )
+    created_root = False
+    if (
+        data_root_candidate is not None
+        and not data_root_candidate.is_dir
+        and create_intent
+    ):
+        candidate_path = Path(data_root_candidate.resolved)
+        try:
+            if candidate_path.exists() and not candidate_path.is_dir():
+                raise ValueError(f"路径不是目录: {candidate_path}")
+            candidate_path.mkdir(parents=True, exist_ok=True)
+            created_root = True
+            data_root_candidate = DataRootCandidate(
+                raw=data_root_candidate.raw,
+                resolved=str(candidate_path.resolve()),
+                is_dir=True,
+            )
+        except (OSError, ValueError):
+            created_root = False
     if data_root_candidate is not None:
         path_only = _is_data_root_only_message(content, data_root_candidate.raw)
         if data_root_candidate.is_dir:
@@ -6694,8 +7996,12 @@ def _handle_project_chat_impl(
             memory_ctx = {
                 row.field_key: row for row in list_project_context(db, project.id)
             }
-            path_prefix = f"已确认数据存储路径：{resolved}。\n"
-            path_note = f"confirmed data_root: {resolved}"
+            if created_root:
+                path_prefix = f"已创建并确认工作目录：{resolved}。\n"
+                path_note = f"created data_root: {resolved}"
+            else:
+                path_prefix = f"已确认数据存储路径：{resolved}。\n"
+                path_note = f"confirmed data_root: {resolved}"
             if path_only:
                 if pending is not None and pending.get("workflow"):
                     wf_task = db.get(Task, pending["task_id"])
@@ -8170,7 +9476,9 @@ def _handle_project_chat_impl(
         source="agent",
     )
 
-    question = next_question(contract, readiness)
+    question = _geo_group_field_question(files, contract, readiness) or next_question(
+        contract, readiness
+    )
     assistant = add_project_message(
         db,
         project_id=project.id,

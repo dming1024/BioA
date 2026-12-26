@@ -120,6 +120,12 @@ outputs:
         - warnings
         - total_bytes
         - downloaded_at
+handoff:
+  - skill: geo_series_matrix_extract
+    when_outputs: [series_matrix]
+    inputs:
+      series_matrix: series_matrix
+      counts: supplementary
 environment:
   profile: bioa-base
   r_version: ">=4.3"

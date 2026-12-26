@@ -30,6 +30,7 @@ _SAMPLE_LIKE_RE = re.compile(
     r"^(?:sample[_-]?\d+|s\d+|gsm\d+|tcga-[a-z0-9-]+"
     r"|(?:ctrl|control|trt|treat|treated|drug|case|patient|mouse|rep)[_-]?\d+"
     r"|p\d+(?:[_-][a-z0-9]+)?"
+    r"|[a-z]{1,4}[-_.]\d+[a-z]?"
     r"|[a-z]+[_-](?:ctrl|control|trt|treat|treated|drug|case)\d*)$",
     re.IGNORECASE,
 )
@@ -252,10 +253,18 @@ class DataProfiler:
 
         # Orientation: features × samples (first column ids, remaining mostly numeric, no metric columns)
         feature_header = bool(header) and _norm(header[0]) in {_norm(f) for f in _FEATURE_HEADER_NAMES}
+        # A transposed matrix (samples as rows, features across the header) can
+        # look similar when its sample IDs are not recognised by the sample
+        # regex (e.g. GEO titles like ``ST-1``).  Never treat feature-like
+        # column headers with fewer rows than columns as genes-as-rows.
+        header_gene_like = gene_like_header >= max(2, int(0.6 * len(header_rest))) if header_rest else False
+        shape_is_transposed = bool(header_rest) and len(rows) < len(header_rest)
+        likely_transposed = header_gene_like and shape_is_transposed
         if (
             (not first_numeric or feature_header)
             and rest_numeric_cols
             and not metric_headers
+            and not likely_transposed
             and len(rest_numeric_cols) >= len(rest_non_numeric)
             and len(rest_numeric_cols) >= max(1, len(header) - 1 - len(rest_non_numeric))
             and (
@@ -263,13 +272,17 @@ class DataProfiler:
             )
         ):
             # Reject generic tables whose headers look like group/annotation columns
-            header_groups = sum(1 for h in header_rest if _norm(h) in {_norm(g) for g in _GROUP_LIKE_NAMES})
+            group_like_norm = {_norm(g) for g in _GROUP_LIKE_NAMES}
+            header_groups = sum(1 for h in header_rest if _norm(h) in group_like_norm)
             if header_groups == 0:
+                numeric_idx = set(rest_numeric_cols)
                 result.orientation = "features_x_samples"
                 result.feature_column_index = 0
                 result.feature_column = header[0]
                 result.sample_columns = [header[j] for j in rest_numeric_cols]
-                result.metadata_columns = [header[j] for j in range(1, len(header)) if j not in rest_numeric_cols]
+                result.metadata_columns = [
+                    header[j] for j in range(1, len(header)) if j not in numeric_idx
+                ]
                 return
         result.orientation = "table"
         result.metadata_columns = [h for h in header if h not in result.numeric_columns]

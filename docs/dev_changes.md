@@ -394,3 +394,143 @@
 - qa_v3 数值复测：DS001 100%/100% 方向一致、DS004 多 contrast 93–100%、DS005 配对 100%/100%、
   DS006 crossed `~batch+condition` 100%/100%、DS006 confounded 阻断、DS007 低功效警告 +
   post-hoc 强制 exploratory、DS002 TPM 拒绝 DESeq2 后 limma 正常执行、DS003 FPKM 安全路径。
+
+### 11.12 数据子集选择（Sample/Group Selection）与探索性 QC 修复（2026-12-26）
+
+- 新增 `bioa/data/selection.py`：统一 `bioa.sample_selection/v1` 选择对象与中英文解析，
+  支持分组保留/剔除、样本 ID 列表/区间/排除、分组+样本组合、清除筛选；
+  `bioa/data/group_table.py` 增强分组列识别（按实际取值与字段权重排序，优先
+  `cancer_status` 而非常量 `tissue`）与基于 cue 切分的分组筛选解析。
+- `bioa/execution/preflight.py` 新增 `_apply_sample_selection` /
+  `prepare_input_adaptation(sample_selection=...)`：在格式适配与 QC 前确定性过滤分组表行
+  与表达矩阵样本列（转置矩阵过滤行），支持 counts-only 技能；原始文件只读，输出规范化副本，
+  `selection` 写入 adaptation record、`Artifact.meta_json` 与 `ProvenanceRecord`；
+  空白分组/样本行不被筛选掩盖。
+- `bioa/agent/project_chat.py` 接入 `_resolve_sample_selection`：从用户消息解析并持久化
+  到 `__sample_selection__`，proposal 展示“样本筛选”并保留 `sample_selection` 字段；
+  “使用全部样本/取消筛选”恢复 `__sample_selection_origin__` 原始输入。
+- `bioa/validation/input_qc.py` 新增 `is_confirmatory_analysis`：探索性质控/PCA 类技能与
+  `inference_type=exploratory` 分析对单样本分组只给 WARNING，不再用
+  `insufficient_replicates` 反复阻断；确认性差异分析保持 BLOCKER 语义。
+- `bioa/execution/discovery.py` 修复结果富集目录的自动匹配：包含
+  `logFC/pvalue/padj` 的表不再被判为 counts；对 `converted_table`、`top_genes`、
+  `normalized`、`vst_`、`qc_metrics` 等派生结果降权，优先匹配原始
+  `expression_matrix.csv` 与 `group_table.csv`。
+- 文档：`docs/DEVELOPMENT.md` §4.1、`docs/SKILL_SPECIFICATION.md` §6.1、
+  `docs/DATA_STANDARD.md` §7、`docs/ARCHITECTURE.md`、`docs/CURRENT_ARCHITECTURE.md`。
+- 测试：新增 `tests/test_data_selection.py`（5 项）与 `tests/test_group_selection_pca.py`
+  （6 项）；相关既有测试（QC/流程 45、下载/泛化 17、状态/数据层 50、回归 25）全部通过；
+  对 `/home/fqq/test` 真实数据 dry-run 可直接提案 14 样本（Cancer 10 + Benign 4，
+  剔除 Surveillance）PCA，无 BLOCKER。
+
+
+### 11.13 TUI 体验升级：复制修复与渲染性能（2026-12-26）
+
+- **选中即复制**：监听 Textual `TextSelected`，鼠标拖选松开即写入剪贴板（OSC 52 +
+  系统剪贴板命令 + tmux `load-buffer`）；支持 `Ctrl+Shift+C` / `Cmd+C` 显式复制、
+  对话区右键再次复制、`Ctrl+C` 复制/清空/双击退出兼容；`BIOA_COPY_ON_SELECT=0`
+  可关闭自动复制。`CopyableStatic.get_selection` 按实际内容宽度渲染并缓存纯文本，
+  Panel/Table/Group 等 Rich 组件部分拖选提取准确。
+- **消除卡顿根因**：关闭输入框光标默认闪烁（`BIOA_TUI_CURSOR_BLINK=1` 可恢复），
+  空闲时 inline 模式重绘从约 20KB/s 降为 0；活动轨迹/流式输出/后台子代理统一由
+  单一 UI 帧时钟驱动，按需更新；后台任务改为回调推送 + 0.25s 低频兜底轮询；
+  Spinner/任务卡片仅时间/帧变化时跳过 layout 重排；TopBar/StatusBar/Sidebar
+  按签名缓存，内容未变不重绘。
+- **Claude 风格滚动与渲染**：`Conversation` 使用 Textual scroll anchor 贴底跟随，
+  用户上翻后不被流式输出/新消息拉回，滚回底部或发送新消息自动恢复；移除流式
+  每帧 `call_after_refresh(scroll_end)` 造成的额外整屏刷新；`project_view` 文件
+  发现/哈希与历史读取移至后台线程，避免大目录阻塞 UI。
+- 测试：更新拖选自动复制回归；新增贴底跟随/上翻不打断/稳态光标测试；
+  剪贴板/鼠标粘贴/流式/后台任务相关测试通过。
+
+### 11.14 数据预处理与修复建议系统工程（2026-12-26）
+
+- **核心边界**：统计分析继续只由认证 skill 的固定 R 脚本完成，不生成分析代码；数据格式
+  适配与样本/分组子集预处理属于 BioA 自身的确定性 Python 预处理层（声明式 ops + 固定
+  角色识别），原文件只读、输出规范化副本并记录 provenance。
+- 新增 `bioa/data/preprocessing.py`：`inspect_input_roles` / `build_selection_scope` /
+  `apply_sample_selection`；通用识别 matrix（counts/expression/generic 数值矩阵/expression_source
+  文件）、group_table（canonical/generic metadata/traits）、sample_table 与目录；跨技能对
+  **所有相关输入**同步过滤矩阵样本列/行与 metadata/traits/clinical 行并保留 batch 等额外列；
+  支持 `batch_correction`（generic metadata）、`wgcna_coexpression`（generic expression +
+  traits）等；无分组表却请求按分组筛选时阻断并给出建议；宽表分组矩阵等格式不规范输入在
+  preflight 中先确定性规范化再筛选；preflight `_apply_sample_selection` 改为委托该模块。
+- 新增 `bioa/data/remediation.py`：按 issue code 生成可执行处理建议并写入阻断消息
+  “处理建议”段落（缺失值不静默填补、重复基因需 gene_annotation+duplicate_gene_policy、
+  样本 ID 对齐与示例、GEO series_matrix 先拆分、`.xls` 另存、ranked list 修复等），
+  `profile_contract_inputs` 返回 `advice`。
+- 格式修复：`bioa/execution/adapters.py` 统一支持 `.xlsx` 读取（含采样读取/首列读取，
+  lazy 依赖 `data/table_io.py`）并为 `.xls` 给出明确另存建议；preflight 对 XLSX 自动追加
+  `transcode_text` 计划生成 UTF-8 CSV 副本；修复 counts 矩阵无数值样本列时
+  `UnboundLocalError` 并返回可诊断阻断；`_scan_missing_cells` 支持 XLSX。
+- 分组解析增强：支持“只分析 Cancer 组”“使用 Cancer 组的数据”“分析 Cancer 和 Benign
+  两组数据”“指定 Cancer 组”等表达；未指明分组（如“只分析其中两个分组”）时由
+  `group_subset_clarification` 列出可选分组并追问（对话主流程接入），仍保留“比较 Cancer
+  和 Benign 做差异分析”不触发子集筛选的既有语义。
+- 展示与审计：proposal 卡片、`plan_card` 与对话文本展示样本筛选及预处理说明；
+  `Artifact.meta_json` 对格式+筛选链路统一记录 `selection` 与 `preprocessing_stage`。
+- 文档：README §2.2/§2.3、`docs/DATA_STANDARD.md` §7/§8、`docs/SKILL_SPECIFICATION.md`
+  §6.1、`docs/DEVELOPMENT.md` §4.1、`docs/ARCHITECTURE.md`、`docs/CURRENT_ARCHITECTURE.md`、
+  `docs/MODULE_DEPENDENCY_MAP.md`。
+- 测试：新增 `tests/test_preprocessing_engineering.py`（13 项）；相关既有测试
+  `test_data_selection.py`、`test_group_selection_pca.py`、`test_metadata_group_skill.py`、
+  `test_generalization_inputs.py`、preflight/QC 相关 34 项全部通过。
+- 修复 GSEA 零重叠预检（`bioa/validation/gene_set_qc.py`）读取 ranked 表时误优先 `gene_symbol`
+  列的问题：含排序指标列的 ranked 表优先使用 `gene_id`（与 `gsea_prerank` 技能 R 端一致），
+  避免误报 zero-overlap。
+
+### 11.15 通用子集选择系统属性与子集充分性门禁（2026-12-26）
+
+- **系统工程属性（`docs/ARCHITECTURE.md` §0）**：明确并实现跨技能不变量——只要任意技能输入
+  具有样本/分组维度（counts/expression 矩阵、sample/group metadata、generic metadata/traits/
+  clinical、任意位置含样本 ID 的长表、仅含分组列的表），用户都可选择部分样本/分组分析；
+  BioA 在调用认证技能前用确定性 Python 预处理生成只读规范化副本；有效子集直接进入方案
+  生成与后续审批执行，只有所选子集确实不满足技能输入/QC 要求时才阻断提醒；不静默回退
+  全量数据或改动数据语义。
+- **预处理覆盖扩展（`bioa/data/preprocessing.py`）**：
+  - 通用表分类支持任意位置样本 ID 列（如 MAF 的 `Tumor_Sample_Barcode`、
+    drug-response 的 `cell_line_name`、`sample_id`/`barcode` 等），并支持仅含分组列、
+    无样本 ID 列的分组表直接按分组过滤行（`survival_analysis` 等 group-only 场景）；
+  - 多场景验证：PCA、差异分析、batch_correction、WGCNA、survival、ROC、MAF、
+    drug_response 等均通过统一角色识别与过滤；
+  - 全技能审计测试：所有声明 `counts_matrix`/`expression_matrix`/`sample_group_table`/
+    `sample_metadata` 的输入均被识别出矩阵/样本表角色与可用分组/样本 scope。
+- **子集充分性门禁（`subset_requirement_blockers` / `format_subset_requirement_message`）**：
+  - 在 `prepare_input_adaptation` 的 proposal 前路径（ok / 格式适配后）统一检查技能
+    `preconditions`（`min_samples` / `min_rows` / `min_genes` / `min_events` /
+    `require_valid_contrast` / `require_any_input` / `allowed_scales`）与输入/QC 约束；
+  - 不满足时返回阻断提醒：包含“所选数据子集不满足技能 … 的输入要求”、当前筛选摘要
+    （保留分组/样本/样本数）、未满足项以及“放宽筛选条件/改用探索性技能/补充样本”建议；
+  - QC 阻断与 contrast 校验阻断同样前置当前样本筛选上下文；有效子集（满足要求）不增加
+    额外关卡，直接生成认证技能提案；
+  - 补充矩阵样本数（`min_samples`）、通用矩阵行数（`min_genes`）与事件数（`min_events`）
+    检查，避免只检查元数据表。
+- **自然语言解析扩展（`bioa/data/group_table.py` / `selection.py`）**：新增“Cancer 组的数据
+  做 PCA”“只看/仅关注/只针对 Cancer 组”“除了 Surveillance 其余都分析”“Cancer group only”
+  等表达；带“组”的分组提及启发式并排除问句（如“Cancer 组有几个样本”）与普通对比表述
+  （“比较 Cancer 和 Benign 做差异分析”仍不触发筛选）；未指明具体分组的子集请求继续追问。
+- 文档：README §2.3、`docs/ARCHITECTURE.md` §0、`docs/DATA_STANDARD.md` §8、
+  `docs/SKILL_SPECIFICATION.md` §6.1、`docs/DEVELOPMENT.md` §4.1 同步记录系统属性。
+- 测试：新增 `tests/test_universal_subset_selection.py`（6 项：全技能 profile 角色审计、
+  generic/long/group-only 表子集、解析扩展、有效子集放行 vs 不满足 preconditions/QC 提醒、
+  有效 DE 子集自动提案、无效子集阻断说明）；`tests/test_preprocessing_engineering.py`、
+  `test_data_selection.py`、`test_group_selection_pca.py`、`test_metadata_group_skill.py`
+  与新增测试共 33 项通过；解析/QC/对话回归 53 项通过。
+
+### 11.16 TUI 外部窗口复制修复：终端原生选择自动回退（2026-12-26）
+
+- **问题**：在 MobaXterm / PuTTY / Xshell 等忽略 OSC 52 的 SSH 终端里，TUI 默认捕获鼠标，
+  拖选复制只更新 BioA 内部剪贴板（发往终端的 OSC 52 被丢弃），因此只能在 BioA 输入框内粘贴，
+  无法粘贴到外部窗口。
+- **修复（`bioa/ui/clipboard.py` / `bioa/ui/tui.py`）**：
+  - `copy_text_detailed()` 区分交付路径（OSC 52 / 原生系统剪贴板命令 / 应用内剪贴板），
+    `terminal_likely_supports_osc52()` 根据终端环境标记识别已知支持 OSC 52 的终端
+    （kitty、WezTerm、iTerm2、Ghostty、Alacritty、foot 等）；
+  - 首次复选/复制时若未检测到系统剪贴板工具且终端不属于已知支持 OSC 52 的终端，自动释放
+    鼠标捕获进入终端原生选择模式并给出一条性说明：重新拖选后用终端复制快捷键
+    （`Ctrl+Shift+C` / `Ctrl+Insert` / 右键“复制”）即可粘贴到任意窗口；按 `F2` 恢复 TUI
+    鼠标模式后本会话不再自动切换；`BIOA_AUTO_NATIVE_SELECT=0` 可关闭自动回退；
+  - 新增 `F2` / `Ctrl+Shift+S` 直接切换终端原生选择模式（不必再输入 `/select`），状态栏
+    显示 `原生选择模式(F2恢复)` 徽标；复制提示区分“系统剪贴板 / 终端 OSC 52 / 需要 F2”。
+- 文档：README TUI 复制章节与快捷键表、`/help` 面板同步；测试：新增 OSC 52 终端识别、
+  复制路径细分、F2 切换与状态栏徽标、自动回退一次性行为、已知支持终端不误切换等用例。

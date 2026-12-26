@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from bioa.data.group_table import detect_sample_group_columns
 from bioa.data.profiler import DataProfiler, ProfileResult
 from bioa.data.profiles import get_profile
 from bioa.data.table_io import TableIOError, read_any_table
@@ -68,10 +69,41 @@ def _profile_safe(path: Path, sample_hints: list[str] | None = None) -> ProfileR
 
 def _read_metadata(path: Path) -> tuple[list[str], list[list[str]], str | None, str | None, str | None]:
     header, rows = read_any_table(path, max_rows=5000)
-    sample_col = _find_col(header, _SAMPLE_ALIASES)
-    group_col = _find_col(header, _GROUP_ALIASES)
+    rows = [list(r) for r in rows]
+    sample_col, group_col = detect_sample_group_columns(header, rows)
+    if sample_col is None or sample_col not in header:
+        sample_col = _find_col(header, _SAMPLE_ALIASES)
+    if group_col is None or group_col not in header:
+        group_col = _find_col(header, _GROUP_ALIASES)
     batch_col = _find_col(header, _BATCH_ALIASES)
     return header, rows, sample_col, group_col, batch_col
+
+
+_EXPLORATORY_SKILLS = {
+    "explore_data",
+    "sample_clustering",
+    "deg_heatmap",
+    "normalize_expression",
+    "metadata_group_table",
+}
+
+
+def is_confirmatory_analysis(
+    skill_name: str | None,
+    params: dict[str, Any] | None = None,
+) -> bool:
+    """Whether pre-analysis QC should apply confirmatory (blocking) severity.
+
+    Descriptive/QC skills and analyses explicitly marked exploratory only
+    warn on small/absent replicate groups because they do not claim
+    confirmatory statistical inference.
+    """
+    if skill_name in _EXPLORATORY_SKILLS:
+        return False
+    inference = str((params or {}).get("inference_type") or "").strip().lower()
+    if inference == "exploratory":
+        return False
+    return True
 
 
 def run_input_qc(
@@ -343,11 +375,51 @@ def run_input_qc(
     if meta_groups:
         valid_groups = {g: s for g, s in meta_groups.items() if g and g.upper() != "NA" and s}
         if len(valid_groups) < 2:
-            report.add(
-                "insufficient_groups", "BLOCKER",
-                f"分组表仅包含 {len(valid_groups)} 个有效分组，差异分析至少需要 2 组",
-            )
-        small = {g: len(s) for g, s in valid_groups.items() if len(s) < 2}
+            sev = "BLOCKER" if confirmatory else "WARNING"
+            msg = f"分组表仅包含 {len(valid_groups)} 个有效分组"
+            if confirmatory:
+                msg += "，差异分析至少需要 2 组"
+            else:
+                msg += "（探索性质控/PCA 可继续按单组进行描述性分析）"
+            report.add("insufficient_groups", sev, msg)
+        # Only groups actually compared by the requested contrast(s) need
+        # biological replicates; unrelated groups present in the metadata
+        # table (e.g. a single Surveillance sample) must not block a
+        # Cancer_vs_Benign comparison.
+        def _contrast_texts() -> list[str]:
+            texts: list[str] = []
+            raw_scalar = params.get("contrast")
+            if isinstance(raw_scalar, str) and raw_scalar.strip():
+                texts.append(raw_scalar.strip())
+            raw_multi = params.get("contrasts")
+            if isinstance(raw_multi, str):
+                raw_multi = [x.strip() for x in re.split(r"[,;，；]+", raw_multi) if x.strip()]
+            if isinstance(raw_multi, (list, tuple)):
+                texts.extend(str(x).strip() for x in raw_multi if str(x).strip())
+            return texts
+
+        compared_norm: set[str] = set()
+        for text in _contrast_texts():
+            for part in text.split("_vs_"):
+                if part.strip():
+                    compared_norm.add(_norm(part))
+        if compared_norm:
+            compared_groups = {
+                g: s for g, s in valid_groups.items() if _norm(g) in compared_norm
+            }
+            small = {g: len(s) for g, s in compared_groups.items() if len(s) < 2}
+            unused_small = {
+                g: len(s) for g, s in valid_groups.items()
+                if _norm(g) not in compared_norm and len(s) < 2
+            }
+            if unused_small:
+                report.add(
+                    "unused_small_groups", "INFO",
+                    f"以下分组未参与当前对比，样本数较少也不影响本次差异分析：{unused_small}",
+                    groups=unused_small,
+                )
+        else:
+            small = {g: len(s) for g, s in valid_groups.items() if len(s) < 2}
         if small:
             sev = "BLOCKER" if confirmatory else "WARNING"
             report.add(

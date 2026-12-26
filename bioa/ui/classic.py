@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 
@@ -17,6 +21,7 @@ from bioa.services import (
     TurnResult,
     create_project,
     delete_project,
+    input_history_file,
     list_projects,
     project_cleanup_preview,
     project_view,
@@ -31,7 +36,7 @@ from bioa.ui import render as R
 
 CLASSIC_HELP = """可用命令：
   /help                         显示帮助
-  /cd <目录>                    切换工作目录（无需命名项目）
+  /cd <目录>                    切换工作目录（不存在时自动创建；无需命名项目）
   /output [<目录>|default]      设置/查看统一的分析结果输出目录
   /new <名称> [数据目录]        新建并切换项目
   /use <名称或ID>               切换项目
@@ -50,6 +55,7 @@ CLASSIC_HELP = """可用命令：
   /cancel                       取消待确认方案
   /status                       显示运行状态
   /clear                        清屏
+  !<shell 命令>                 直接在当前工作目录执行 shell 命令（如 !ls -la）
   /exit, /quit, Ctrl-D          退出
   其他任意文本                  作为需求发送给 Agent
 """
@@ -79,6 +85,8 @@ def turn_json_payload(turn: TurnResult) -> dict[str, Any]:
         "execution": execution,
         "degraded": turn.degraded,
         "note": turn.note,
+        "image": turn.image,
+        "usage": turn.usage,
     }
 
 
@@ -88,6 +96,7 @@ def print_turn(
     *,
     json_mode: bool = False,
     show_meta: bool = True,
+    skip_answer: bool = False,
 ) -> None:
     if json_mode:
         console.print_json(json.dumps(turn_json_payload(turn), ensure_ascii=False, default=str))
@@ -116,12 +125,15 @@ def print_turn(
             "error": ("✖ BioA · 出错了", R.ERROR),
         }
         label, color = labels.get(turn.message_type, labels["text"])
-        console.print(Text(f"⏺ {label}", style=f"bold {color}"))
-        if turn.assistant.strip():
-            if turn.message_type == "error":
-                console.print(Text(turn.assistant, style=R.ERROR))
-            else:
-                console.print(Markdown(turn.assistant))
+        if not skip_answer:
+            console.print(Text(f"⏺ {label}", style=f"bold {color}"))
+            if turn.assistant.strip():
+                if turn.message_type == "error":
+                    console.print(Text(turn.assistant, style=R.ERROR))
+                else:
+                    console.print(Markdown(turn.assistant))
+        if turn.image:
+            console.print(R.image_renderable(turn.image))
         if turn.message_type == "result" and turn.artifacts:
             console.print(R.artifact_table(turn.artifacts))
     if show_meta:
@@ -134,6 +146,18 @@ def print_turn(
             bits.append(turn.state)
         if turn.execution_ok is not None:
             bits.append("执行成功" if turn.execution_ok else "执行失败")
+        if isinstance(turn.usage, dict):
+            prompt_tokens = int(turn.usage.get("prompt_tokens") or 0)
+            completion_tokens = int(turn.usage.get("completion_tokens") or 0)
+            total_tokens = int(turn.usage.get("total_tokens") or 0) or (
+                prompt_tokens + completion_tokens
+            )
+            if prompt_tokens or completion_tokens or total_tokens:
+                bits.append(
+                    f"tokens ↑{prompt_tokens} ↓{completion_tokens}"
+                    if prompt_tokens or completion_tokens
+                    else f"tokens {total_tokens}"
+                )
         if bits:
             console.print(Text("  ·  ".join(bits), style=R.MUTED))
     if turn.note:
@@ -158,6 +182,10 @@ class ClassicCLI:
         self.console = console or Console()
         self.attachments: dict[str, str] = {}
         self._blank_session = bool(blank_session)
+        self._stream_live = False
+        self._streamed_text: list[str] = []
+        self._history_entries: list[str] = []
+        self._readline: Any | None = None
         self.view = project_view(project.id, settings)
 
     def _project_dict(self) -> dict[str, Any]:
@@ -168,12 +196,174 @@ class ClassicCLI:
             "blank": self._blank_session,
         }
 
+    _SLASH_COMMANDS = (
+        "/help", "/cd", "/pwd", "/output", "/new", "/use", "/projects",
+        "/delete", "/reset", "/files", "/context", "/artifacts", "/tasks",
+        "/attach", "/clear-attach", "/confirm", "/cancel", "/status",
+        "/clear", "/exit", "/quit",
+    )
+
+    def _history_path(self) -> Path | None:
+        try:
+            return input_history_file(self.settings, self.project.id)
+        except Exception:
+            return None
+
+    def _load_history(self) -> list[str]:
+        path = self._history_path()
+        if path is None or not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+        if not isinstance(raw, list):
+            return []
+        return [str(item) for item in raw if str(item).strip()][-500:]
+
+    def _setup_readline(self) -> None:
+        """Enable shell-like line editing, ↑/↓ history and slash completion."""
+        try:
+            import readline
+        except Exception:
+            self._readline = None
+            return
+        if not sys.stdin.isatty():
+            self._readline = None
+            return
+        self._readline = readline
+        readline.set_completer_delims(" \t\n")
+        readline.parse_and_bind("tab: complete")
+
+        def _complete(text: str, state: int):
+            options: list[str] = []
+            if text.startswith("/"):
+                options = [c for c in self._SLASH_COMMANDS if c.startswith(text)]
+            try:
+                return options[state]
+            except IndexError:
+                return None
+
+        readline.set_completer(_complete)
+        self._sync_readline_history()
+
+    def _sync_readline_history(self) -> None:
+        readline = self._readline
+        if readline is None:
+            return
+        try:
+            readline.clear_history()
+            for item in self._load_history():
+                readline.add_history(item)
+        except Exception:
+            pass
+
+    def _record_history(self, line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        entries = self._load_history()
+        if not entries or entries[-1] != line:
+            entries.append(line)
+        entries = entries[-500:]
+        path = self._history_path()
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    json.dumps(entries, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+        readline = self._readline
+        if readline is not None:
+            try:
+                if readline.get_current_history_length() == 0 or (
+                    readline.get_history_item(readline.get_current_history_length())
+                    != line
+                ):
+                    readline.add_history(line)
+            except Exception:
+                pass
+
+    def _run_shell_command(self, command: str) -> None:
+        """Execute ``!cmd`` directly in the project working directory."""
+        command = command.strip()
+        if not command:
+            self.console.print(Text("用法：!<shell 命令>，例如 !ls -la", style=R.MUTED))
+            return
+        lowered = command.lower()
+        if lowered == "cd" or lowered.startswith("cd "):
+            self._cmd_cd(command[2:].strip())
+            return
+        root = self.project.data_root
+        cwd = Path(root).expanduser() if root else Path.cwd()
+        if not cwd.is_dir():
+            cwd = Path.cwd()
+        try:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self.console.print(Text(f"$ {command}\n命令执行超时（60s）。", style=R.ERROR))
+            return
+        except Exception as exc:
+            self.console.print(Text(f"$ {command}\n命令执行失败：{exc}", style=R.ERROR))
+            return
+        header = f"$ {command}"
+        if proc.returncode not in (0, None):
+            header += f"   [退出码 {proc.returncode}]"
+        body = "\n".join(
+            part for part in (proc.stdout.rstrip("\n"), proc.stderr.rstrip("\n")) if part
+        ) or "(无输出)"
+        if len(body) > 20000:
+            body = body[:20000] + "\n…（输出过长，已截断）"
+        self.console.print(Text(f"{header}\n{body}", style=R.TEXT))
+
     def _on_progress(self, event: dict[str, Any]) -> None:
+        etype = event.get("type")
+        if etype == "stream_start":
+            self._stream_live = True
+            self._streamed_text = []
+            self.console.print(Text("⏺ ✻ BioA", style=f"bold {R.ACCENT}"))
+            return
+        if etype == "stream_delta":
+            text = str(event.get("text") or "")
+            if text:
+                self._streamed_text.append(text)
+                self.console.print(Text(text, style=R.TEXT), end="", highlight=False)
+                try:
+                    self.console.file.flush()
+                except Exception:
+                    pass
+            return
+        if etype == "stream_end":
+            self.console.print()
+            return
+        if etype == "usage":
+            return
         message = str(event.get("message") or "").strip()
         if not message:
             return
+        key = event.get("key")
+        if key:
+            seen = getattr(self, "_seen_progress_keys", None)
+            if seen is None:
+                seen = set()
+                self._seen_progress_keys = seen
+            if key in seen:
+                return
+            seen.add(key)
+        category, _symbol = R.stage_meta(event.get("stage"))
         detail = event.get("detail")
-        line = f"  ↳ {message}" + (f" · {detail}" if detail else "")
+        line = f"  ↳ [{category}] {message}" + (f" · {detail}" if detail else "")
         try:
             self.console.print(Text(line, style=R.MUTED))
         except Exception:
@@ -188,7 +378,9 @@ class ClassicCLI:
             root = self.project.data_root
             self.console.print(
                 Text(
-                    f"当前工作目录：{root}" if root else "当前未选择工作目录。用法：/cd <目录>",
+                    f"当前工作目录：{root}\n用法：/cd <目录>（目录不存在时会自动创建）"
+                    if root
+                    else "当前未选择工作目录。用法：/cd <目录>（目录不存在时会自动创建）",
                     style=R.SUBTLE if root else R.WARNING,
                 )
             )
@@ -198,8 +390,11 @@ class ClassicCLI:
         if not candidate.is_absolute():
             base = Path(self.project.data_root or Path.cwd())
             candidate = base / candidate
+        existed = candidate.exists()
         try:
-            self.project = set_data_root(self.project.id, str(candidate))
+            self.project = set_data_root(
+                self.project.id, str(candidate), create=True
+            )
         except Exception as exc:
             self.console.print(Text(f"切换工作目录失败：{exc}", style=R.ERROR))
             return
@@ -207,9 +402,10 @@ class ClassicCLI:
         self._refresh()
         count = len(self.view.get("files", []))
         detail = f"发现 {count} 个数据文件" if count else "暂未发现支持的数据文件"
+        prefix = "已创建并切换工作目录" if not existed else "已切换工作目录"
         self.console.print(
             Text(
-                f"已切换工作目录：{self.project.data_root}（{detail}）",
+                f"{prefix}：{self.project.data_root}（{detail}）",
                 style=R.SUCCESS,
             )
         )
@@ -249,7 +445,9 @@ class ClassicCLI:
             )
 
     def _prompt(self) -> str:
-        p = self.console.input("[bold #D97757]❯[/] ")
+        root = self.project.data_root or str(Path.cwd())
+        label = Path(root).name or root
+        p = self.console.input(f"[#8F8D88]{escape(label)}[/] [bold #D97757]❯[/] ")
         return p.strip()
 
     def _banner(self) -> None:
@@ -258,13 +456,21 @@ class ClassicCLI:
             R.welcome_panel(self._project_dict(), self.view)
         )
         self.console.print(
-            Text("提示：输入 /help 查看命令；Ctrl+D 退出。", style=R.MUTED)
+            Text(
+                "提示：消息直接输出到终端回滚缓冲区，可用终端自带滚动条回看历史；"
+                "输入 /help 查看命令，!<cmd> 执行 shell 命令，Ctrl+D 退出。",
+                style=R.MUTED,
+            )
         )
 
     def run_repl(self, initial_content: str | None = None) -> int:
         self.console.print(
-            Text("BioA · 经典命令行模式（输入 /help 查看命令，/exit 退出）", style=f"bold {R.ACCENT}")
+            Text(
+                "BioA · Shell 模式（原生终端滚动；输入 /help 查看命令，/exit 退出）",
+                style=f"bold {R.ACCENT}",
+            )
         )
+        self._setup_readline()
         self._banner()
         first = initial_content is not None
         while True:
@@ -280,6 +486,7 @@ class ClassicCLI:
                 return 0
             if not line:
                 continue
+            self._record_history(line)
             if line in ("/exit", "/quit", "exit", "quit"):
                 return 0
             if line == "/help":
@@ -287,6 +494,9 @@ class ClassicCLI:
                 continue
             if line == "/cd" or line.startswith("/cd "):
                 self._cmd_cd(line[3:].strip())
+                continue
+            if line.startswith("!"):
+                self._run_shell_command(line[1:].strip())
                 continue
             if line.startswith("/"):
                 try:
@@ -296,6 +506,8 @@ class ClassicCLI:
                 continue
             attachments = dict(self.attachments)
             self.attachments.clear()
+            self._stream_live = False
+            self._streamed_text = []
             try:
                 turn = send_message(
                     self.project.id,
@@ -307,9 +519,38 @@ class ClassicCLI:
                     progress=self._on_progress,
                 )
             except Exception as exc:
+                if self._stream_live:
+                    self.console.print()
+                    self._stream_live = False
                 self.console.print(Text(f"请求失败：{exc}", style=R.ERROR))
                 continue
-            print_turn(turn, self.console)
+            streamed = "".join(self._streamed_text)
+            live = self._stream_live
+            self._stream_live = False
+            self._streamed_text = []
+            if (
+                live
+                and streamed.strip()
+                and streamed.strip() == (turn.assistant or "").strip()
+            ):
+                print_turn(turn, self.console, skip_answer=True)
+            else:
+                if live:
+                    self.console.print()
+                print_turn(turn, self.console)
+            if (
+                turn.image
+                and turn.intent == "display_image"
+                and self.settings.env != "test"
+                and os.environ.get("BIOA_IMAGE_FULLSCREEN", "1").strip().lower()
+                not in ("0", "false", "no", "off")
+            ):
+                try:
+                    from bioa.ui.terminal_image import show_image_viewer_terminal
+
+                    show_image_viewer_terminal(turn.image)
+                except Exception:
+                    pass
             self._refresh()
 
     def _handle_command(self, line: str) -> None:
@@ -334,9 +575,17 @@ class ClassicCLI:
                 tokens = shlex.split(arg)
                 name = tokens[0]
                 data_root = " ".join(tokens[1:]) if len(tokens) > 1 else None
+                if data_root:
+                    candidate = Path(data_root).expanduser()
+                    if not candidate.is_absolute():
+                        base = Path(self.project.data_root or Path.cwd())
+                        candidate = base / candidate
+                    candidate.mkdir(parents=True, exist_ok=True)
+                    data_root = str(candidate.resolve())
                 self.project = create_project(name, data_root)
                 self._blank_session = False
                 self.attachments.clear()
+                self._sync_readline_history()
                 self.console.print(
                     Text(f"已创建并切换到项目: {self.project.name} ({self.project.id})", style=R.SUCCESS)
                 )
@@ -348,6 +597,7 @@ class ClassicCLI:
                 self.project = resolve_project(arg, create_missing=False)
                 self._blank_session = False
                 self.attachments.clear()
+                self._sync_readline_history()
                 self.console.print(
                     Text(f"已切换到项目: {self.project.name} ({self.project.id})", style=R.SUCCESS)
                 )

@@ -28,6 +28,15 @@ from bioa.execution.adapters import (
     read_table,
     read_table_sample,
 )
+from bioa.data.group_table import (
+    choose_group_column,
+    detect_sample_group_columns,
+)
+from bioa.data.selection import (
+    SAMPLE_SELECTION_SCHEMA,
+    selection_display_parts,
+)
+from bioa.data.remediation import format_blocked_question, remediation_advice
 from bioa.skills.contract import InputSpec, SkillContract
 
 _NA_TOKENS = {"", "na", "nan", "null", "none", "n/a", "nat", "inf", "-inf", "+inf"}
@@ -64,7 +73,13 @@ _TCGA_SAMPLE_RE = re.compile(
 )
 _SAMPLE_ID_RE = re.compile(
     r"^(?:GSM\d+|(?:SR|ER|DR)[RXS]?\d+|S(?:RX|RR|RS)\d+|SAM[A-Z]?\d+"
-    r"|sample[_-]?\d+|S\d+|case[_-]?\d+)$",
+    r"|sample[_-]?\d+|S\d+|case[_-]?\d+"
+    r"|[A-Za-z]{1,4}[-_.]\d+[A-Za-z]?)$",
+    re.IGNORECASE,
+)
+_ENSEMBL_ID_RE = re.compile(r"^ENS[A-Z]*G\d{6,}(?:\.\d+)?$", re.IGNORECASE)
+_PROBE_ID_RE = re.compile(
+    r"^(?:\d+_[a-z]{2}_at|ILMN_\d+|A_\d+_P\d+|Affy_\w+|\d+_s_at)$",
     re.IGNORECASE,
 )
 _DE_ALIASES: dict[str, set[str]] = {
@@ -198,13 +213,32 @@ def _looks_like_sample_id(value: str) -> bool:
     return bool(_SAMPLE_ID_RE.match(text))
 
 
+def _looks_like_strong_feature_id(value: str) -> bool:
+    text = (value or "").strip()
+    return bool(_ENSEMBL_ID_RE.match(text) or _PROBE_ID_RE.match(text))
+
+
+def _looks_like_gene_id(value: str) -> bool:
+    text = (value or "").strip()
+    if not text or _is_number(text):
+        return False
+    if _looks_like_strong_feature_id(text):
+        return True
+    if _looks_like_sample_id(text):
+        return False
+    return bool(re.match(r"^[A-Za-z][A-Za-z0-9_.-]*$", text))
+
+
 def _looks_transposed(header: list[str], rows: list[list[str]]) -> bool:
     """Infer gene-row orientation without assuming the first header name.
 
     Public matrices sometimes label the first column ``sample`` while its rows
     are actually genes (e.g. UCSC Xena exports).  Strong sample-ID patterns in
     the column headers (TCGA/GSM/Run) therefore take precedence over the header
-    label heuristic.
+    label heuristic.  Likewise, a blank corner cell is common in *standard*
+    gene × sample tables (e.g. GEO supplementary counts with
+    ``\\tST-1\\tST-10...``), so feature-like IDs in the first column must win
+    over the blank header label.
     """
     first = _norm(header[0]) if header else ""
     header_ids = [c.strip() for c in header[1:]]
@@ -215,7 +249,41 @@ def _looks_transposed(header: list[str], rows: list[list[str]]) -> bool:
         return False
     if row_sample_hits >= 2 and row_sample_hits > header_sample_hits:
         return True
+    # Unambiguous Ensembl/probe IDs settle orientation even when sample labels
+    # are generic (e.g. A1/B1) and would otherwise look symbol-like.
+    header_strong = sum(_looks_like_strong_feature_id(c) for c in header_ids)
+    row_strong = sum(_looks_like_strong_feature_id(c) for c in row_ids)
+    if header_ids and header_strong >= max(2, int(0.6 * len(header_ids))) and row_strong <= int(
+        0.2 * max(1, len(row_ids))
+    ):
+        return True
+    if row_ids and row_strong >= max(2, int(0.6 * len(row_ids))) and header_strong <= int(
+        0.2 * max(1, len(header_ids))
+    ):
+        return False
+    # Feature-ID evidence: Ensembl/probe IDs or gene-symbol-like row labels.
+    header_gene_hits = sum(_looks_like_gene_id(c) for c in header_ids)
+    row_gene_hits = sum(_looks_like_gene_id(c) for c in row_ids)
+    if (
+        header_ids
+        and len(header_ids) >= 2
+        and header_gene_hits >= max(2, int(0.6 * len(header_ids)))
+        and row_gene_hits <= int(0.4 * max(1, len(row_ids)))
+    ):
+        return True
+    if (
+        row_ids
+        and row_gene_hits >= max(1, int(0.6 * len(row_ids)))
+        and header_gene_hits <= int(0.4 * max(1, len(header_ids)))
+    ):
+        return False
     if first in {"", "sample", "samples", "sampleid", "samplename"}:
+        # Blank corner cells and "sample" headers are ambiguous; fall back to
+        # shape when the IDs did not settle orientation.
+        if len(header) - 1 > 50 and len(rows) <= 50:
+            return True
+        if len(rows) > max(50, len(header) - 1):
+            return False
         return True
     if first in {_norm(x) for x in _GENE_HEADER_NAMES}:
         return False
@@ -243,6 +311,33 @@ def _scan_missing_cells(
     missing = 0
     examples: list[str] = []
     try:
+        if p.suffix.lower() in (".xlsx", ".xlsm"):
+            header_x, rows_x = read_table(p)
+            for row_no, row in enumerate(rows_x, start=1):
+                if not row or all(not c.strip() for c in row):
+                    continue
+                if sample_indices is None:
+                    sample = row[0].strip() if row else f"row{row_no}"
+                    for j in range(1, len(header_x)):
+                        cell = row[j] if j < len(row) else ""
+                        if _is_blank(cell):
+                            missing += 1
+                            if len(examples) < 5:
+                                examples.append(f"{sample}@{header_x[j]}")
+                else:
+                    gene = row[0].strip() if row else f"row{row_no}"
+                    for j in sample_indices:
+                        cell = row[j] if j < len(row) else ""
+                        if _is_blank(cell):
+                            missing += 1
+                            if len(examples) < 5:
+                                label = (
+                                    header_x[j]
+                                    if j < len(header_x)
+                                    else str(j)
+                                )
+                                examples.append(f"{gene}@{label}")
+            return missing, examples
         with open_text(p) as fh:
             first_line = ""
             for line in fh:
@@ -429,6 +524,8 @@ def describe_group_values(
 
 
 def _non_utf8_encoding_issue(path: str | Path) -> dict[str, Any] | None:
+    if Path(path).suffix.lower() in (".xlsx", ".xlsm", ".xls"):
+        return None
     try:
         encoding = detect_text_encoding(path)
     except OSError:
@@ -457,7 +554,7 @@ def profile_counts_matrix(
         )
     try:
         header, rows, _sampled = read_table_sample(path, max_rows=200)
-    except OSError as exc:
+    except (OSError, AdapterError, ValueError) as exc:
         return _result(
             profile="counts_matrix", path=path, observed={},
             issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
@@ -643,7 +740,7 @@ def profile_counts_matrix(
                 n_missing=full_missing,
             ))
     else:
-        full_missing = missing
+        full_missing = 0
     if not sample_raw:
         issues.append(_issue(
             "no_sample_columns", "block",
@@ -827,6 +924,14 @@ def profile_sample_group_table(
 
     sample_idx = _find_alias_col(header, _SAMPLE_COL_ALIASES)
     group_idx = _find_alias_col(header, _GROUP_COL_ALIASES)
+    # Re-rank grouping candidates from the actual cell values so metadata
+    # tables with extra columns (e.g. tissue=constant + cancer_status) pick
+    # the informative grouping column instead of the first alias match.
+    detected_sample_col, detected_group_col = detect_sample_group_columns(header, rows)
+    if detected_sample_col is not None and detected_sample_col in header:
+        sample_idx = header.index(detected_sample_col)
+    if detected_group_col is not None and detected_group_col in header:
+        group_idx = header.index(detected_group_col)
     if sample_idx is not None and group_idx is not None and sample_idx != group_idx:
         sample_col = header[sample_idx]
         group_col = header[group_idx]
@@ -1010,9 +1115,22 @@ def profile_de_result_table(
     _gene_preference = (
         "gene", "gene_id", "geneid", "symbol", "gene_symbol", "feature", "id", "ensembl", "ensemblid"
     )
+    header_norms = {_norm(col) for col in header}
+    has_explicit_gene = bool(
+        header_norms & {"gene", "geneid", "gene_id", "ensembl", "ensemblid"}
+    )
     for col in header:
         canonical = alias_map.get(_norm(col))
         if canonical is None:
+            continue
+        # Preserve a dedicated genesymbol column as annotation when the table
+        # also has an explicit gene/gene_id column (new DE_result schema:
+        # gene, genesymbol, entrezid, logFC, pvalue, padj).
+        if (
+            canonical == "gene"
+            and has_explicit_gene
+            and _norm(col) in {"genesymbol", "symbol", "genename"}
+        ):
             continue
         if canonical in found:
             if canonical == "gene":
@@ -1071,14 +1189,17 @@ def profile_de_result_table(
             ))
             plan.append({"op": "rename_columns", "params": {"mapping": mapping}})
         canonical_header = [mapping.get(c, c) for c in header]
-        if canonical_header[:4] != list(_DE_CANONICAL_ORDER):
+        expected_order = ["gene"] + [
+            c for c in ("genesymbol", "entrezid") if c in canonical_header
+        ] + ["logFC", "pvalue", "padj"]
+        if canonical_header[: len(expected_order)] != expected_order:
             plan.append({
                 "op": "reorder_columns",
-                "params": {"first_columns": list(_DE_CANONICAL_ORDER)},
+                "params": {"first_columns": expected_order},
             })
             issues.append(_issue(
                 "de_column_order", "adapt",
-                f"差异结果列顺序将调整为 {list(_DE_CANONICAL_ORDER)} 在前。",
+                f"差异结果列顺序将调整为 {expected_order} 在前。",
             ))
     observed = {
         "kind": "table",
@@ -1506,30 +1627,54 @@ def profile_input(
 ) -> dict[str, Any]:
     profile = resolve_profile(spec) or "generic_table"
     fn = _PROFILES.get(profile, profile_generic_table)
-    return fn(path, spec, sample_hints=sample_hints)
+    p = Path(path)
+    if p.suffix.lower() == ".xls":
+        return _result(
+            profile=profile,
+            path=path,
+            observed={"format": "xls"},
+            issues=[_issue(
+                "legacy_xls_format",
+                "block",
+                f"检测到旧版 .xls 二进制表格（{p.name}），当前无法直接解析。",
+                remedy="convert_xls",
+            )],
+        )
+    try:
+        result = fn(path, spec, sample_hints=sample_hints)
+    except (AdapterError, OSError, ValueError) as exc:
+        return _result(
+            profile=profile,
+            path=path,
+            observed={},
+            issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+        )
+    if p.suffix.lower() in (".xlsx", ".xlsm"):
+        plan = list(result.get("plan") or [])
+        if not any(op.get("op") == "transcode_text" for op in plan):
+            plan.insert(0, {"op": "transcode_text", "params": {}})
+        issues = list(result.get("issues") or [])
+        issues.append(_issue(
+            "xlsx_format",
+            "adapt",
+            "检测到 XLSX 表格，将自动转换为 UTF-8 CSV 规范化副本后再分析"
+            "（只读取第一个工作表；如有多个工作表请分别导出）。",
+        ))
+        result["plan"] = plan
+        result["issues"] = issues
+        has_block = any(i.get("severity") == "block" for i in issues)
+        has_adapt = any(i.get("severity") == "adapt" for i in issues) or bool(plan)
+        result["status"] = (
+            "blocked" if has_block else ("adaptable" if has_adapt else "ok")
+        )
+    return result
 
 
 # --- cross-input validation / plan assembly ---------------------------------
 
 
 def _blocked_question(contract: SkillContract, report_inputs: dict[str, dict]) -> str:
-    lines = [f"输入数据与技能 {contract.name} 的要求不匹配，无法自动修复："]
-    for key, item in report_inputs.items():
-        issues = list(item.get("issues") or [])
-        # Surface blocking issues first, then adaptation/warning needs so no
-        # detected data-quality defect is hidden behind a single blocker.
-        ordered = sorted(
-            issues,
-            key=lambda i: {"block": 0, "adapt": 1, "warn": 2}.get(str(i.get("severity")), 3),
-        )
-        for issue in ordered:
-            sev = str(issue.get("severity") or "")
-            prefix = "" if sev == "block" else f"[{sev}] "
-            lines.append(
-                f"- {prefix}{key}（{Path(str(item.get('path', ''))).name}）：{issue.get('message', '')}"
-            )
-    lines.append("请修正数据后重新发送需求，或说明希望如何映射（例如分组列名 / 样本对应关系）。")
-    return "\n".join(lines)
+    return format_blocked_question(contract.name, report_inputs)
 
 
 def _tcga_alias_keys(sample: str) -> set[str]:
@@ -1802,10 +1947,14 @@ def profile_contract_inputs(
         status = "adaptable"
     else:
         status = "ok"
+    advice = (
+        remediation_advice(results, contract_name=contract.name) if has_block else []
+    )
     return {
         "status": status,
         "inputs": results,
         "question": _blocked_question(contract, results) if has_block else None,
+        "advice": advice,
     }
 
 
@@ -2246,7 +2395,7 @@ def evaluate_pre_analysis_qc(
     This is the single pre-execution QC policy gate used before approval and
     again defensively inside execution.
     """
-    from bioa.validation.input_qc import run_input_qc
+    from bioa.validation.input_qc import is_confirmatory_analysis, run_input_qc
 
     target_profiles: dict[str, str] = {}
     for key, spec in contract.inputs.items():
@@ -2259,7 +2408,30 @@ def evaluate_pre_analysis_qc(
         params=dict(params or {}),
         expression_scale=expression_scale,
         skill_name=contract.name,
+        confirmatory=is_confirmatory_analysis(contract.name, params),
     )
+
+
+def _apply_sample_selection(
+    contract: SkillContract,
+    inputs: dict[str, str | Path],
+    out_dir: str | Path,
+    selection: dict[str, Any],
+) -> tuple[dict[str, str | Path], list[dict[str, Any]], dict[str, Any] | None]:
+    """Deterministically subset all relevant inputs for a selection request.
+
+    Delegates to the shared preprocessing layer
+    (``bioa.data.preprocessing.apply_sample_selection``), which recognizes
+    canonical/generic matrices, sample/group metadata tables and sample-level
+    tables across skill profiles.
+    """
+    from bioa.data.preprocessing import apply_sample_selection
+
+    return apply_sample_selection(contract, inputs, out_dir, selection)
+
+
+# Backward-compatible alias for callers/tests using the previous name.
+_apply_group_selection = _apply_sample_selection
 
 
 def _qc_block_question(qc: Any, existing: str | None = None) -> str:
@@ -2282,6 +2454,8 @@ def prepare_input_adaptation(
     params: dict[str, Any] | None = None,
     expression_scale: str | None = None,
     enforce_method_safety: bool = True,
+    sample_selection: dict[str, Any] | None = None,
+    group_selection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run pre-flight; if needed apply plans and re-validate normalized copies.
 
@@ -2291,31 +2465,177 @@ def prepare_input_adaptation(
     passes the same deterministic input profile validation.  After adaptation
     a deterministic pre-analysis QC gate runs on the resulting inputs; any
     BLOCKER aborts before proposal/execution.
+
+    ``sample_selection`` (from natural-language parsing; ``group_selection``
+    is a backward-compatible alias) deterministically subsets the group table
+    and expression matrix to the requested groups/samples before any format
+    adaptation or QC runs.
     """
+    selection = (
+        sample_selection if sample_selection is not None else group_selection
+    )
     qc_params = dict(params or {})
     if not enforce_method_safety:
         qc_params.pop("method", None)
         qc_params.pop("inference_type", None)
-    sem_issues = semantics_issues_for_inputs(contract, inputs)
+
+    working_inputs: dict[str, str | Path] = dict(inputs)
+    selection_records: list[dict[str, Any]] = []
+    selection_info: dict[str, Any] | None = None
+    if selection:
+        selection_error: Exception | None = None
+        try:
+            working_inputs, selection_records, selection_info = _apply_sample_selection(
+                contract, working_inputs, out_dir, selection
+            )
+        except (AdapterError, OSError, ValueError) as exc:
+            selection_error = exc
+            # Some non-conforming inputs (e.g. wide group indicator tables,
+            # non-UTF-8 files, transposed matrices) must be normalized before
+            # subset selection can recognize samples/groups.  Try the
+            # deterministic format plans first, then retry selection on the
+            # normalized copies.  Original files remain untouched.
+            try:
+                pre_report = profile_contract_inputs(
+                    contract, working_inputs, params=qc_params
+                )
+                if pre_report.get("status") == "adaptable":
+                    pre_plans = {
+                        key: item.get("plan") or []
+                        for key, item in pre_report["inputs"].items()
+                        if item.get("plan")
+                    }
+                    pre_records = execute_adaptation(
+                        pre_plans,
+                        working_inputs,
+                        Path(out_dir) / "normalize_before_selection",
+                    )
+                    pre_mapping = dict(working_inputs)
+                    for rec in pre_records:
+                        pre_mapping[rec["input"]] = rec["output"]
+                    retry_inputs, retry_records, retry_info = (
+                        _apply_sample_selection(
+                            contract, pre_mapping, out_dir, selection
+                        )
+                    )
+                    working_inputs = retry_inputs
+                    selection_records = list(pre_records) + list(retry_records)
+                    selection_info = retry_info
+                    selection_error = None
+            except (AdapterError, OSError, ValueError) as pre_exc:
+                selection_error = pre_exc
+        if selection_error is not None:
+            exc = selection_error
+            advice = [
+                "确认分组/样本名称与样本注释表一致（区分大小写/空白；可用 "
+                "`BioA --inspect-data <文件>` 查看列名与取值）。",
+                "若按分组筛选，请提供包含 sample,group 列的样本注释表"
+                "（可由 metadata_group_table 从临床/样本注释表生成）；"
+                "若只有表达矩阵，可改用显式样本 ID 列表或区间筛选。",
+                "原始文件保持只读；筛选结果会写入规范化目录并以副本传给认证技能。",
+            ]
+            msg = (
+                f"应用样本分组筛选失败：{exc}\n处理建议：\n"
+                + "\n".join(f"{i}. {line}" for i, line in enumerate(advice, 1))
+            )
+            return {
+                "status": "blocked",
+                "report": {"status": "blocked", "inputs": {}, "question": msg},
+                "records": [],
+                "paths": {},
+                "question": msg,
+                "advice": advice,
+            }
+
+    selection_context = ""
+    if selection:
+        from bioa.data.preprocessing import (
+            format_subset_requirement_message,
+            selection_summary,
+            subset_requirement_blockers,
+        )
+
+        selection_context = selection_summary(selection_info or selection)
+
+        def _selection_notice(question: str) -> str:
+            prefix = (
+                f"当前样本筛选：{selection_context}。\n"
+                if selection_context
+                else "已应用样本/分组筛选。\n"
+            )
+            return (
+                prefix
+                + f"所选子集未满足技能 {contract.name} 的输入/QC 要求，"
+                "可放宽筛选条件多保留样本或分组后重试：\n"
+                + question
+            )
+
+        def _check_subset_requirements(
+            final_inputs: dict[str, Any],
+            *,
+            records: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any] | None:
+            try:
+                blockers = subset_requirement_blockers(
+                    contract, final_inputs, params=qc_params
+                )
+            except Exception:
+                blockers = []
+            if not blockers:
+                return None
+            message = format_subset_requirement_message(
+                contract.name, blockers, selection_context
+            )
+            return {
+                "status": "blocked",
+                "report": {"status": "blocked", "inputs": {}, "question": message},
+                "records": list(
+                    selection_records if records is None else records
+                ),
+                "paths": {},
+                "question": message,
+                "advice": blockers,
+                "selection": selection_info or selection,
+            }
+    else:
+        def _selection_notice(question: str) -> str:  # type: ignore[misc]
+            return question
+
+        def _check_subset_requirements(  # type: ignore[misc]
+            final_inputs: dict[str, Any],
+            *,
+            records: list[dict[str, Any]] | None = None,
+        ) -> dict[str, Any] | None:
+            return None
+
+    sem_issues = semantics_issues_for_inputs(contract, working_inputs)
     if sem_issues:
         msg = "执行前科学 QC 阻断以下问题（BLOCKER）：\n" + "\n".join(
             f"- [{i.get('code')}] {i.get('message')}" for i in sem_issues
         ) + "\n请修正数据/设计或显式确认处理方式后重试。"
+        if selection:
+            msg = _selection_notice(msg)
         return {
             "status": "blocked",
             "report": {"status": "blocked", "inputs": {
                 "__semantics__": {"issues": sem_issues, "path": "", "status": "blocked"}
             }, "question": msg},
-            "records": [],
+            "records": list(selection_records),
             "paths": {},
             "question": msg,
+            **({"selection": selection_info or selection} if selection else {}),
         }
-    report = profile_contract_inputs(contract, inputs, params=qc_params)
-    apply_duplicate_gene_policy(report, contract=contract, inputs=inputs, params=qc_params)
+    report = profile_contract_inputs(contract, working_inputs, params=qc_params)
+    apply_duplicate_gene_policy(
+        report, contract=contract, inputs=working_inputs, params=qc_params
+    )
     if report["status"] == "ok":
+        req_blocked = _check_subset_requirements(working_inputs)
+        if req_blocked is not None:
+            return req_blocked
         try:
             qc = evaluate_pre_analysis_qc(
-                contract, inputs, qc_params, expression_scale=expression_scale
+                contract, working_inputs, qc_params, expression_scale=expression_scale
             )
         except Exception as exc:  # QC failures must be observable
             qc = None
@@ -2323,23 +2643,33 @@ def prepare_input_adaptation(
         else:
             qc_error = None
         if qc is not None and not qc.ok:
+            question = _qc_block_question(qc)
+            if selection:
+                question = _selection_notice(question)
             return {
                 "status": "blocked",
                 "report": report,
-                "records": [],
+                "records": list(selection_records),
                 "paths": {},
-                "question": _qc_block_question(qc),
+                "question": question,
                 "pre_qc": qc.to_dict(),
+                **({"selection": selection_info or selection} if selection else {}),
             }
-        return {
-            "status": "ok",
+        result = {
+            "status": "adapted" if selection_records else "ok",
             "report": report,
-            "records": [],
-            "paths": {},
+            "recheck": report,
+            "records": list(selection_records),
+            "paths": {
+                rec["input"]: rec["output"] for rec in selection_records
+            },
             "question": None,
             "pre_qc": qc.to_dict() if qc is not None else None,
             "pre_qc_error": qc_error,
         }
+        if selection_info is not None:
+            result["selection"] = selection_info
+        return result
     if report["status"] == "blocked":
         original_report = report
         original_question = report["question"]
@@ -2347,14 +2677,15 @@ def prepare_input_adaptation(
         # data-integrity defects that require a user decision; never let an
         # automatic adaptation plan mask them by dropping affected rows/columns.
         llm_plan = None if _has_data_quality_block(report) else _llm_propose_plan(
-            contract, inputs, report, provider
+            contract, working_inputs, report, provider
         )
         if llm_plan:
             try:
-                llm_records = execute_adaptation(llm_plan, inputs, out_dir)
-                mapping = {str(key): str(value) for key, value in inputs.items()}
+                llm_records = execute_adaptation(llm_plan, working_inputs, out_dir)
+                mapping = {str(key): str(value) for key, value in working_inputs.items()}
                 for record in llm_records:
                     mapping[record["input"]] = record["output"]
+                combined_records = list(selection_records) + list(llm_records)
                 recheck = profile_contract_inputs(contract, mapping)
                 if recheck["status"] == "ok":
                     for record in llm_records:
@@ -2369,38 +2700,59 @@ def prepare_input_adaptation(
                         ]
                         if details:
                             record["details"] = details
+                    req_blocked = _check_subset_requirements(
+                        mapping, records=combined_records
+                    )
+                    if req_blocked is not None:
+                        return req_blocked
                     qc_result = _finalize_adapted_qc(
-                        contract, mapping, llm_records, qc_params, expression_scale
+                        contract, mapping, combined_records, qc_params, expression_scale
                     )
                     if qc_result.get("blocked"):
+                        if selection:
+                            qc_result["question"] = _selection_notice(
+                                qc_result.get("question")
+                                or "执行前科学 QC 阻断。"
+                            )
+                            qc_result["selection"] = selection_info or selection
                         return qc_result
-                    return {
+                    result = {
                         "status": "adapted",
                         "report": original_report,
                         "recheck": recheck,
-                        "records": llm_records,
+                        "records": combined_records,
                         "paths": {
-                            record["input"]: record["output"] for record in llm_records
+                            record["input"]: record["output"]
+                            for record in combined_records
                         },
                         "question": None,
                         "llm_planned": True,
                         **{k: v for k, v in qc_result.items() if k in ("pre_qc", "pre_qc_error")},
                     }
+                    if selection_info is not None:
+                        result["selection"] = selection_info
+                    return result
             except (AdapterError, OSError, ValueError):
                 pass
         return {
             "status": "blocked",
             "report": original_report,
-            "records": [],
+            "records": list(selection_records),
             "paths": {},
-            "question": original_question,
+            "question": (
+                _selection_notice(original_question)
+                if selection and original_question
+                else original_question
+            ),
+            "advice": original_report.get("advice") or [],
+            **({"selection": selection_info or selection} if selection else {}),
         }
     plans = {
         key: item.get("plan") or []
         for key, item in report["inputs"].items()
     }
     try:
-        records = execute_adaptation(plans, inputs, out_dir)
+        records = execute_adaptation(plans, working_inputs, out_dir)
     except (AdapterError, OSError, ValueError) as exc:
         return {
             "status": "blocked",
@@ -2418,8 +2770,9 @@ def prepare_input_adaptation(
         ]
         if details:
             record["details"] = details
-    mapping = {str(key): str(value) for key, value in inputs.items()}
-    for record in records:
+    combined_records = list(selection_records) + list(records)
+    mapping = {str(key): str(value) for key, value in working_inputs.items()}
+    for record in combined_records:
         mapping[record["input"]] = record["output"]
     recheck = profile_contract_inputs(contract, mapping)
     if recheck["status"] != "ok":
@@ -2429,27 +2782,38 @@ def prepare_input_adaptation(
         return {
             "status": "blocked",
             "report": recheck,
-            "records": records,
+            "records": combined_records,
             "paths": {},
             "question": question,
         }
+    req_blocked = _check_subset_requirements(mapping, records=combined_records)
+    if req_blocked is not None:
+        return req_blocked
     qc_result = _finalize_adapted_qc(
-        contract, mapping, records, qc_params, expression_scale
+        contract, mapping, combined_records, qc_params, expression_scale
     )
     if qc_result.get("blocked"):
+        if selection:
+            qc_result["question"] = _selection_notice(
+                qc_result.get("question") or "执行前科学 QC 阻断。"
+            )
+            qc_result["selection"] = selection_info or selection
         return qc_result
-    return {
+    result = {
         "status": "adapted",
         "report": report,
         "recheck": recheck,
-        "records": records,
+        "records": combined_records,
         "paths": {
             record["input"]: record["output"]
-            for record in records
+            for record in combined_records
         },
         "question": None,
         **{k: v for k, v in qc_result.items() if k in ("pre_qc", "pre_qc_error")},
     }
+    if selection_info is not None:
+        result["selection"] = selection_info
+    return result
 
 
 def _finalize_adapted_qc(

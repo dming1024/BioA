@@ -32,7 +32,7 @@ inputs:
     de_result:
       type: file
       format: profile:de_result_table
-      description: "DE result table with columns gene, logFC, pvalue, padj (e.g. differential_expression artifact de_result)."
+      description: "DE result table with columns gene, genesymbol, entrezid, logFC, pvalue, padj (e.g. differential_expression artifact de_result). Enrichment always uses the standard genesymbol column when present; legacy tables without genesymbol fall back to gene."
     gene_sets:
       type: file
       format: profile:gmt
@@ -162,6 +162,7 @@ preconditions:
   min_rows: 2
 scientific_constraints:
   - "Gene sets with zero overlap with the tested gene list must be reported as zero-overlap mismatches, not enriched results."
+  - "Gene names in enrichment must come from the standard genesymbol column whenever the DE result provides it (never the raw gene/rowname column); only legacy DE tables without genesymbol may fall back to gene."
 ---
 
 # enrichment_analysis

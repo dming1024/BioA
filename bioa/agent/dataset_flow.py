@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from bioa.data.dataset_spec import DatasetFile, DatasetSpec, FieldStatus
+from bioa.data.group_table import detect_sample_group_columns
 from bioa.data.interview import ClarificationQuestion, DataInterviewer
 from bioa.data.profiler import DataProfiler
 from bioa.data.table_io import TableIOError, read_any_table
@@ -158,16 +159,19 @@ def parse_group_table(path: str | Path) -> dict[str, Any] | None:
     except (TableIOError, OSError):
         return None
     norm_map = {_norm(h): h for h in header}
-    sample_col = None
-    for h in header:
-        if _norm(h) in {_norm(a) for a in _SAMPLE_ALIASES}:
-            sample_col = h
-            break
-    group_col = None
-    for h in header:
-        if _norm(h) in {_norm(a) for a in _GROUP_ALIASES}:
-            group_col = h
-            break
+    sample_col, group_col = detect_sample_group_columns(header, rows)
+    if sample_col is None or group_col is None:
+        # Legacy alias-only fallback for unusual tables (kept for compatibility).
+        if sample_col is None:
+            for h in header:
+                if _norm(h) in {_norm(a) for a in _SAMPLE_ALIASES}:
+                    sample_col = h
+                    break
+        if group_col is None:
+            for h in header:
+                if _norm(h) in {_norm(a) for a in _GROUP_ALIASES}:
+                    group_col = h
+                    break
     if sample_col is None or group_col is None:
         return None
     si, gi = header.index(sample_col), header.index(group_col)

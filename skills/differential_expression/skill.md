@@ -5,7 +5,9 @@ language: r
 description: >-
   Bulk RNA-seq differential expression (edgeR QL / DESeq2 / limma-voom).
   Core statistics ported from the validated project_v1 template; the executor
-  only supplies thin I/O glue around run_de().
+  only supplies thin I/O glue around run_de(). Outputs include standardized
+  genesymbol and entrezid columns mapped from any input gene identifier
+  (Ensembl, Entrez, RefSeq, UniProt, symbol/alias) via offline org.Hs.eg.db.
 triggers:
   - 差异
   - 火山图
@@ -150,8 +152,8 @@ outputs:
     kind: table
     path: outputs/DE_result.csv
     schema:
-      columns: [gene, logFC, pvalue, padj]
-      types: {gene: string, logFC: number, pvalue: number, padj: number}
+      columns: [gene, genesymbol, entrezid, logFC, pvalue, padj]
+      types: {gene: string, genesymbol: string, entrezid: string, logFC: number, pvalue: number, padj: number}
   - artifact: de_summary
     kind: report
     path: outputs/de_summary.json
@@ -181,8 +183,8 @@ environment:
   auto_create: true
 
 dependencies:
-  r_packages: [edgeR, limma, ggplot2]
-  r_optional: [DESeq2, ggrepel]
+  r_packages: [edgeR, limma, ggplot2, org.Hs.eg.db, AnnotationDbi]
+  r_optional: [DESeq2, ggrepel, jsonlite]
 validation:
   min_filtered_genes: 10
 

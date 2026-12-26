@@ -366,7 +366,7 @@ def memory_snapshot(db: Session, project_id: str) -> dict[str, Any]:
     items = list_project_context(db, project_id)
     data: dict[str, Any] = {}
     for item in items:
-        if item.field_key in ("pending_task_id", "pending_skill"):
+        if item.field_key in ("pending_task_id", "pending_skill", "token_usage"):
             continue
         data[item.field_key] = (item.value_json or {}).get("value")
     return data

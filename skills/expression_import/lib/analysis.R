@@ -835,8 +835,18 @@ run_expression_import <- function(inputs, params, output_dir) {
     sampled <- list()
     sample_ids <- character(0)
     rel_paths <- character(0)
-    for (path in files) {
+    cat(sprintf("[expression_import] 读取 %d 个逐样本表达文件：%s\n",
+                length(files), basename(source_path)), file = stderr())
+    try(flush(stderr()), silent = TRUE)
+    progress_every <- max(1L, min(10L, as.integer(ceiling(length(files) / 20))))
+    for (fi in seq_along(files)) {
+      path <- files[[fi]]
       rel <- substring(path, nchar(source_path) + 2L)
+      if (fi == 1L || fi %% progress_every == 0L || fi == length(files)) {
+        cat(sprintf("[expression_import] 进度 %d/%d: %s\n", fi, length(files), rel),
+            file = stderr())
+        try(flush(stderr()), silent = TRUE)
+      }
       parsed <- tryCatch(
         .rda_import_sample_file(path, params, header_mode),
         error = function(e) e

@@ -16,6 +16,7 @@ bioa.services
 bioa.agent.project_chat  (依赖最多的枢纽)
   -> bioa.agent.{context,extract,interpret,interview,llm,memory,planner,rules,style}
   -> bioa.core.config
+  -> bioa.data.{group_table,preprocessing,profiler,remediation,selection}
   -> bioa.db.models
   -> bioa.execution.{adapters,discovery,env_manager,file_preview,geo_metadata,
                      paths,preflight,r_packages,r_runtime,runner,service,workspace}
@@ -39,8 +40,13 @@ bioa.execution.runner  -> execution.{r_runtime,workspace}, skills.contract
 bioa.execution.replay  -> core.config, db, db.models,
                           execution.{env_manager,r_packages,service,workspace},
                           skills.registry
-bioa.execution.preflight -> execution.adapters, skills.contract
+bioa.execution.preflight -> data.{group_table,preprocessing,remediation,selection}, execution.adapters, skills.contract
 bioa.execution.discovery -> db.models, execution.{adapters,paths,workspace}, skills.contract
+bioa.data.selection -> data.group_table
+bioa.data.preprocessing -> data.{group_table,selection}, execution.adapters
+bioa.data.remediation -> (stdlib only)
+bioa.data.group_table -> execution.adapters
+bioa.ui.render / bioa.core.plan_card -> data.selection
 bioa.execution.env_manager -> core.config, execution.{r_packages,r_runtime}, skills.contract
 bioa.execution.file_preview -> execution.{adapters,paths}
 bioa.execution.geo_metadata -> execution.adapters
@@ -58,7 +64,7 @@ bioa.ui.classic -> services, ui ; bioa.ui.render -> services, bioa
 `core/config.py`, `core/logging.py`, `db/enums.py`, `execution/adapters.py`,
 `execution/paths.py`, `execution/r_packages.py`, `execution/r_runtime.py`,
 `execution/workspace.py`, `skills/contract.py`, `agent/style.py`,
-`ui/clipboard.py`。
+`ui/clipboard.py`, `data/selection.py`（仅依赖标准库与 `data/group_table.py`）。
 
 ## 目标架构中的新增边界
 

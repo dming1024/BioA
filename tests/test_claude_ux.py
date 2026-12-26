@@ -163,12 +163,13 @@ async def test_tui_blank_startup_and_cd_command(tmp_path):
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
         assert app.project["blank"] is True
-        assert app.project["data_root"] is None
+        # Startup working directory defaults to the process CWD.
+        assert app.project["data_root"] == str(Path.cwd().resolve())
         assert app.project["id"] != old.id
         welcome = _plain(app.query_one(WelcomeBanner).content)
         assert "项目" not in welcome and "描述你的分析需求" in welcome
         top = _plain(app.topbar.query_one("#top-project").content)
-        assert "未选择" in top
+        assert "工作目录" in top and str(Path.cwd().resolve()) in top
         assert not list(app.query(UserMessage))
 
         app.composer.focus()
@@ -226,6 +227,9 @@ async def test_tui_shows_dynamic_progress_while_turn_runs(tmp_path, monkeypatch)
         text = _plain(indicator.content)
         assert "扫描工作目录" in text and "理解需求" in text
         await asyncio.wait_for(turn_task, timeout=5)
+        deadline = time.time() + 5
+        while (app.busy or app._thinking is not None) and time.time() < deadline:
+            await pilot.pause(0.05)
         await pilot.pause(0.1)
         assert not app.busy and app._thinking is None
 

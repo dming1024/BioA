@@ -216,13 +216,33 @@ def start_background_turn(
         _JOBS[job_id] = record
 
     def _on_progress(event: dict[str, Any]) -> None:
+        if event.get("type") in ("stream_start", "stream_delta", "stream_end", "usage"):
+            # Token deltas/usage are consumed by send_message directly; keep
+            # the job progress list compact with human-facing stage events.
+            return
         with _LOCK:
             now = time.monotonic()
-            if info.progress:
-                info.progress[-1].setdefault("done_at", now)
             ev = dict(event)
-            ev.setdefault("at", now)
-            info.progress.append(ev)
+            key = ev.get("key")
+            if (
+                key
+                and info.progress
+                and info.progress[-1].get("key") == key
+            ):
+                # In-place update of a live step (e.g. R script heartbeat):
+                # keep the original start timestamp for per-step timing.
+                last = info.progress[-1]
+                last["message"] = ev.get("message", last.get("message"))
+                if "detail" in ev:
+                    last["detail"] = ev.get("detail")
+                if ev.get("stage") is not None:
+                    last["stage"] = ev.get("stage")
+                last["updated_at"] = now
+            else:
+                if info.progress:
+                    info.progress[-1].setdefault("done_at", now)
+                ev.setdefault("at", now)
+                info.progress.append(ev)
             if len(info.progress) > 200:
                 info.progress = info.progress[-200:]
             info.current_stage = str(ev.get("stage") or info.current_stage or "") or None

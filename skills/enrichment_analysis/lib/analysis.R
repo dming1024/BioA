@@ -119,13 +119,38 @@
 
 run_enrichment <- function(inputs, params, output_dir) {
   df <- .rda_read_table(inputs$de_result)
-  cn <- tolower(colnames(df))
-  need <- c("gene", "logfc", "padj")
-  if (!all(need %in% cn)) {
-    stop(sprintf("de_result must have columns gene, logFC, padj; found: %s",
+  cn <- tolower(trimws(colnames(df)))
+  if (!all(c("logfc", "padj") %in% cn)) {
+    stop(sprintf("de_result must have columns logFC and padj; found: %s",
                  paste(colnames(df), collapse = ", ")))
   }
-  gene <- as.character(df[[match("gene", cn)]])
+  # Always use standard gene symbols for enrichment when the column exists;
+  # only fall back to the legacy `gene` column for older DE result tables.
+  symbol_idx <- NA_integer_
+  for (candidate in c("genesymbol", "gene_symbol", "genesymbols", "symbol")) {
+    idx <- match(candidate, cn)
+    if (!is.na(idx)) {
+      symbol_idx <- idx
+      break
+    }
+  }
+  gene_idx <- match("gene", cn)
+  if (!is.na(symbol_idx)) {
+    gene <- as.character(df[[symbol_idx]])
+    gene_column <- colnames(df)[symbol_idx]
+    gene_source <- "genesymbol"
+  } else if (!is.na(gene_idx)) {
+    gene <- as.character(df[[gene_idx]])
+    gene_column <- colnames(df)[gene_idx]
+    gene_source <- "gene"
+  } else {
+    stop(sprintf(
+      "de_result must contain a genesymbol column (or legacy gene column); found: %s",
+      paste(colnames(df), collapse = ", ")
+    ))
+  }
+  gene <- trimws(gene)
+  gene[is.na(gene)] <- ""
   logfc <- suppressWarnings(as.numeric(df[[match("logfc", cn)]]))
   padj <- suppressWarnings(as.numeric(df[[match("padj", cn)]]))
 
@@ -137,6 +162,12 @@ run_enrichment <- function(inputs, params, output_dir) {
   max_size <- as.integer(params$max_gene_set_size)[1]
 
   background <- unique(gene[!is.na(gene) & nzchar(gene)])
+  if (!length(background)) {
+    stop(sprintf(
+      "de_result column %s contains no valid gene symbols for enrichment",
+      gene_column
+    ))
+  }
   sig <- !is.na(padj) & padj < padj_cut & !is.na(logfc) & abs(logfc) > lfc_cut
   if (direction == "up") sig <- sig & logfc > 0
   if (direction == "down") sig <- sig & logfc < 0
@@ -245,6 +276,8 @@ run_enrichment <- function(inputs, params, output_dir) {
   }
   summary_obj <- list(
     direction = direction,
+    gene_id_column = gene_column,
+    gene_id_source = gene_source,
     n_selected_genes = n,
     n_selected_up = as.integer(n_sel_up),
     n_selected_down = as.integer(n_sel_down),

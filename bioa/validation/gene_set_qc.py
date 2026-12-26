@@ -13,8 +13,24 @@ import gzip
 from pathlib import Path
 from typing import Any
 
-_DE_GENE_COLS = ("gene", "gene_id", "geneid", "gene_symbol", "symbol", "feature", "id")
-_RANK_GENE_COLS = ("gene_id", "gene", "gene_symbol", "symbol", "feature")
+_DE_GENE_COLS = (
+    "genesymbol",
+    "gene_symbol",
+    "symbol",
+    "gene",
+    "gene_id",
+    "geneid",
+    "feature",
+    "id",
+)
+_RANK_GENE_COLS = (
+    "genesymbol",
+    "gene_symbol",
+    "symbol",
+    "gene_id",
+    "gene",
+    "feature",
+)
 
 
 def _open_text(path: Path):
@@ -49,11 +65,37 @@ def read_genes_from_table(path: str | Path) -> list[str]:
             reader = csv.reader(fh, delimiter=delim)
             header = next(reader, [])
             norm = [str(h).strip().lower() for h in header]
-            col = 0
-            for candidate in (*_DE_GENE_COLS, *_RANK_GENE_COLS):
+            col = None
+            # Ranked-list tables use gene_id as the identifier in the skill
+            # (falling back to gene/gene_symbol); DE tables may carry both a
+            # stable gene id column and a genesymbol annotation column and
+            # enrichment matches the symbol column when present.  Pick the
+            # same column the target skill will rank on so zero-overlap checks
+            # don't compare GMT symbols against the wrong column.
+            is_ranked_table = any(
+                c in norm
+                for c in (
+                    "rank_metric",
+                    "rank_score",
+                    "rankscore",
+                    "rank",
+                    "stat",
+                    "logfc",
+                    "log2foldchange",
+                    "lfc",
+                )
+            )
+            candidates = (
+                ("gene_id", "gene", "gene_symbol", "genesymbol", "symbol", "feature", "id")
+                if is_ranked_table
+                else (*_DE_GENE_COLS, *_RANK_GENE_COLS)
+            )
+            for candidate in candidates:
                 if candidate in norm:
                     col = norm.index(candidate)
                     break
+            if col is None:
+                col = 0
             genes = []
             for row in reader:
                 if not row:

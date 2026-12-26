@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from bioa.core.schemas import AnalysisPlan, AnalysisPlanStep
+from bioa.data.selection import selection_display_parts
 from bioa.skills.contract import SkillContract
 
 _ADAPT_LABELS = {
@@ -75,6 +76,11 @@ def plan_from_proposal(
     for key, value in (proposal.get("defaults") or {}).items():
         params.setdefault(key, value)
     adaptation_parts: list[str] = []
+    selection = proposal.get("sample_selection")
+    if isinstance(selection, dict):
+        parts = selection_display_parts(selection)
+        if parts:
+            adaptation_parts.append("样本筛选：" + "；".join(parts))
     for rec in proposal.get("adaptation") or []:
         source = Path(str(rec.get("source") or "")).name
         ops = rec.get("ops") or []

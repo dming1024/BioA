@@ -230,10 +230,12 @@ def run_skill(
     from bioa.agent.progress import emit_progress
     from bioa.core.cancellation import is_cancelled
 
+    r_progress_key = f"r:{contract.name}"
     emit_progress(
         "r",
         f"R 脚本计算中：{contract.name}",
         detail=f"Rscript · 超时上限 {timeout:.0f}s",
+        key=r_progress_key,
     )
     if is_cancelled():
         _write_log(workspace, contract, "", "cancelled by user", None)
@@ -247,6 +249,11 @@ def run_skill(
     try:
         with stdout_path.open("w", encoding="utf-8", errors="replace") as out_fh, \
                 stderr_path.open("w", encoding="utf-8", errors="replace") as err_fh:
+            import os as _os
+
+            popen_kwargs = (
+                {"start_new_session": True} if _os.name == "posix" else {}
+            )
             proc = subprocess.Popen(
                 [rscript, str(script_path)],
                 cwd=workspace_root,
@@ -256,16 +263,37 @@ def run_skill(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **popen_kwargs,
             )
+            last_heartbeat = time.monotonic()
+            last_tail = ""
             while proc.poll() is None:
                 if is_cancelled():
                     cancelled = True
                     _terminate_process(proc)
                     break
-                if time.monotonic() - started > timeout:
+                now = time.monotonic()
+                if now - started > timeout:
                     timed_out = True
                     _terminate_process(proc)
                     break
+                # Stream a lightweight heartbeat + latest script output line so
+                # the TUI shows live script execution progress instead of a
+                # frozen spinner during long R runs.
+                if now - last_heartbeat >= 0.5:
+                    elapsed = now - started
+                    tail = _tail_output_line(stdout_path) or _tail_output_line(stderr_path)
+                    detail = f"已运行 {elapsed:.0f}s"
+                    if tail:
+                        last_tail = tail[-120:]
+                        detail += f" · {last_tail}"
+                    emit_progress(
+                        "r",
+                        f"R 脚本计算中：{contract.name}",
+                        detail=detail,
+                        key=r_progress_key,
+                    )
+                    last_heartbeat = now
                 time.sleep(0.1)
         try:
             stdout = stdout_path.read_text(encoding="utf-8", errors="replace")
@@ -331,7 +359,54 @@ def run_skill(
     )
 
 
+def _tail_output_line(path: Path) -> str:
+    """Return the last non-empty line written to a growing log file."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            offset = max(0, size - 2048)
+            fh.seek(offset)
+            data = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    for line in reversed(data.splitlines()):
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned
+    return ""
+
+
 def _terminate_process(proc: subprocess.Popen) -> None:
+    import os
+    import signal
+
+    if os.name == "posix":
+        # The R script runs in its own session/process group (see Popen);
+        # signalling the whole group also stops forked parallel workers.
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                return
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        return
     try:
         proc.terminate()
     except OSError:

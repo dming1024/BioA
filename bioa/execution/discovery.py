@@ -35,7 +35,22 @@ _GROUP_LIKE_COLUMNS = (
 )
 _GENE_ID_COLUMNS = (
     "gene", "genes", "gene_id", "geneid", "feature", "feature_id", "id", "symbol",
+    "gene_symbol", "id_ref", "ensembl", "ensembl_gene_id", "ensembl_id", "probe_id",
     "基因", "基因id", "基因名", "基因编号",
+)
+# Columns that identify differential-expression / transformed result tables.
+# Such tables must never be auto-matched as raw counts inputs just because
+# their first column is a gene identifier.
+_DE_RESULT_COLUMNS = {
+    "logfc", "log2foldchange", "log2_fold_change", "log2_foldchange",
+    "pvalue", "p_value", "padj", "p_adj", "fdr", "qvalue", "q_value",
+    "statistic", "stat", "wald_stat", "waldstat",
+}
+_NON_COUNT_OUTPUT_COLUMNS = {"converted_id", "mapping_status", "direction"}
+_DERIVED_INPUT_TOKENS = (
+    "converted", "de_result", "top_genes", "volcano", "gsea", "fgsea",
+    "sex_by_group", "qc_metrics", "characteristics_fields", "normalized",
+    "vst_", "filtered", "batch_corrected", "logcpm",
 )
 
 
@@ -50,6 +65,10 @@ def _schema_role(columns: list[str]) -> str | None:
     ):
         return "group"
     if len(cols) >= 3 and cols[0] in _GENE_ID_COLUMNS:
+        if any(c in _DE_RESULT_COLUMNS for c in cols[1:]):
+            return "de_result"
+        if any(c in _NON_COUNT_OUTPUT_COLUMNS for c in cols[1:]):
+            return None
         return "counts"
     return None
 
@@ -160,58 +179,82 @@ def scan_project_files(
     if not root.is_dir() or not path_is_allowed(root, allowed_roots):
         return []
 
-    results: list[dict[str, Any]] = []
-    stack: list[tuple[Path, int]] = [(root, 0)]
-    while stack and len(results) < _MAX_FILES:
-        directory, depth = stack.pop()
-        try:
-            children = sorted(directory.iterdir(), key=lambda p: p.name)
-        except OSError:
-            continue
-        for child in children:
-            if len(results) >= _MAX_FILES:
-                break
-            if child.name.startswith("."):
+    def _scan(*, include_results: bool) -> list[dict[str, Any]]:
+        found: list[dict[str, Any]] = []
+        stack: list[tuple[Path, int]] = [(root, 0)]
+        while stack and len(found) < _MAX_FILES:
+            directory, depth = stack.pop()
+            try:
+                children = sorted(directory.iterdir(), key=lambda p: p.name)
+            except OSError:
                 continue
-            if child.is_dir():
-                if (
-                    child.name.lower() == "bioa_results"
-                    or (child / RESULTS_MARKER).exists()
-                ):
-                    # Never treat BioA-generated results as input data.
+            for child in children:
+                if len(found) >= _MAX_FILES:
+                    break
+                if child.name.startswith("."):
                     continue
-                if depth < _MAX_DEPTH:
-                    stack.append((child, depth + 1))
-                continue
-            if not child.is_file():
-                continue
-            suffix = _effective_suffix(child.name)
-            allowed = (
-                _TABULAR_SUFFIXES
-                | _COMPRESSED_TABULAR_SUFFIXES
-                | {".gmt", ".rds", ".h5ad", ".xlsx"}
-            )
-            if suffix not in allowed:
-                continue
-            rel = child.relative_to(root).as_posix()
-            header = (
-                _read_header(child)
-                if suffix in _TABULAR_SUFFIXES | _COMPRESSED_TABULAR_SUFFIXES
-                else []
-            )
-            results.append(
-                {
-                    "path": str(child.resolve()),
-                    "rel_path": rel,
-                    "name": child.name,
-                    "suffix": suffix,
-                    "size_bytes": child.stat().st_size,
-                    "role": _guess_role(child.name, suffix, header),
-                    "columns": header,
-                    "file_format": suffix.lstrip("."),
-                }
-            )
-    return results
+                try:
+                    is_dir = child.is_dir()
+                except OSError:
+                    continue
+                if is_dir:
+                    try:
+                        has_marker = (child / RESULTS_MARKER).exists()
+                    except OSError:
+                        has_marker = False
+                    is_results = child.name.lower() == "bioa_results" or has_marker
+                    if is_results and not include_results:
+                        # Prefer raw inputs; BioA outputs are only used as a
+                        # fallback when the folder contains nothing else.
+                        continue
+                    if depth < _MAX_DEPTH:
+                        stack.append((child, depth + 1))
+                    continue
+                try:
+                    is_file = child.is_file()
+                except OSError:
+                    continue
+                if not is_file:
+                    continue
+                suffix = _effective_suffix(child.name)
+                allowed = (
+                    _TABULAR_SUFFIXES
+                    | _COMPRESSED_TABULAR_SUFFIXES
+                    | {".gmt", ".rds", ".h5ad", ".xlsx"}
+                )
+                if suffix not in allowed:
+                    continue
+                try:
+                    rel = child.relative_to(root).as_posix()
+                    size_bytes = child.stat().st_size
+                except OSError:
+                    continue
+                header = (
+                    _read_header(child)
+                    if suffix in _TABULAR_SUFFIXES | _COMPRESSED_TABULAR_SUFFIXES
+                    else []
+                )
+                found.append(
+                    {
+                        "path": str(child.resolve()),
+                        "rel_path": rel,
+                        "name": child.name,
+                        "suffix": suffix,
+                        "size_bytes": size_bytes,
+                        "role": _guess_role(child.name, suffix, header),
+                        "columns": header,
+                        "file_format": suffix.lstrip("."),
+                    }
+                )
+        return found
+
+    files = _scan(include_results=False)
+    if files:
+        return files
+    # A folder that only holds an existing BioA_results tree (e.g. the user
+    # says "文件就在当前文件夹下" with results in ./BioA_results) should still
+    # expose those files so they can be inspected or used for follow-up work.
+    return _scan(include_results=True)
 
 
 def discover_project_files(
@@ -306,6 +349,13 @@ def match_inputs_from_files(
                     score += max(1, 2 - min(idx, 1))
             if input_key == "group" and name.endswith((".gmt",)):
                 score -= 10
+            if input_key in ("counts", "group") and any(
+                tok in name or tok in rel for tok in _DERIVED_INPUT_TOKENS
+            ):
+                # Derived/result tables (converted IDs, normalized matrices,
+                # QC summaries, ...) are poor default inputs for a fresh
+                # analysis when raw inputs may also exist.
+                score -= 8
             if input_key == "gene_sets" and item["suffix"] == ".gmt":
                 score += 6
             if input_key == "counts" and item["columns"] and len(item["columns"]) >= 2:

@@ -125,7 +125,73 @@ out = adapter.materialize(transformed, out_dir)      # CSV + *.adaptation.json
 3. `answer(question_id, value)` 写回 DatasetSpec 并返回后续提示；
 4. 已确认字段不会重复询问。
 
-## 7. 验收对应
+## 7. 数据子集选择（Sample Selection）
+
+用户驱动的最小分析集合通过统一的 `bioa.sample_selection/v1` 对象表达：
+
+```json
+{
+  "schema": "bioa.sample_selection/v1",
+  "keep_groups": ["Cancer", "Benign"],
+  "excluded_groups": ["Surveillance"],
+  "keep_samples": ["ST-1", "ST-2"],
+  "excluded_samples": ["ST-15"],
+  "explicit_sample_filter": true,
+  "source_text": "只保留 Cancer 和 Benign 组并排除 ST-15"
+}
+```
+
+- 解析入口：`bioa/data/selection.py::build_sample_selection`
+  （分组解析由 `bioa/data/group_table.py::parse_group_selection_text` 提供；
+  样本 ID 列表、区间、排除与中英文表达由 `parse_sample_selection_text` 解析）。
+  支持“只分析其中两个分组”等未指明具体分组时的澄清追问
+  （`group_subset_clarification` 列出可选分组）。
+- 角色识别/应用入口：`bioa/data/preprocessing.py`（`inspect_input_roles` /
+  `build_selection_scope` / `apply_sample_selection`），由
+  `bioa/execution/preflight.py::prepare_input_adaptation(sample_selection=...)` 调用。
+  在格式 profile 适配和 QC 之前完成筛选，复用 `adapters.py` 的固定 op 目录，
+  输出到 `normalized/<skill>/<task_id>/selection/`；若输入格式尚不规范（例如宽表分组矩阵），
+  先执行确定性格式规范化再筛选。
+- 跨技能覆盖：不再局限于 `counts_matrix + sample_group_table`；
+  `expression_matrix`、通用数值表达矩阵（如 WGCNA/drug-response 的 `expression`）、
+  通用元数据/traits/batch 表（如 `batch_correction` 的 `metadata`）以及 sample-level
+  临床/样本表都会按 sample 列同步过滤行或按样本列过滤矩阵，保持其他注释/协变量列不变。
+- 约束：
+  - 分组表存在 `sample`/`group`（或可识别分组列）时按分组和样本同时过滤行；
+    表达矩阵按选中样本过滤样本列（转置矩阵过滤行）；非样本注释列保留；
+  - 无分组表的 counts-only 技能支持显式样本 ID 筛选；若请求按分组筛选但不存在
+    可识别分组表，则阻断并给出“提供 sample,group 分组表 / 改用样本 ID”等处理建议；
+  - 空白分组/样本行等数据质量缺陷不会被筛选掩盖，直接阻断并要求修复；
+  - 原始文件只读，筛选记录写入 adaptation record、`Artifact.meta_json.selection`
+    与 `ProvenanceRecord`；
+  - 选择结果与实际样本/分组核对，不存在的分组/样本报错；
+  - “使用全部样本/取消筛选”会恢复原始输入路径。
+
+## 8. 预处理与不可修复问题的处理建议（Preprocessing & Remediation）
+
+预处理是 BioA 自身的确定性系统能力（不是分析技能，也不由 LLM 生成代码），
+与认证分析技能严格分层：
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| 格式适配 | `bioa/execution/adapters.py`、`preflight.py` | CSV/TSV/TXT(.gz)/XLSX 读取与 XLSX→UTF-8 CSV 转换；转置、注释列剔除、列名/别名规范化、宽表分组展开、空基因 ID 丢弃、样本名对齐；`.xls` 明确阻断并建议另存为 `.xlsx`/CSV |
+| 通用子集预处理 | `bioa/data/preprocessing.py` | 识别矩阵/分组表/样本表/目录角色；对**所有相关输入**同步应用样本/分组筛选；格式不规范时先规范化再筛选 |
+| 处理建议 | `bioa/data/remediation.py` | 对无法安全自动修复的阻断问题按 issue code 生成具体步骤/示例/可选策略（缺失值不静默填补、重复基因需 annotation+policy、样本 ID 对齐、系列矩阵先拆分等） |
+| 编排与审计 | `bioa/agent/project_chat.py`、`preflight.py`、`execution/adapters.py` | 预处理副本写入 `normalized/`；筛选/适配写入 proposal、Artifact.meta_json、ProvenanceRecord；随后自动构建/调用对应认证技能方案（执行仍按审批流确认） |
+
+- 不可安全自动修复的数据质量问题（缺失表达值、重复基因/样本、样本 ID 不一致、
+  ranked list 方向冲突等）不会为了“跑通”而静默删改；`remediation_advice()` 会给出
+  可执行修正建议，并在阻断消息中显示“处理建议”。
+- 原始文件永不修改；所有适配/筛选输出为新的规范化 CSV 副本并记录源/目标 SHA-256 与 ops。
+- XLSX 只读取第一个工作表；多工作表请先分别导出为 CSV/XLSX。
+- **系统不变量（详见 `docs/ARCHITECTURE.md` §0）**：任何具备样本/分组维度的技能输入都
+  支持用户选择部分数据；有效子集直接进入认证技能方案，仅在所选子集无法满足技能
+  `preconditions`/QC（如 `min_samples`/`min_rows`/`min_genes`/`min_events`、组内重复
+  不足、设计不可识别等）时阻断并给出“当前筛选 + 未满足项 + 放宽建议”的提醒，不会
+  静默回退全量数据或静默修改数据语义。`subset_requirement_blockers` 与
+  `format_subset_requirement_message` 实现该门禁，preflight 的 proposal 前路径统一调用。
+
+## 9. 验收对应
 
 - CSV/TSV/XLSX 同一数据 → 相同标准输入（`test_data_layer.py::test_adapter_csv_tsv_xlsx_materialize_same_standard_input`）。
 - 不同表头映射（`test_adapter_table_profile_renames_alias_columns`）。
@@ -133,3 +199,7 @@ out = adapter.materialize(transformed, out_dir)      # CSV + *.adaptation.json
 - 不擅自改变尺度或分组（`test_adapter_never_changes_expression_scale_and_requires_confirmation`）。
 - 原始文件保持只读（哈希对比测试）。
 - 每个标准 Profile 有 Schema 与测试（`test_profiler_*`）。
+- 预处理工程回归：`tests/test_preprocessing_engineering.py`
+  （XLSX 转换+子集、`.xls` 建议、宽表分组先规范化后筛选、通用 metadata/表达矩阵/traits
+  跨技能子集、缺分组表阻断+建议、缺失值/重复基因处理建议、单分组/未指明分组解析与追问、
+  对话中按子集预处理后自动生成认证技能方案、提案展示）。

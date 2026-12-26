@@ -4,11 +4,19 @@ Screen {
     layers: base overlay;
 }
 
+/* Inline mode (default, Claude-style): stay embedded in the shell terminal
+   without the alternate screen, fill the terminal height, and keep the final
+   transcript in the terminal scrollback after exiting. */
+Screen:inline {
+    height: 100%;
+    border: none;
+}
+
 TopBar {
     height: 1;
-    background: #1c1b1a;
+    background: #141413;
     color: #e8e6e3;
-    padding: 0 1;
+    padding: 0 2;
 }
 
 #top-brand {
@@ -41,6 +49,8 @@ Sidebar {
     border-right: solid #2f2d2b;
     padding: 1 1 0 1;
     scrollbar-size-vertical: 1;
+    scrollbar-background: #181716;
+    scrollbar-color: #3a3937;
 }
 
 #sidebar-content {
@@ -52,8 +62,16 @@ Conversation {
     width: 1fr;
     height: 1fr;
     background: #141413;
-    padding: 1 2 1 2;
-    scrollbar-size-vertical: 1;
+    padding: 1 1 1 2;
+    /* Overlay-style scrollbar hugging the terminal right edge: invisible
+       track so only the thumb reads, like a terminal's own scrollbar. */
+    scrollbar-size-vertical: 2;
+    scrollbar-background: #141413;
+    scrollbar-background-hover: #141413;
+    scrollbar-background-active: #141413;
+    scrollbar-color: #3a3937;
+    scrollbar-color-hover: #d97757;
+    scrollbar-color-active: #f0b49e;
 }
 
 Conversation > * {
@@ -68,8 +86,8 @@ WelcomeBanner {
 .msg-user {
     height: auto;
     margin: 1 0 1 0;
-    padding: 1 2;
-    background: #232120;
+    padding: 0 2;
+    background: #1f1d1b;
     border-left: thick #d97757;
     color: #e8e6e3;
 }
@@ -90,6 +108,12 @@ AssistantMessage {
     margin: 0 0 0 1;
     padding: 0;
     background: transparent;
+}
+
+.assistant-stream {
+    height: auto;
+    margin: 0 0 1 0;
+    padding: 0 1;
 }
 
 Markdown {
@@ -123,10 +147,25 @@ Markdown P {
     color: #8f8d88;
 }
 
+.terminal-image {
+    height: auto;
+    margin: 1 0 0 1;
+    padding: 0;
+}
+
 .ThinkingIndicator {
     height: auto;
     min-height: 1;
     margin: 0 0 0 1;
+}
+
+.subagent-card {
+    height: auto;
+    margin: 1 0 1 0;
+    padding: 1 2;
+    border-left: thick #7aa2f7;
+    background: #171a20;
+    color: #e8e6e3;
 }
 
 .proposal-card {
@@ -211,7 +250,7 @@ InputArea {
 
 Composer {
     height: 3;
-    border: round #3f3d3a;
+    border: round #2f2d2b;
     background: #1c1b1a;
     color: #e8e6e3;
     padding: 0 1;

@@ -182,6 +182,227 @@
 }
 
 # --------------------------------------------------------------------------
+# Gene identifier normalization (SYMBOL + ENTREZID via org.Hs.eg.db)
+# --------------------------------------------------------------------------
+
+.rda_map_gene_ids <- function(genes) {
+  raw <- as.character(genes)
+  raw_trim <- trimws(raw)
+  raw_trim[is.na(raw_trim)] <- ""
+  clean <- raw_trim
+  # Normalize Ensembl / RefSeq version suffixes for annotation lookup while
+  # keeping the original identifier in the `gene` column.
+  ens_mask <- grepl("^ENS[A-Za-z]*G[0-9]+(\\.[0-9]+)?$", clean, ignore.case = TRUE)
+  clean[ens_mask] <- toupper(sub("\\.[0-9]+$", "", clean[ens_mask]))
+  ref_mask <- !ens_mask & grepl(
+    "^(NM_|NR_|XM_|XR_|NP_|XP_|YP_|AC_|NC_|NG_)", clean, ignore.case = TRUE
+  )
+  clean[ref_mask] <- sub("\\.[0-9]+$", "", clean[ref_mask])
+
+  unique_ids <- unique(clean[nzchar(clean)])
+  n_ids <- length(unique_ids)
+  sym_map <- stats::setNames(rep(NA_character_, n_ids), unique_ids)
+  ent_map <- stats::setNames(rep(NA_character_, n_ids), unique_ids)
+  type_map <- stats::setNames(rep("unmapped", n_ids), unique_ids)
+  warnings <- character(0)
+
+  have_annotation <- requireNamespace("org.Hs.eg.db", quietly = TRUE) &&
+    requireNamespace("AnnotationDbi", quietly = TRUE)
+  if (have_annotation && n_ids > 0L) {
+    db <- org.Hs.eg.db::org.Hs.eg.db
+    key_cache <- new.env(parent = emptyenv())
+    get_keys <- function(kt) {
+      if (!is.null(key_cache[[kt]])) return(key_cache[[kt]])
+      vals <- tryCatch(
+        as.character(AnnotationDbi::keys(db, keytype = kt)),
+        error = function(e) character(0)
+      )
+      assign(kt, vals, envir = key_cache)
+      vals
+    }
+    safe_map <- function(ids, from_kt, to_col) {
+      ids <- unique(ids[!is.na(ids) & nzchar(ids)])
+      out <- stats::setNames(rep(NA_character_, length(ids)), ids)
+      if (!length(ids)) return(out)
+      valid <- get_keys(from_kt)
+      hit <- ids[ids %in% valid]
+      if (!length(hit)) return(out)
+      vals <- tryCatch(
+        suppressMessages(suppressWarnings(
+          AnnotationDbi::mapIds(
+            db, keys = hit, column = to_col, keytype = from_kt,
+            multiVals = "first"
+          )
+        )),
+        error = function(e) NULL
+      )
+      if (!is.null(vals)) out[names(vals)] <- as.character(vals)
+      out
+    }
+    # Case-insensitive retry (many tables contain lower-case symbols/aliases).
+    map_case <- function(ids, from_kt) {
+      sym <- safe_map(ids, from_kt, "SYMBOL")
+      ent <- safe_map(ids, from_kt, "ENTREZID")
+      miss <- ids[is.na(sym[ids]) | is.na(ent[ids])]
+      if (length(miss)) {
+        upper <- toupper(miss)
+        valid <- get_keys(from_kt)
+        hit <- miss[upper %in% valid]
+        if (length(hit)) {
+          ukeys <- unique(toupper(hit))
+          sym2 <- safe_map(ukeys, from_kt, "SYMBOL")
+          ent2 <- safe_map(ukeys, from_kt, "ENTREZID")
+          for (orig in hit) {
+            u <- toupper(orig)
+            if (is.na(sym[orig]) && !is.na(sym2[u])) sym[orig] <- sym2[u]
+            if (is.na(ent[orig]) && !is.na(ent2[u])) ent[orig] <- ent2[u]
+          }
+        }
+      }
+      list(symbol = sym, entrez = ent)
+    }
+
+    remaining <- unique_ids
+    ens_ids <- remaining[grepl("^ENS[A-Z]*G[0-9]+$", toupper(remaining))]
+    if (length(ens_ids)) {
+      type_map[ens_ids] <- "ensembl"
+      m <- map_case(ens_ids, "ENSEMBL")
+      sym_map[ens_ids] <- m$symbol[ens_ids]
+      ent_map[ens_ids] <- m$entrez[ens_ids]
+    }
+    remaining <- setdiff(remaining, ens_ids)
+
+    ref_ids <- remaining[grepl(
+      "^(NM_|NR_|XM_|XR_|NP_|XP_|YP_|AC_|NC_|NG_)", toupper(remaining)
+    )]
+    if (length(ref_ids)) {
+      type_map[ref_ids] <- "refseq"
+      m <- map_case(ref_ids, "REFSEQ")
+      sym_map[ref_ids] <- m$symbol[ref_ids]
+      ent_map[ref_ids] <- m$entrez[ref_ids]
+    }
+    remaining <- setdiff(remaining, ref_ids)
+
+    num_ids <- remaining[grepl("^[0-9]+(\\.0+)?$", remaining)]
+    if (length(num_ids)) {
+      type_map[num_ids] <- "entrez"
+      num_keys <- sub("\\.0+$", "", num_ids)
+      # Use the normalized key for lookups; report original input key in map.
+      sym_v <- safe_map(num_keys, "ENTREZID", "SYMBOL")
+      ent_v <- safe_map(num_keys, "ENTREZID", "ENTREZID")
+      sym_map[num_ids] <- unname(sym_v[num_keys])
+      ent_map[num_ids] <- unname(ent_v[num_keys])
+    }
+    remaining <- setdiff(remaining, num_ids)
+
+    # Remaining identifiers are treated as gene symbols, then aliases, then
+    # UniProt accessions (covers mixed tables and legacy symbol annotations).
+    if (length(remaining)) {
+      type_map[remaining] <- "symbol"
+      m_sym <- map_case(remaining, "SYMBOL")
+      m_alias <- map_case(remaining, "ALIAS")
+      for (id in remaining) {
+        s <- m_sym$symbol[[id]]
+        if (is.na(s) || !nzchar(s)) s <- m_alias$symbol[[id]]
+        e <- m_sym$entrez[[id]]
+        if (is.na(e) || !nzchar(e)) e <- m_alias$entrez[[id]]
+        if (!is.na(s) && nzchar(s)) sym_map[[id]] <- s
+        if (!is.na(e) && nzchar(e)) ent_map[[id]] <- e
+      }
+      still_missing <- remaining[
+        (is.na(sym_map[remaining]) | !nzchar(sym_map[remaining])) &
+        (is.na(ent_map[remaining]) | !nzchar(ent_map[remaining]))
+      ]
+      # UniProt IDs have a distinctive shape.
+      if (length(still_missing)) {
+        up_ids <- still_missing[grepl(
+          "^([OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9]([A-Z][A-Z0-9]{2}[0-9]){1,2})$",
+          still_missing
+        )]
+        if (length(up_ids)) {
+          m_up <- map_case(up_ids, "UNIPROT")
+          for (id in up_ids) {
+            s <- m_up$symbol[[id]]
+            e <- m_up$entrez[[id]]
+            if (!is.na(s) && nzchar(s)) {
+              sym_map[[id]] <- s
+              type_map[[id]] <- "uniprot"
+            }
+            if (!is.na(e) && nzchar(e)) ent_map[[id]] <- e
+          }
+        }
+      }
+    }
+
+    # Cross-fill: symbol -> Entrez and Entrez -> symbol.
+    need_sym <- unique_ids[
+      (is.na(sym_map[unique_ids]) | !nzchar(sym_map[unique_ids])) &
+      !is.na(ent_map[unique_ids]) & nzchar(ent_map[unique_ids])
+    ]
+    if (length(need_sym)) {
+      lu <- safe_map(unique(unname(ent_map[need_sym])), "ENTREZID", "SYMBOL")
+      sym_map[need_sym] <- unname(lu[unname(ent_map[need_sym])])
+    }
+    need_ent <- unique_ids[
+      !is.na(sym_map[unique_ids]) & nzchar(sym_map[unique_ids]) &
+      (is.na(ent_map[unique_ids]) | !nzchar(ent_map[unique_ids]))
+    ]
+    if (length(need_ent)) {
+      lu <- safe_map(unique(unname(sym_map[need_ent])), "SYMBOL", "ENTREZID")
+      ent_map[need_ent] <- unname(lu[unname(sym_map[need_ent])])
+    }
+  } else if (!have_annotation && n_ids > 0L) {
+    warnings <- c(warnings, paste0(
+      "org.Hs.eg.db/AnnotationDbi unavailable; genesymbol falls back to the ",
+      "original gene IDs and entrezid is left empty"
+    ))
+  }
+
+  sym_row <- unname(sym_map[clean])
+  ent_row <- unname(ent_map[clean])
+  sym_row[is.na(sym_row)] <- ""
+  ent_row[is.na(ent_row)] <- ""
+  mapped_symbol <- nzchar(raw_trim) & nzchar(sym_row)
+  mapped_entrez <- nzchar(raw_trim) & nzchar(ent_row)
+  # Keep a stable non-empty symbol column for downstream tools/tests when an
+  # identifier has no human annotation (e.g. demo/probe IDs): fall back to the
+  # original trimmed identifier.
+  sym_row[!mapped_symbol] <- raw_trim[!mapped_symbol]
+  type_row <- unname(type_map[clean])
+  type_row[is.na(type_row) | !nzchar(raw_trim)] <- "unmapped"
+  n_nonempty <- sum(nzchar(raw_trim))
+  if (have_annotation && n_nonempty > 0L && sum(mapped_symbol) / n_nonempty < 0.5) {
+    warnings <- c(warnings, sprintf(
+      "low gene ID mapping fraction (%.1f%% symbol, %.1f%% EntrezID); check species (human org.Hs.eg.db) or identifier type",
+      100 * sum(mapped_symbol) / n_nonempty,
+      100 * sum(mapped_entrez) / n_nonempty
+    ))
+  }
+  out_df <- data.frame(
+    gene = raw,
+    genesymbol = sym_row,
+    entrezid = ent_row,
+    source_type = type_row,
+    symbol_mapped = mapped_symbol,
+    entrez_mapped = mapped_entrez,
+    stringsAsFactors = FALSE
+  )
+  type_counts <- as.list(base::table(type_row[nzchar(raw_trim)]))
+  list(
+    table = out_df,
+    warnings = warnings,
+    n_genes = length(raw),
+    n_nonempty = n_nonempty,
+    n_symbol_mapped = sum(mapped_symbol),
+    n_entrez_mapped = sum(mapped_entrez),
+    symbol_mapped_fraction = if (n_nonempty > 0L) round(sum(mapped_symbol) / n_nonempty, 4) else 0,
+    entrez_mapped_fraction = if (n_nonempty > 0L) round(sum(mapped_entrez) / n_nonempty, 4) else 0,
+    source_types = type_counts,
+    unmapped_examples = as.list(utils::head(unique(raw_trim[nzchar(raw_trim) & !mapped_symbol]), 10L))
+  )
+}
+
+# --------------------------------------------------------------------------
 # Core entry point
 # --------------------------------------------------------------------------
 
@@ -412,7 +633,12 @@
   sig <- !is.na(res_df$padj) & res_df$padj < padj_cut & abs(res_df$logFC) > lfc_cut
   n_up <- sum(sig & res_df$logFC > 0, na.rm = TRUE)
   n_down <- sum(sig & res_df$logFC < 0, na.rm = TRUE)
-  highlight_matched <- intersect(highlight_genes, res_df$gene)
+  highlight_candidates <- unique(c(
+    res_df$gene,
+    if ("genesymbol" %in% names(res_df)) as.character(res_df$genesymbol) else character(0)
+  ))
+  highlight_candidates <- highlight_candidates[!is.na(highlight_candidates) & nzchar(highlight_candidates)]
+  highlight_matched <- intersect(highlight_genes, highlight_candidates)
   out <- list(
     method = method,
     requested_method = requested_method,
@@ -442,7 +668,7 @@
     padj_min = if (any(is.finite(res_df$padj))) min(res_df$padj, na.rm = TRUE) else NULL,
     highlight_genes_requested = as.list(highlight_genes),
     highlight_genes_matched = as.list(highlight_matched),
-    highlight_genes_missing = as.list(setdiff(highlight_genes, res_df$gene)),
+    highlight_genes_missing = as.list(setdiff(highlight_genes, highlight_candidates)),
     design_kind = design_info$design_kind,
     design_formula = paste(deparse(design_info$design_formula), collapse = ""),
     formula = paste(deparse(design_info$design_formula), collapse = ""),
@@ -474,7 +700,13 @@
   sig <- !is.na(res_df$padj) & res_df$padj < padj_cut & abs(res_df$logFC) > lfc_cut
   n_up <- sum(sig & res_df$logFC > 0, na.rm = TRUE)
   n_down <- sum(sig & res_df$logFC < 0, na.rm = TRUE)
-  highlight_matched <- intersect(highlight_genes, res_df$gene)
+  label_genes <- if ("genesymbol" %in% names(res_df)) {
+    sym <- as.character(res_df$genesymbol)
+    ifelse(!is.na(sym) & nzchar(sym), sym, as.character(res_df$gene))
+  } else {
+    as.character(res_df$gene)
+  }
+  highlight_matched <- intersect(highlight_genes, unique(c(res_df$gene, label_genes)))
   p <- res_df$pvalue
   pos <- p[is.finite(p) & p > 0]
   floor_p <- if (length(pos)) min(pos) else .Machine$double.eps
@@ -482,7 +714,8 @@
   y <- -log10(p)
   style <- bioa_style_from_params(params)
   plot_df <- data.frame(
-    gene = res_df$gene,
+    gene = label_genes,
+    orig_gene = res_df$gene,
     logFC = res_df$logFC,
     neglog10p = y,
     direction = ifelse(sig, ifelse(res_df$logFC > 0, "Up", "Down"), "NS"),
@@ -505,7 +738,11 @@
                   y = "-log10(p-value)", colour = NULL,
                   title = sprintf("Volcano: %s (%s)", cm$contrast, method)) +
     bioa_theme_from_params(params)
-  hl <- plot_df[plot_df$gene %in% highlight_matched, , drop = FALSE]
+  hl <- plot_df[
+    toupper(plot_df$gene) %in% toupper(highlight_matched) |
+      toupper(plot_df$orig_gene) %in% toupper(highlight_matched),
+    , drop = FALSE
+  ]
   if (nrow(hl)) {
     if (requireNamespace("ggrepel", quietly = TRUE)) {
       plot_obj <- plot_obj + ggrepel::geom_text_repel(
@@ -573,7 +810,9 @@ run_de <- function(inputs, params, output_dir) {
   }
 
   min_count <- as.numeric(params$min_count)[1]
-  min_n <- min(table(g_group))
+  compared_levels <- unique(unlist(lapply(contrasts_list, function(cm) c(cm$numerator, cm$denominator))))
+  compared_g <- g_group[g_group %in% compared_levels]
+  min_n <- if (length(compared_g)) min(table(factor(compared_g, levels = compared_levels))) else min(table(g_group))
   is_log_scale <- expression_type %in% c("logcpm", "log2cpm", "log2-cpm")
   if (is_counts) {
     keep <- rowSums(counts >= min_count, na.rm = TRUE) >= max(1L, min_n)
@@ -589,6 +828,19 @@ run_de <- function(inputs, params, output_dir) {
 
   design_info <- .rda_build_design(group_df, g_sample, g_group, params, contrasts_list, warnings)
   warnings <- design_info$warnings
+  gene_map_info <- .rda_map_gene_ids(rownames(counts_f))
+  warnings <- c(warnings, gene_map_info$warnings)
+  gene_mapping_summary <- list(
+    annotation = "org.Hs.eg.db",
+    n_genes = gene_map_info$n_genes,
+    n_nonempty = gene_map_info$n_nonempty,
+    n_symbol_mapped = gene_map_info$n_symbol_mapped,
+    n_entrez_mapped = gene_map_info$n_entrez_mapped,
+    symbol_mapped_fraction = gene_map_info$symbol_mapped_fraction,
+    entrez_mapped_fraction = gene_map_info$entrez_mapped_fraction,
+    source_types = gene_map_info$source_types,
+    unmapped_examples = gene_map_info$unmapped_examples
+  )
   meta <- design_info$meta
   groups <- design_info$groups
   model_reference <- design_info$model_reference
@@ -693,6 +945,10 @@ run_de <- function(inputs, params, output_dir) {
     res_df$padj[!is.finite(res_df$padj)] <- NA
     res_df$pvalue[!is.finite(res_df$pvalue)] <- NA
     res_df <- res_df[order(res_df$padj, res_df$pvalue, na.last = TRUE), , drop = FALSE]
+    map_idx <- match(res_df$gene, gene_map_info$table$gene)
+    res_df$genesymbol <- gene_map_info$table$genesymbol[map_idx]
+    res_df$entrezid <- gene_map_info$table$entrezid[map_idx]
+    res_df <- res_df[, c("gene", "genesymbol", "entrezid", "logFC", "pvalue", "padj"), drop = FALSE]
     rownames(res_df) <- NULL
     summ <- .rda_make_de_summary(
       res_df, cm, method = method, requested_method = requested_method,
@@ -702,8 +958,9 @@ run_de <- function(inputs, params, output_dir) {
       design_info = design_info, dispersion_fit = dispersion_fit,
       highlight_genes = highlight_genes
     )
+    summ$gene_id_mapping <- gene_mapping_summary
     if (i == 1L) {
-      .rda_write_csv(res_df[, c("gene", "logFC", "pvalue", "padj")], file.path(output_dir, "DE_result.csv"))
+      .rda_write_csv(res_df[, c("gene", "genesymbol", "entrezid", "logFC", "pvalue", "padj")], file.path(output_dir, "DE_result.csv"))
       .rda_plot_volcano(res_df, cm, method, padj_cut, lfc_cut, file.path(output_dir, "volcano.png"), params, highlight_genes, style_meta)
       primary_summary <- summ
       primary_summary$style <- style_meta
@@ -714,7 +971,7 @@ run_de <- function(inputs, params, output_dir) {
       if (!nzchar(cid)) cid <- paste0("contrast_", i)
       cdir <- file.path(output_dir, "contrasts", cid)
       .rda_ensure_dir(cdir)
-      .rda_write_csv(res_df[, c("gene", "logFC", "pvalue", "padj")], file.path(cdir, "DE_result.csv"))
+      .rda_write_csv(res_df[, c("gene", "genesymbol", "entrezid", "logFC", "pvalue", "padj")], file.path(cdir, "DE_result.csv"))
       .rda_plot_volcano(res_df, cm, method, padj_cut, lfc_cut, file.path(cdir, "volcano.png"), params, highlight_genes, style_meta)
       summ$style <- style_meta
       summ$figures <- list(list(file = "volcano.png", format = "png"))

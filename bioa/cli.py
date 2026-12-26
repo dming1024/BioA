@@ -612,28 +612,144 @@ def _select_project(args: argparse.Namespace) -> ProjectInfo:
     return resolve_project(None)
 
 
+def _tui_mouse_enabled() -> bool:
+    """Mouse capture is on by default; ``BIOA_TUI_MOUSE=0`` opts out."""
+    value = os.environ.get("BIOA_TUI_MOUSE", "").strip().lower()
+    if not value:
+        return True
+    return value not in ("0", "false", "no", "off")
+
+
+def _tui_inline_enabled() -> bool:
+    """Run the TUI inline in the shell terminal by default (Claude-style).
+
+    Inline mode avoids the alternate screen so shell scrollback stays intact
+    and the conversation remains visible in the terminal after exiting.
+    Set ``BIOA_TUI_INLINE=0`` to restore the full-screen alternate-screen TUI.
+    """
+    value = os.environ.get("BIOA_TUI_INLINE", "").strip().lower()
+    if value:
+        return value not in ("0", "false", "no", "off")
+    return not sys.platform.startswith("win")
+
+
+def _tui_color_system() -> str | None:
+    """Choose Textual's color depth for a smooth, Claude-style terminal UI.
+
+    SSH clients frequently leave ``TERM=xterm`` even when they render 24-bit
+    color, which makes Rich/Textual fall back to 16 ANSI colours and turns
+    terminal images into coarse colour blocks.  Default to truecolor on
+    modern terminals, use 256 colours inside multiplexers, and respect an
+    explicit ``BIOA_TUI_COLOR_SYSTEM`` / ``TEXTUAL_COLOR_SYSTEM`` override.
+    """
+    explicit = (
+        os.environ.get("BIOA_TUI_COLOR_SYSTEM", "").strip().lower()
+    )
+    aliases = {
+        "truecolor": "truecolor",
+        "24bit": "truecolor",
+        "24-bit": "truecolor",
+        "256": "256",
+        "256color": "256",
+        "eight_bit": "256",
+        "standard": "standard",
+        "16": "standard",
+        "16color": "standard",
+        "auto": "auto",
+    }
+    if explicit:
+        return aliases.get(explicit, explicit)
+    if os.environ.get("TEXTUAL_COLOR_SYSTEM"):
+        return None
+    term = os.environ.get("TERM", "").strip().lower()
+    if term in ("", "dumb", "linux", "vt100", "vt220"):
+        return None
+    color_term = os.environ.get("COLORTERM", "").strip().lower()
+    if color_term in ("truecolor", "24bit", "24-bit"):
+        return "truecolor"
+    term_program = os.environ.get("TERM_PROGRAM", "").strip().lower()
+    if term_program in (
+        "iterm.app", "wezterm", "vscode", "ghostty", "kitty", "hyper", "tabby",
+    ):
+        return "truecolor"
+    if any(
+        marker in term
+        for marker in ("kitty", "alacritty", "wezterm", "foot", "direct", "contour")
+    ):
+        return "truecolor"
+    if term.startswith(("screen", "tmux")) or os.environ.get("TMUX"):
+        return "256"
+    # Modern SSH terminals usually handle 24-bit SGR even when the remote
+    # TERM is plain xterm; keep the full palette for figures and the UI.
+    return "truecolor"
+
+
+def _configure_tui_colors() -> None:
+    choice = _tui_color_system()
+    if choice:
+        os.environ["TEXTUAL_COLOR_SYSTEM"] = choice
+
+
 def _launch_tui(
     settings: Settings,
     project: ProjectInfo | None,
     *,
     blank_session: bool = False,
 ) -> int:
+    _configure_tui_colors()
+    try:
+        from bioa.ui.terminal_image import probe_image_protocol
+
+        detected_protocol = probe_image_protocol()
+        if detected_protocol:
+            os.environ.setdefault(
+                "BIOA_DETECTED_IMAGE_PROTOCOL", detected_protocol
+            )
+    except Exception:
+        pass
     try:
         from bioa.ui.tui import BioAApp
     except Exception as exc:
         print(f"无法加载 TUI（{exc}），回退到经典模式。", file=sys.stderr)
         return ClassicCLI(
             settings=settings,
-            project=project or start_session(),
+            project=project or start_session(os.getcwd()),
             blank_session=blank_session,
         ).run_repl()
+    try:
+        from textual import constants as _textual_constants
+
+        choice = os.environ.get("TEXTUAL_COLOR_SYSTEM")
+        if choice:
+            _textual_constants.COLOR_SYSTEM = choice
+    except Exception:
+        pass
     try:
         app = BioAApp(
             settings=settings,
             project=project,
             blank_session=blank_session if project is not None else None,
         )
-        app.run()
+        # Enable Textual mouse capture by default so the mouse wheel and the
+        # right-hand scrollbar can scroll the conversation.  Set
+        # BIOA_TUI_MOUSE=0 to opt out and leave all mouse handling to the
+        # terminal (e.g. when relying purely on native drag selection).
+        mouse_enabled = _tui_mouse_enabled()
+        if _tui_inline_enabled():
+            app.run(
+                inline=True,
+                inline_no_clear=True,
+                mouse=mouse_enabled,
+            )
+        else:
+            app.run(mouse=mouse_enabled)
+        if getattr(app, "_shell_mode_requested", False):
+            current = resolve_project(str(app.project.get("id")))
+            return ClassicCLI(
+                settings=settings,
+                project=current,
+                blank_session=False,
+            ).run_repl()
         return 0
     except KeyboardInterrupt:
         return 0
@@ -642,7 +758,7 @@ def _launch_tui(
         print("已回退到经典命令行模式。", file=sys.stderr)
         return ClassicCLI(
             settings=settings,
-            project=project or start_session(),
+            project=project or start_session(os.getcwd()),
             blank_session=blank_session,
         ).run_repl()
 
@@ -719,7 +835,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  BioA /path/to/data                    以指定目录启动 TUI\n"
             '  BioA -m "比较 treated 和 control 做差异分析"   单次执行\n'
             "  BioA --confirm                        确认待执行方案\n"
-            "  BioA --classic                        纯文本交互模式\n"
+            "  BioA --classic / --shell              纯文本交互模式（shell 原生滚动）\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -773,7 +889,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="删除/重置项目时同时删除数据目录下的 BioA_results 结果目录",
     )
-    parser.add_argument("--classic", action="store_true", help="使用纯文本交互模式（不启动全屏 TUI）")
+    parser.add_argument(
+        "--classic",
+        "--shell",
+        dest="classic",
+        action="store_true",
+        help="使用 shell 原生滚动模式（纯文本交互模式，消息进入终端回滚缓冲区，使用终端自带滚动条）",
+    )
     parser.add_argument("--tui", action="store_true", help="强制启动全屏 TUI（需要终端）")
     parser.add_argument("--json", action="store_true", help="单次模式以 JSON 输出结果")
     parser.add_argument("--no-llm", action="store_true", help="本次运行强制使用规则模式")
@@ -1073,7 +1195,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     try:
         if fresh_session:
-            project = start_session()
+            # Startup working directory defaults to the current directory.
+            project = start_session(os.getcwd())
         else:
             project = _select_project(args)
     except (ValueError, LookupError) as exc:

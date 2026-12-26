@@ -19,6 +19,7 @@ from sqlalchemy import delete, func, select, update
 import bioa.db.models  # noqa: F401  register all tables
 from bioa.agent.llm import get_llm_provider
 from bioa.agent.memory import (
+    get_project_value,
     list_project_context,
     list_project_messages,
     pending_proposal,
@@ -97,6 +98,8 @@ class TurnResult:
     execution: dict[str, Any] | None = None
     degraded: bool = False
     note: str | None = None
+    image: dict[str, Any] | None = None
+    usage: dict[str, int] | None = None
 
     @property
     def execution_ok(self) -> bool | None:
@@ -266,15 +269,40 @@ def resolve_project(
         return _project_info(project)
 
 
-def _validate_dir(path: str) -> str:
+def _validate_dir(path: str, *, create: bool = False) -> str:
     resolved = Path(path).expanduser().resolve()
+    if create and not resolved.exists():
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"无法创建工作目录 {resolved}: {exc}") from exc
     if not resolved.is_dir():
         raise ValueError(f"数据目录不存在或不是目录: {resolved}")
     return str(resolved)
 
 
-def set_data_root(project_id: str, path: str) -> ProjectInfo:
-    resolved = _validate_dir(path)
+def ensure_working_dir(path: str) -> tuple[str, bool]:
+    """Ensure ``path`` is an existing directory, creating it if needed.
+
+    Returns ``(resolved_path, created)`` so callers can tell the user whether a
+    new working directory was created.
+    """
+    resolved = Path(path).expanduser().resolve()
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError(f"路径不是目录: {resolved}")
+    created = not resolved.exists()
+    if created:
+        try:
+            resolved.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"无法创建工作目录 {resolved}: {exc}") from exc
+    return str(resolved), created
+
+
+def set_data_root(
+    project_id: str, path: str, *, create: bool = False
+) -> ProjectInfo:
+    resolved = _validate_dir(path, create=create)
     with db_base.SessionLocal() as db:
         project = db.get(Project, project_id)
         if project is None:
@@ -448,6 +476,15 @@ def project_view(project_id: str, settings: Settings | None = None) -> dict[str,
             output_root = resolve_output_root(db, project, cfg, create=False)
         except Exception:
             output_root = None
+        token_usage = get_project_value(db, project.id, "token_usage")
+        if not isinstance(token_usage, dict):
+            token_usage = {}
+        token_usage = {
+            "prompt_tokens": int(token_usage.get("prompt_tokens") or 0),
+            "completion_tokens": int(token_usage.get("completion_tokens") or 0),
+            "total_tokens": int(token_usage.get("total_tokens") or 0),
+            "calls": int(token_usage.get("calls") or 0),
+        }
         return {
             "project": {
                 "id": project.id,
@@ -455,6 +492,7 @@ def project_view(project_id: str, settings: Settings | None = None) -> dict[str,
                 "data_root": project.data_root,
                 "output_dir": str(output_root) if output_root is not None else None,
                 "output_dir_custom": bool(explicit_output),
+                "token_usage": token_usage,
             },
             "output_dir": str(output_root) if output_root is not None else None,
             "output_dir_custom": bool(explicit_output),
@@ -463,6 +501,7 @@ def project_view(project_id: str, settings: Settings | None = None) -> dict[str,
             "artifacts": artifacts,
             "tasks": tasks,
             "pending": pending,
+            "token_usage": token_usage,
             "llm": {
                 "enabled": cfg.llm_enabled,
                 "model": cfg.model_label,
@@ -514,11 +553,19 @@ def history(project_id: str, limit: int = 60) -> list[HistoryEntry]:
         ]
 
 
-def _snapshot(result: ProjectChatResult) -> TurnResult:
+def _snapshot(
+    result: ProjectChatResult, *, usage: dict[str, int] | None = None
+) -> TurnResult:
     execution = result.execution
     summary = None
     if isinstance(execution, dict):
         summary = execution.get("summary")
+    payload = getattr(result.assistant, "payload_json", None)
+    image = None
+    if isinstance(payload, dict):
+        candidate = payload.get("image")
+        if isinstance(candidate, dict) and candidate.get("path"):
+            image = dict(candidate)
     return TurnResult(
         project_id=result.project_id,
         state=result.state,
@@ -535,6 +582,8 @@ def _snapshot(result: ProjectChatResult) -> TurnResult:
         execution=execution,
         degraded=result.degraded,
         note=result.note,
+        image=image,
+        usage=dict(usage) if usage and any(usage.values()) else None,
     )
 
 
@@ -557,11 +606,29 @@ def send_message(
     """
     cfg = settings or get_settings()
     provider = llm if llm is not None else get_llm_provider(cfg)
+    usage_totals = {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "calls": 0,
+    }
+
+    def _forward_progress(event: dict[str, Any]) -> None:
+        if isinstance(event, dict) and event.get("type") == "usage":
+            usage_totals["prompt_tokens"] += max(0, int(event.get("prompt_tokens") or 0))
+            usage_totals["completion_tokens"] += max(
+                0, int(event.get("completion_tokens") or 0)
+            )
+            usage_totals["total_tokens"] += max(0, int(event.get("total_tokens") or 0))
+            usage_totals["calls"] += 1
+        if progress is not None:
+            progress(event)
+
     with db_base.SessionLocal() as db:
         project = db.get(Project, project_id)
         if project is None:
             raise LookupError(f"未找到项目: {project_id}")
-        with progress_scope(progress), cancellation_scope(cancel_event):
+        with progress_scope(_forward_progress), cancellation_scope(cancel_event):
             result = handle_project_chat(
                 db,
                 project,
@@ -572,7 +639,29 @@ def send_message(
                 settings=cfg,
                 llm=provider,
             )
-        snapshot = _snapshot(result)
+        if any(usage_totals.values()):
+            previous = get_project_value(db, project_id, "token_usage")
+            previous = previous if isinstance(previous, dict) else {}
+            merged = {
+                key: int(previous.get(key) or 0) + int(usage_totals[key])
+                for key in (
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "total_tokens",
+                    "calls",
+                )
+            }
+            upsert_project_field(
+                db,
+                project_id=project_id,
+                key="token_usage",
+                value=merged,
+                status="agent_inferred",
+                source="llm_usage",
+                evidence=f"prompt={usage_totals['prompt_tokens']} completion={usage_totals['completion_tokens']}",
+            )
+            db.flush()
+        snapshot = _snapshot(result, usage=usage_totals)
         project = db.get(Project, project_id)
         if project is not None:
             # Touch updated_at so "latest project" follows active work.

@@ -10,9 +10,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import queue
 import shlex
+import subprocess
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +59,11 @@ from bioa.services import (
     start_session,
 )
 from bioa.ui import render as R
-from bioa.ui.clipboard import copy_text, copy_with_fallback, copy_to_system_clipboard
+from bioa.ui.clipboard import (
+    CopyOutcome,
+    copy_text_detailed,
+    terminal_likely_supports_osc52,
+)
 from bioa.ui.widgets import (
     AssistantMessage,
     Composer,
@@ -66,6 +73,8 @@ from bioa.ui.widgets import (
     Sidebar,
     SlashMenu,
     StatusBar,
+    StreamingMessage,
+    SubagentCard,
     SystemMessage,
     ThinkingIndicator,
     TopBar,
@@ -111,13 +120,49 @@ _ALIASES = {
     "/out": "/output",
     "/results-dir": "/output",
     "/result-dir": "/output",
+    "/select": "/select",
+    "/mouse": "/select",
+    "/select-mode": "/select",
+    "/native-select": "/select",
+    "/shell": "/shell",
+    "/classic": "/shell",
+    "/native": "/shell",
 }
 HISTORY_LIMIT = 60
 INPUT_HISTORY_LIMIT = 500
 
+# Commands that are safe to run while a foreground turn is still executing.
+# Input messages are always accepted (queued as supplements); these read-only
+# commands are answered immediately without disturbing the running turn.
+_BUSY_SAFE_COMMANDS = frozenset(
+    {
+        "/help",
+        "/status",
+        "/jobs",
+        "/copy",
+        "/files",
+        "/context",
+        "/artifacts",
+        "/tasks",
+        "/output",
+        "/sidebar",
+        "/select",
+        "/attach",
+        "/clear-attach",
+    }
+)
+
 
 class BackgroundJobFinished(Message):
     """Thread-safe notification posted when a background job completes."""
+
+    def __init__(self, job: JobInfo) -> None:
+        super().__init__()
+        self.job = job
+
+
+class BackgroundJobUpdated(Message):
+    """Thread-safe notification posted when a background job advances."""
 
     def __init__(self, job: JobInfo) -> None:
         super().__init__()
@@ -166,8 +211,27 @@ class BioAApp(App):
         Binding("super+c", "copy_selection", "复制选中", show=False, priority=True),
         Binding("ctrl+d", "quit_app", "退出", show=False, priority=True),
         Binding("f1", "show_help", "帮助", show=False, priority=True),
-        Binding("f2", "toggle_selection_mode", "终端选择模式", show=False, priority=True),
+        Binding("f2", "toggle_selection_mode", "终端原生选择", show=False, priority=True),
+        Binding("ctrl+shift+s", "toggle_selection_mode", "终端原生选择", show=False, priority=True),
+        Binding("pageup", "scroll_conversation_up", "上翻", show=False, priority=True),
+        Binding("pagedown", "scroll_conversation_down", "下翻", show=False, priority=True),
+        Binding("shift+pageup", "scroll_conversation_up", "上翻", show=False, priority=True),
+        Binding("shift+pagedown", "scroll_conversation_down", "下翻", show=False, priority=True),
+        Binding("alt+up", "scroll_conversation_line_up", "上滚", show=False, priority=True),
+        Binding("alt+down", "scroll_conversation_line_down", "下滚", show=False, priority=True),
+        Binding("ctrl+home", "scroll_conversation_top", "顶部", show=False, priority=True),
+        Binding("ctrl+end", "scroll_conversation_bottom", "底部", show=False, priority=True),
     ]
+
+    @staticmethod
+    def _normalize_usage(raw: Any) -> dict[str, int]:
+        data = raw if isinstance(raw, dict) else {}
+        return {
+            "prompt_tokens": max(0, int(data.get("prompt_tokens") or 0)),
+            "completion_tokens": max(0, int(data.get("completion_tokens") or 0)),
+            "total_tokens": max(0, int(data.get("total_tokens") or 0)),
+            "calls": max(0, int(data.get("calls") or 0)),
+        }
 
     def __init__(
         self,
@@ -182,13 +246,18 @@ class BioAApp(App):
         super().__init__()
         self.settings = settings or get_settings()
         if project is None and project_key is None and data_root is None:
-            info = start_session()
+            # Default working directory is the process current working
+            # directory; it can be changed or created interactively later.
+            info = start_session(os.getcwd())
             blank = True if blank_session is None else bool(blank_session)
         else:
             info = project or resolve_project(project_key, data_root=data_root)
             blank = bool(blank_session) if blank_session is not None else False
         self._blank_session = blank
         self.view: dict[str, Any] = project_view(info.id, self.settings)
+        self.token_usage: dict[str, int] = self._normalize_usage(
+            self.view.get("token_usage")
+        )
         self.project: dict[str, Any] = {
             "id": info.id,
             "name": info.name,
@@ -202,10 +271,16 @@ class BioAApp(App):
         self.attachments: dict[str, str] = {}
         self.busy = False
         self._thinking: ThinkingIndicator | None = None
+        self._stream_widget: StreamingMessage | None = None
+        self._stream_id: str | None = None
+        self._stream_buffer: str = ""
         self._progress_queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._progress_timer: Any | None = None
+        self._pending_inputs: deque[dict[str, Any]] = deque()
+        self._active_input_task: Any | None = None
         self._tracked_jobs: set[str] = set()
         self._handled_jobs: set[str] = set()
+        self._subagent_cards: dict[str, SubagentCard] = {}
         self._jobs_timer: Any | None = None
         self._jobs_signature: tuple[Any, ...] = ()
         self._slash_choices: list[tuple[str, str, str]] = []
@@ -213,6 +288,8 @@ class BioAApp(App):
         self._slash_index = 0
         self._last_ctrl_c = 0.0
         self._sidebar_user_toggled = False
+        self._terminal_selection_mode = False
+        self._shell_mode_requested = False
         self._mounted = False
         # bash-like input history for the composer
         self._input_history: list[str] = []
@@ -220,7 +297,29 @@ class BioAApp(App):
         self._history_draft = ""
         self._pending_programmatic_text: str | None = None
         self._suppress_slash_until_edit: str | None = None
-        self._terminal_selection_mode = False
+        # Mouse drag-selection auto-copies on release (Claude/terminal-like).
+        # Disable with BIOA_COPY_ON_SELECT=0 and copy explicitly with Ctrl+C.
+        copy_on_select = os.environ.get("BIOA_COPY_ON_SELECT", "").strip().lower()
+        self._selection_copy_enabled = copy_on_select not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        # Terminals such as MobaXterm/PuTTY/Xshell silently ignore OSC 52.  When
+        # no native clipboard helper is available either, the first selection
+        # copy switches to terminal-native selection so drag-copy reaches other
+        # applications.  ``BIOA_AUTO_NATIVE_SELECT=0`` disables the fallback.
+        auto_native = os.environ.get("BIOA_AUTO_NATIVE_SELECT", "").strip().lower()
+        self._auto_native_fallback = auto_native not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        self._thinking_last_paint = 0.0
+        self._stream_last_paint = 0.0
+        self._last_auto_selection_sig: Any | None = None
 
     # ------------------------------------------------------------------ compose
     def compose(self) -> ComposeResult:
@@ -250,11 +349,11 @@ class BioAApp(App):
             for job in existing_jobs:
                 if job.active and job.project_id == str(self.project.get("id")):
                     self._tracked_jobs.add(job.job_id)
-            if self._tracked_jobs:
+            if self._tracked_jobs or existing_jobs:
                 self._ensure_jobs_timer()
         except Exception:
             logger.debug("failed to restore background job tracking", exc_info=True)
-        self._refresh_chrome()
+        await self._refresh_chrome(refresh_data=False)
         await self._load_transcript()
         self.call_after_refresh(self.composer.focus)
 
@@ -271,7 +370,8 @@ class BioAApp(App):
     def on_resize(self, event: events.Resize) -> None:
         if not self._mounted or self._sidebar_user_toggled:
             return
-        self._set_sidebar_visible(False)
+        if self.sidebar.display:
+            self._set_sidebar_visible(False)
 
     def _set_sidebar_visible(self, visible: bool) -> None:
         try:
@@ -389,10 +489,17 @@ class BioAApp(App):
         """Render welcome banner + persisted project history."""
         await self.conversation.remove_children()
         self.active_card = None
+        self._subagent_cards = {}
+        self._stream_widget = None
+        self._stream_id = None
+        self._stream_buffer = ""
+        self.token_usage = self._normalize_usage(self.view.get("token_usage"))
         widgets: list[Widget] = [
             WelcomeBanner(self.project, self.view, classes="welcome-banner")
         ]
-        entries = history(str(self.project["id"]), limit=HISTORY_LIMIT)
+        entries = await asyncio.to_thread(
+            history, str(self.project["id"]), limit=HISTORY_LIMIT
+        )
         active_task = (self.pending_proposal or {}).get("task_id")
         active_idx: int | None = None
         for idx, entry in enumerate(entries):
@@ -416,7 +523,9 @@ class BioAApp(App):
             widgets.append(card)
             self.active_card = card
         await self.conversation.mount(*widgets)
-        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+        for job in self.active_jobs:
+            self._ensure_subagent_card(job)
+        self.conversation.anchor()
 
     def _history_widget(
         self, entry: HistoryEntry, *, active: bool = False
@@ -438,6 +547,7 @@ class BioAApp(App):
             return AssistantMessage(entry.content, kind="question")
         if entry.message_type == "result":
             artifacts = payload.get("artifacts") if isinstance(payload, dict) else []
+            image = payload.get("image") if isinstance(payload, dict) else None
             meta = {
                 "skill": payload.get("skill"),
                 "task_id": entry.task_id,
@@ -448,32 +558,61 @@ class BioAApp(App):
                 kind="result",
                 artifacts=artifacts if isinstance(artifacts, list) else [],
                 meta=meta,
+                image=image if isinstance(image, dict) else None,
             )
         if entry.message_type == "error":
             meta = {"skill": payload.get("skill"), "task_id": entry.task_id}
             return AssistantMessage(entry.content, kind="error", meta=meta)
         return AssistantMessage(entry.content, kind="text")
 
+    def _apply_view_data(self, view: dict[str, Any]) -> None:
+        self.view = view
+        self.pending_proposal = self.view.get("pending")
+        usage = self.view.get("token_usage")
+        if isinstance(usage, dict):
+            stored = self._normalize_usage(usage)
+            if stored["total_tokens"] >= self.token_usage.get("total_tokens", 0):
+                self.token_usage = stored
+        proj = self.view.get("project") or {}
+        if proj:
+            self.project["output_dir"] = proj.get("output_dir") or self.view.get(
+                "output_dir"
+            )
+        self.project["output_dir"] = self.project.get("output_dir") or self.view.get(
+            "output_dir"
+        )
+
     def _refresh_view_data(self) -> None:
         try:
-            self.view = project_view(str(self.project["id"]), self.settings)
+            view = project_view(str(self.project["id"]), self.settings)
         except Exception:
             logger.exception("failed to refresh project view")
             return
-        self.pending_proposal = self.view.get("pending")
-        proj = self.view.get("project") or {}
-        if proj:
-            self.project["output_dir"] = proj.get("output_dir") or self.view.get("output_dir")
-        self.project["output_dir"] = self.project.get("output_dir") or self.view.get("output_dir")
+        self._apply_view_data(view)
 
-    def _refresh_chrome(self, *, refresh_data: bool = True) -> None:
+    async def _refresh_view_data_async(self) -> None:
+        """Refresh project data off the UI thread (file discovery/hashing can
+        be slow on large data directories and must never freeze the TUI)."""
+        try:
+            view = await asyncio.to_thread(
+                project_view, str(self.project["id"]), self.settings
+            )
+        except Exception:
+            logger.exception("failed to refresh project view")
+            return
+        self._apply_view_data(view)
+
+    async def _refresh_chrome(self, *, refresh_data: bool = True) -> None:
         if refresh_data:
-            self._refresh_view_data()
+            await self._refresh_view_data_async()
         self.topbar.update_bar(
             self.project, self.settings, pending=bool(self.pending_proposal)
         )
-        self.sidebar.set_view(self.view)
+        if self.sidebar.display:
+            self.sidebar.set_view(self.view)
         self._update_status()
+        if self.active_jobs:
+            self._ensure_jobs_timer()
 
     def _update_status(self, state: str | None = None) -> None:
         jobs = self.active_jobs
@@ -492,13 +631,24 @@ class BioAApp(App):
             project=self.project,
             settings=self.settings,
             jobs=jobs,
+            queued=len(self._pending_inputs),
+            token_usage=self.token_usage,
+            native_selection=self._terminal_selection_mode,
         )
 
     def _flash_status(self, message: str, style: str = R.WARNING) -> None:
+        try:
+            self.status_bar.reset_cache()
+        except Exception:
+            pass
         left = self.query_one("#status-left", Static)
         left.update(Text(f" ● {message}", style=f"bold {style}"))
 
         def restore() -> None:
+            try:
+                self.status_bar.reset_cache()
+            except Exception:
+                pass
             if not self.busy:
                 self._update_status()
             else:
@@ -513,6 +663,48 @@ class BioAApp(App):
         self.conversation.add_widget(widget)
         return widget
 
+    async def _run_shell_command(self, command: str) -> None:
+        """Run a shell command with ``!<cmd>``, Claude-style shell passthrough."""
+        if not command:
+            self._flash_status("用法：!<shell 命令>，例如 !ls -la", R.MUTED)
+            self.composer.focus()
+            return
+        self.conversation.add_widget(UserMessage(f"!{command}", classes="msg-user"))
+        root = self.project.get("data_root")
+        cwd = Path(root).expanduser() if root else Path.cwd()
+        if not cwd.is_dir():
+            cwd = Path.cwd()
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                command,
+                shell=True,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            output = Text(f"$ {command}\n命令执行超时（60s）。", style=R.ERROR)
+        except Exception as exc:
+            output = Text(f"$ {command}\n命令执行失败：{exc}", style=R.ERROR)
+        else:
+            chunks: list[str] = []
+            if proc.stdout:
+                chunks.append(proc.stdout.rstrip("\n"))
+            if proc.stderr:
+                chunks.append(proc.stderr.rstrip("\n"))
+            body = "\n".join(chunk for chunk in chunks if chunk) or "(无输出)"
+            if len(body) > 20000:
+                body = body[:20000] + "\n…（输出过长，已截断）"
+            header = f"$ {command}"
+            if proc.returncode not in (0, None):
+                header += f"   [退出码 {proc.returncode}]"
+            output = Text(f"{header}\n{body}", style=R.TEXT)
+        self._show_system(output)
+        self.composer.focus()
+
     def _panel(self, title: str, body: RenderableType) -> Panel:
         return Panel(
             body,
@@ -523,7 +715,8 @@ class BioAApp(App):
 
     # -------------------------------------------------------------- slash menu
     def _hide_slash(self) -> None:
-        self.slash_menu.display = False
+        if self.slash_menu.display:
+            self.slash_menu.display = False
 
     def _option_prompt(self, spec: tuple[str, str, str]) -> Text:
         cmd, args, desc = spec
@@ -563,9 +756,11 @@ class BioAApp(App):
                 [Option(self._option_prompt(spec), id=spec[0]) for spec in candidates]
             )
             self.slash_menu.highlighted = 0
-        self.slash_menu.display = True
+        if not self.slash_menu.display:
+            self.slash_menu.display = True
         try:
-            self.slash_menu.highlighted = self._slash_index
+            if self.slash_menu.highlighted != self._slash_index:
+                self.slash_menu.highlighted = self._slash_index
         except Exception:
             pass
 
@@ -636,9 +831,6 @@ class BioAApp(App):
     # ------------------------------------------------------------------ sending
     @on(Composer.SendRequested)
     async def _on_send(self, event: Composer.SendRequested) -> None:
-        if self.busy:
-            self._flash_status("正在运行，请稍候…")
-            return
         text = self.composer.text.strip()
         if not text:
             return
@@ -654,30 +846,111 @@ class BioAApp(App):
         self._hide_slash()
         self._record_input_history(text)
         self.composer.load_text("")
+        # Accept common bare command words (e.g. "jobs", "jobs cancel <id>",
+        # "status") as their slash-command equivalents so users do not have to
+        # remember the leading slash.
+        bare_parts = text.split(maxsplit=1)
+        bare_cmd = bare_parts[0].lower() if bare_parts else ""
+        if bare_cmd in ("jobs", "job"):
+            text = "/jobs" + (" " + bare_parts[1] if len(bare_parts) > 1 else "")
+        elif bare_cmd == "status" and len(bare_parts) == 1:
+            text = "/status"
+        if text.startswith("!"):
+            await self._run_shell_command(text[1:].strip())
+            return
         if text.startswith("/"):
-            await self._handle_command(text)
+            await self._handle_input_command(text)
+            return
+        if is_affirmative(text) and self.pending_proposal is None and self.active_jobs:
+            job = self.active_jobs[0]
+            self._show_system(
+                Text(
+                    f"当前已有后台任务在运行：{job.skill or job.label}"
+                    f"（{job.job_id}），无需重复确认；输入 /jobs 查看进度，"
+                    "或 /jobs cancel <id> 取消。",
+                    style=R.WARNING,
+                )
+            )
+            self.composer.focus()
             return
         attachments = dict(self.attachments)
         self.attachments.clear()
         self.input_area.set_attachments(self.attachments)
+        # Sending a message re-follows the newest output (Claude-style).
+        self.conversation.anchor()
         self.conversation.add_widget(UserMessage(text, classes="msg-user"))
+        item = {
+            "content": text,
+            "action": "message",
+            "attachments": attachments,
+            "label": "BioA 正在思考",
+        }
+        if self.busy:
+            # The composer stays usable during analysis: queue the new request
+            # or supplement and process it as soon as the current step ends.
+            self._pending_inputs.append(item)
+            self._show_system(
+                Text(
+                    f"已收到补充需求，已加入队列（共 {len(self._pending_inputs)} 条）；"
+                    "当前步骤完成后会自动处理，期间可继续输入。",
+                    style=R.INFO,
+                )
+            )
+            self._update_status()
+            self.composer.focus()
+            return
+        self._schedule_input(item)
+
+    def _schedule_input(self, item: dict[str, Any]) -> None:
+        """Run a conversational turn in a separate task.
+
+        The message handler returns immediately so the app message pump keeps
+        processing composer input and commands while the turn is in flight.
+        """
+
+        async def _runner() -> None:
+            await self._dispatch_input(item)
+
+        self._active_input_task = asyncio.create_task(_runner())
+
+    async def _handle_input_command(self, line: str) -> None:
+        parts = line.split(maxsplit=1)
+        cmd = parts[0].lower()
+        cmd = _ALIASES.get(cmd, cmd)
+        if self.busy and cmd not in _BUSY_SAFE_COMMANDS:
+            self._flash_status(
+                f"当前步骤运行中，完成后可执行 {parts[0]}；也可直接输入补充需求加入队列"
+            )
+            return
+        await self._handle_command(line)
+
+    async def _dispatch_input(self, item: dict[str, Any]) -> None:
+        content = item.get("content") or ""
+        attachments = dict(item.get("attachments") or {})
         if (
             self.pending_proposal is not None
             and not attachments
-            and is_affirmative(text)
+            and is_affirmative(content)
         ):
             await self._start_background_confirm(
                 pending=self.pending_proposal,
-                content=text,
+                content=content,
                 action="message",
             )
             return
         await self._run_turn(
-            content=text,
-            action="message",
+            content=content,
+            action=item.get("action", "message"),
             attachments=attachments,
-            label="BioA 正在思考",
+            explicit_skill=item.get("explicit_skill"),
+            label=item.get("label", "BioA 正在思考"),
         )
+
+    async def _drain_pending_inputs(self) -> None:
+        while not self.busy and self._pending_inputs:
+            item = self._pending_inputs.popleft()
+            self._update_status()
+            await self._dispatch_input(item)
 
     async def _run_turn(
         self,
@@ -689,11 +962,20 @@ class BioAApp(App):
         label: str = "BioA 正在思考",
     ) -> None:
         self.busy = True
-        self.composer.disabled = True
+        # Preserve any text from a previous unfinished stream instead of
+        # wiping it from the transcript when the next turn starts.
+        self._seal_stream_widget()
+        # Keep the dialog interactive: the composer is never locked while a
+        # turn runs, so the user can type new requests/supplements (queued).
+        self.composer.disabled = False
         self._update_status("busy")
-        thinking = ThinkingIndicator(label)
+        # Animated by the single progress/UI frame timer below, so the inline
+        # renderer never gets two independent timers fighting over frames.
+        thinking = ThinkingIndicator(label, animate=False)
         self._thinking = thinking
         self._progress_queue = queue.Queue()
+        self._thinking_last_paint = 0.0
+        self._stream_last_paint = 0.0
         self.conversation.add_widget(thinking)
         if self._progress_timer is not None:
             self._progress_timer.stop()
@@ -713,10 +995,12 @@ class BioAApp(App):
         except Exception as exc:  # keep the UI alive on any backend error
             logger.exception("turn failed")
             await self._finish_error(str(exc))
+            await self._drain_pending_inputs()
             return
         self._drain_progress()
         await self._remove_thinking()
         await self._apply_turn(turn)
+        await self._drain_pending_inputs()
 
     # ------------------------------------------------------ background jobs
     async def _start_background_confirm(
@@ -749,6 +1033,7 @@ class BioAApp(App):
                 label=label,
                 skill=skill,
                 send_fn=send_message,
+                on_update=self._on_job_update_thread,
                 on_done=self._on_job_done_thread,
             )
         except Exception as exc:
@@ -757,24 +1042,38 @@ class BioAApp(App):
         self._tracked_jobs.add(job.job_id)
         self._handled_jobs.discard(job.job_id)
         self._ensure_jobs_timer()
-        self._refresh_chrome(refresh_data=False)
+        self._ensure_subagent_card(job)
+        await self._refresh_chrome(refresh_data=False)
         output_hint = f" 输出目录：{job.output_root}。" if job.output_root else ""
         self._show_system(
             Text(
-                f"已转入后台执行：{skill or job.label}（{job.job_id}）。{output_hint}"
+                f"已转入后台执行（子代理 Subagent）：{skill or job.label}"
+                f"（{job.job_id}）。{output_hint}"
                 "界面保持可交互，可继续输入；/jobs 查看进度，/status 查看状态，"
                 "/jobs cancel <id> 可取消。",
                 style=f"bold {R.INFO}",
             )
         )
-        self.call_after_refresh(self.conversation.scroll_end, animate=False)
         self.composer.focus()
+
+    def _ensure_subagent_card(self, job: JobInfo) -> SubagentCard:
+        card = self._subagent_cards.get(job.job_id)
+        if card is None:
+            card = SubagentCard(job)
+            self._subagent_cards[job.job_id] = card
+            self.conversation.add_widget(card)
+        else:
+            card.update_job(job)
+        return card
 
     def _ensure_jobs_timer(self) -> None:
         if self._jobs_timer is not None:
             return
         try:
-            self._jobs_timer = self.set_interval(0.1, self._poll_jobs)
+            # Push updates (BackgroundJobUpdated) refresh cards immediately;
+            # this slower poll is only a safety net for elapsed-time labels
+            # and missed notifications.
+            self._jobs_timer = self.set_interval(0.25, self._poll_jobs)
         except Exception:
             self._jobs_timer = None
 
@@ -786,8 +1085,11 @@ class BioAApp(App):
             return
         active_for_project = False
         signature: list[tuple[Any, ...]] = []
+        current_project = str(self.project.get("id"))
         for job in jobs:
-            if job.project_id == str(self.project.get("id")) and job.active:
+            belongs_here = job.project_id == current_project
+            tracked = job.job_id in self._tracked_jobs
+            if belongs_here and job.active:
                 active_for_project = True
                 signature.append(
                     (
@@ -796,15 +1098,21 @@ class BioAApp(App):
                         job.current_stage,
                         job.current_message,
                         job.detail,
+                        len(job.progress),
                     )
                 )
-            if job.job_id in self._tracked_jobs and job.finished:
+            # Live subagent card updates (spinner, elapsed time, stage trace).
+            if job.job_id in self._subagent_cards:
+                self._subagent_cards[job.job_id].update_job(job)
+            elif belongs_here and job.active:
+                self._ensure_subagent_card(job)
+            if tracked and job.finished:
                 if job.job_id not in self._handled_jobs:
                     self._handled_jobs.add(job.job_id)
                     self._tracked_jobs.discard(job.job_id)
                     self._schedule_job_finished(job)
             elif (
-                job.project_id == str(self.project.get("id"))
+                belongs_here
                 and job.finished
                 and job.job_id not in self._handled_jobs
             ):
@@ -824,6 +1132,8 @@ class BioAApp(App):
             except Exception:
                 pass
             self._jobs_timer = None
+        if tracked_active or active_for_project:
+            self._ensure_jobs_timer()
 
     def _on_job_done_thread(self, job: JobInfo) -> None:
         """Worker-thread completion callback -> post a UI-thread message."""
@@ -832,6 +1142,26 @@ class BioAApp(App):
         except Exception:
             # Polling in _poll_jobs remains the fallback.
             pass
+
+    def _on_job_update_thread(self, job: JobInfo) -> None:
+        """Worker-thread progress callback -> post a UI-thread message."""
+        try:
+            self.post_message(BackgroundJobUpdated(job))
+        except Exception:
+            pass
+
+    @on(BackgroundJobUpdated)
+    def _on_background_job_updated_event(self, event: BackgroundJobUpdated) -> None:
+        event.stop()
+        job = event.job
+        card = self._subagent_cards.get(job.job_id)
+        if card is None:
+            if job.project_id != str(self.project.get("id")):
+                return
+            self._ensure_subagent_card(job)
+        else:
+            card.update_job(job)
+        self._update_status()
 
     @on(BackgroundJobFinished)
     async def _on_background_job_finished_event(
@@ -866,28 +1196,40 @@ class BioAApp(App):
         self._tracked_jobs.discard(job.job_id)
         duration = f"{job.duration_s:.1f}s" if job.duration_s else ""
         suffix = f" · {duration}" if duration else ""
+        card = self._subagent_cards.get(job.job_id)
+        if card is not None:
+            card.update_job(job)
         if job.project_id != str(self.project.get("id")):
             self._show_system(
                 Text(
-                    f"后台任务 {job.job_id} 已结束（状态：{job.status}{suffix}），"
+                    f"子代理已结束：后台任务 {job.job_id}（状态：{job.status}{suffix}），"
                     f"所属项目 {job.project_id[:8]} 已更新。",
                     style=R.SUBTLE,
                 )
             )
             self._update_status()
             return
-        self._refresh_view_data()
+        await self._refresh_view_data_async()
         turn = job.result
         if job.status == "cancelled":
-            notice = f"后台任务已取消：{job.skill or job.label}（{job.job_id}{suffix}）"
+            notice = (
+                f"子代理已结束（后台任务已取消）：{job.skill or job.label}"
+                f"（{job.job_id}{suffix}）"
+            )
             style = R.WARNING
         elif job.status == "failed" or job.error or (
             turn is not None and getattr(turn, "message_type", None) == "error"
         ):
-            notice = f"后台任务失败：{job.skill or job.label}（{job.job_id}{suffix}）"
+            notice = (
+                f"子代理失败（后台任务失败）：{job.skill or job.label}"
+                f"（{job.job_id}{suffix}）"
+            )
             style = R.ERROR
         else:
-            notice = f"后台任务完成：{job.skill or job.label}（{job.job_id}{suffix}）"
+            notice = (
+                f"子代理完成（后台任务完成）：{job.skill or job.label}"
+                f"（{job.job_id}{suffix}）"
+            )
             style = R.SUCCESS
         self._show_system(Text(notice, style=f"bold {style}"))
         if turn is not None:
@@ -896,22 +1238,131 @@ class BioAApp(App):
             self.conversation.add_widget(
                 AssistantMessage(f"请求失败：{job.error}", kind="error")
             )
-        self._refresh_chrome()
-        self.call_after_refresh(self.conversation.scroll_end, animate=False)
+        await self._refresh_chrome()
+
+    def _ensure_stream_widget(self, stream_id: str) -> None:
+        if (
+            self._stream_widget is not None
+            and stream_id
+            and self._stream_id != stream_id
+        ):
+            # A new LLM generation started within the same turn: keep the
+            # previously streamed text in the transcript (Claude-style) and
+            # start a fresh bubble below it instead of erasing it.
+            self._seal_stream_widget()
+        if self._stream_widget is None:
+            widget = StreamingMessage()
+            self._stream_widget = widget
+            self._stream_id = stream_id
+            self._stream_buffer = ""
+            self.conversation.add_widget(widget)
+
+    def _seal_stream_widget(self) -> StreamingMessage | None:
+        """Freeze the active streaming bubble so its text stays visible.
+
+        Empty placeholders are removed; non-empty text is finalized in place.
+        Returns the sealed widget, if any.
+        """
+        widget = self._stream_widget
+        stream_buffer = self._stream_buffer
+        self._stream_widget = None
+        self._stream_id = None
+        self._stream_buffer = ""
+        if widget is None:
+            return None
+        if stream_buffer:
+            # Flush buffered deltas that were drained after the last paint so
+            # the sealed bubble keeps every token already produced.
+            try:
+                widget.set_text(stream_buffer)
+            except Exception:
+                pass
+        if not (widget._stream_text or "").strip():
+            try:
+                widget.remove()
+            except Exception:
+                pass
+            return widget
+        try:
+            widget.seal()
+        except Exception:
+            logger.debug("failed to seal streamed message", exc_info=True)
+        return widget
+
+    def _apply_usage_event(self, event: dict[str, Any]) -> None:
+        prompt = max(0, int(event.get("prompt_tokens") or 0))
+        completion = max(0, int(event.get("completion_tokens") or 0))
+        total = max(0, int(event.get("total_tokens") or 0))
+        if total == 0:
+            total = prompt + completion
+        if prompt == 0 and completion == 0 and total == 0:
+            return
+        self.token_usage["prompt_tokens"] += prompt
+        self.token_usage["completion_tokens"] += completion
+        self.token_usage["total_tokens"] += total
+        self.token_usage["calls"] += 1
+        if self._mounted:
+            self._update_status()
 
     def _drain_progress(self) -> None:
         """Apply queued worker-thread progress events on the UI thread."""
         thinking = self._thinking
+        stream_changed = False
         while True:
             try:
                 event = self._progress_queue.get_nowait()
             except queue.Empty:
                 break
+            etype = event.get("type") if isinstance(event, dict) else None
+            if etype == "stream_start":
+                stream_id = str(event.get("stream_id") or "")
+                if (
+                    self._stream_widget is not None
+                    and stream_id
+                    and self._stream_id
+                    and self._stream_id != stream_id
+                ):
+                    self._seal_stream_widget()
+                if self._stream_widget is None and stream_id:
+                    self._stream_id = stream_id
+                continue
+            if etype == "stream_delta":
+                piece = str(event.get("text") or "")
+                if not piece:
+                    continue
+                self._ensure_stream_widget(str(event.get("stream_id") or ""))
+                self._stream_buffer += piece
+                stream_changed = True
+                continue
+            if etype == "stream_end":
+                continue
+            if etype == "usage":
+                self._apply_usage_event(event)
+                continue
             if thinking is not None:
                 try:
                     thinking.apply_event(event)
                 except Exception:
                     logger.debug("failed to apply progress event", exc_info=True)
+        now = time.monotonic()
+        if stream_changed and self._stream_widget is not None:
+            try:
+                self._stream_widget.set_text(self._stream_buffer)
+                self._stream_last_paint = now
+                # Auto-follow is handled by Conversation's scroll anchor, so
+                # no extra scroll_end repaint is scheduled here.
+            except Exception:
+                logger.debug("failed to update streaming message", exc_info=True)
+        if (
+            thinking is not None
+            and thinking is self._thinking
+            and now - self._thinking_last_paint >= 0.12
+        ):
+            self._thinking_last_paint = now
+            try:
+                thinking.tick()
+            except Exception:
+                logger.debug("failed to animate thinking indicator", exc_info=True)
 
     async def _remove_thinking(self) -> None:
         timer = self._progress_timer
@@ -932,12 +1383,13 @@ class BioAApp(App):
 
     async def _finish_error(self, message: str) -> None:
         await self._remove_thinking()
+        self._seal_stream_widget()
         self.busy = False
         self.composer.disabled = False
         self.conversation.add_widget(
             AssistantMessage(f"请求失败：{message}", kind="error")
         )
-        self._refresh_chrome()
+        await self._refresh_chrome()
         self._update_status("error")
         self.composer.focus()
 
@@ -948,7 +1400,12 @@ class BioAApp(App):
         from_background: bool = False,
         keep_pending: bool = False,
     ) -> None:
+        stream_widget = None if from_background else self._stream_widget
         if turn.proposal and turn.awaiting_approval:
+            # Keep any explanation streamed before the proposal visible above
+            # the confirmation card instead of deleting it.
+            if not from_background:
+                self._seal_stream_widget()
             if (
                 not from_background
                 and self.active_card is not None
@@ -975,38 +1432,104 @@ class BioAApp(App):
                 status = "superseded"
             await self.active_card.mark_resolved(status)
             self.active_card = None
-        if not (turn.state == "cancelled" and turn.assistant.strip() in (
+        if turn.state == "cancelled" and turn.assistant.strip() in (
             "已取消待确认的分析方案。",
-        )):
-            kind = turn.message_type
-            if kind not in ("text", "question", "result", "error"):
-                kind = "text"
-            meta = {
-                "skill": turn.skill,
-                "task_id": turn.task_id,
-                "state": turn.state,
-                "execution": turn.execution,
-                "execution_ok": turn.execution_ok,
-            }
+        ):
+            if not from_background:
+                self._seal_stream_widget()
+            return
+        kind = turn.message_type
+        if kind not in ("text", "question", "result", "error"):
+            kind = "text"
+        meta = {
+            "skill": turn.skill,
+            "task_id": turn.task_id,
+            "state": turn.state,
+            "execution": turn.execution,
+            "execution_ok": turn.execution_ok,
+            "usage": turn.usage,
+        }
+        artifacts = turn.artifacts if kind == "result" else None
+        if stream_widget is not None and not from_background:
+            self._stream_widget = None
+            self._stream_id = None
+            self._stream_buffer = ""
+            streamed = (getattr(stream_widget, "_stream_text", "") or "").strip()
+            final_text = (turn.assistant or "").strip()
+            if (
+                not streamed
+                or not final_text
+                or streamed in final_text
+                or final_text in streamed
+            ):
+                # Finalize the live bubble IN PLACE so the streamed text keeps
+                # its exact layout and does not collapse/reflow on completion.
+                await stream_widget.finalize(
+                    turn.assistant,
+                    kind=kind,
+                    artifacts=artifacts,
+                    meta=meta,
+                    image=turn.image,
+                )
+            else:
+                # What the user watched being streamed is authoritative context:
+                # keep it in the transcript and append the final reply below.
+                stream_widget.seal()
+                widget = AssistantMessage(
+                    turn.assistant,
+                    kind=kind,
+                    artifacts=artifacts,
+                    meta=meta,
+                    image=turn.image,
+                )
+                self.conversation.add_widget(widget)
+        else:
+            # Background results must never disturb a foreground stream that
+            # is still receiving tokens.
             widget = AssistantMessage(
                 turn.assistant,
                 kind=kind,
-                artifacts=turn.artifacts if kind == "result" else None,
+                artifacts=artifacts,
                 meta=meta,
+                image=turn.image,
             )
             self.conversation.add_widget(widget)
+        if (
+            turn.image
+            and turn.intent == "display_image"
+            and not from_background
+            and self.settings.env != "test"
+            and os.environ.get("BIOA_IMAGE_FULLSCREEN", "1")
+            .strip()
+            .lower()
+            not in ("0", "false", "no", "off")
+            and not getattr(
+                getattr(self, "_driver", None), "is_headless", False
+            )
+        ):
+            await self._open_fullscreen_image(turn.image)
+
+    async def _open_fullscreen_image(self, image: dict[str, Any]) -> None:
+        try:
+            from bioa.ui.terminal_image import show_image_viewer
+
+            show_image_viewer(self, image)
+        except Exception:
+            logger.debug("fullscreen image viewer failed", exc_info=True)
+        finally:
+            self.composer.focus()
 
     async def _apply_turn(self, turn: TurnResult) -> None:
         self.busy = False
         keep_pending = (
-            turn.intent == "set_output_dir" and self.pending_proposal is not None
+            turn.intent in ("set_output_dir", "display_image", "inspect_file")
+            and self.pending_proposal is not None
         )
         await self._render_turn_message(turn, keep_pending=keep_pending)
         self.composer.disabled = False
-        self._refresh_chrome()
+        await self._refresh_chrome()
         if turn.message_type == "error":
             self._update_status("error")
-        self.call_after_refresh(self.conversation.scroll_end, animate=False)
         self.composer.focus()
 
     # ----------------------------------------------------------------- commands
@@ -1015,6 +1538,16 @@ class BioAApp(App):
         cmd = parts[0].lower()
         cmd = _ALIASES.get(cmd, cmd)
         arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd == "/select":
+            self.action_toggle_selection_mode()
+            return
+        if cmd == "/shell":
+            if self.busy:
+                self._flash_status("分析进行中，完成后再切换到 shell 模式")
+                return
+            self._shell_mode_requested = True
+            self.exit()
+            return
         if cmd not in _COMMAND_NAMES and cmd != "/exit":
             self._show_system(
                 Text(f"未知命令：{parts[0]}。输入 /help 查看可用命令。", style=R.WARNING)
@@ -1040,18 +1573,18 @@ class BioAApp(App):
         elif cmd == "/reset":
             await self._cmd_reset(arg)
         elif cmd == "/files":
-            self._refresh_view_data()
+            await self._refresh_view_data_async()
             self._show_system(self._panel("数据文件", R.files_renderable(self.view)))
         elif cmd == "/context":
-            self._refresh_view_data()
+            await self._refresh_view_data_async()
             self._show_system(self._panel("上下文记忆", R.context_renderable(self.view)))
         elif cmd == "/artifacts":
-            self._refresh_view_data()
+            await self._refresh_view_data_async()
             self._show_system(
                 self._panel("分析产物", R.artifact_table(self.view.get("artifacts", [])))
             )
         elif cmd == "/tasks":
-            self._refresh_view_data()
+            await self._refresh_view_data_async()
             self._show_system(self._panel("任务记录", R.tasks_renderable(self.view)))
         elif cmd == "/jobs":
             self._cmd_jobs(arg)
@@ -1069,7 +1602,7 @@ class BioAApp(App):
         elif cmd == "/cancel":
             await self._cancel_proposal()
         elif cmd == "/status":
-            self._refresh_view_data()
+            await self._refresh_view_data_async()
             self._show_system(
                 R.status_summary(
                     self.project,
@@ -1087,10 +1620,13 @@ class BioAApp(App):
                 self._flash_status("正在运行，请稍候…")
                 return
             self.conversation.add_widget(UserMessage("/report", classes="msg-user"))
-            await self._run_turn(
-                content="生成专业分析结果 HTML 报告（NSFChelp 风格）",
-                action="message",
-                label="正在生成专业分析报告",
+            self._schedule_input(
+                {
+                    "content": "生成专业分析结果 HTML 报告（NSFChelp 风格）",
+                    "action": "message",
+                    "attachments": {},
+                    "label": "正在生成专业分析报告",
+                }
             )
         elif cmd == "/clear":
             await self._clear_screen()
@@ -1103,34 +1639,30 @@ class BioAApp(App):
                 return
             self.exit()
 
-    def _copy_fallback_path(self) -> Path | None:
-        try:
-            return Path(self.settings.data_dir) / "clipboard" / "last_copy.txt"
-        except Exception:
-            return None
-
     def _copy_payload(self, text: str, label: str) -> None:
-        result = copy_with_fallback(self, text, self._copy_fallback_path())
-        fallback = result.get("fallback")
-        suffix = ""
-        if fallback:
-            suffix = f"；备用副本：{fallback}"
-        if result.get("system"):
-            self._show_system(
-                Text(f"已复制{label}到剪贴板（系统剪贴板，{len(text)} 字符{suffix}）。", style=R.SUCCESS)
-            )
-        elif result.get("terminal"):
+        try:
+            outcome = copy_text_detailed(self, text)
+        except Exception:
+            outcome = CopyOutcome()
+        if outcome.system:
             self._show_system(
                 Text(
-                    f"已复制{label}到剪贴板（终端 OSC 52，{len(text)} 字符{suffix}）。"
-                    "若终端未接收，可按 F2 切换到终端选择模式后用鼠标复制。",
+                    f"已复制{label}到剪贴板（系统剪贴板，{len(text)} 字符）。",
+                    style=R.SUCCESS,
+                )
+            )
+        elif outcome.terminal or outcome.internal:
+            self._show_system(
+                Text(
+                    f"已复制{label}到剪贴板（{len(text)} 字符，已发送终端 OSC 52）。"
+                    "若在其他窗口无法粘贴，按 F2 切换终端原生选择模式后用鼠标拖选复制。",
                     style=R.SUCCESS,
                 )
             )
         else:
             self._show_system(
                 Text(
-                    f"未能写入系统剪贴板，内容已保存到备用文件：{fallback or '（不可用）'}",
+                    "未能写入剪贴板；按 F2 切换终端原生选择模式后用鼠标拖选复制。",
                     style=R.WARNING,
                 )
             )
@@ -1167,7 +1699,7 @@ class BioAApp(App):
         self._copy_payload(text, label)
 
     async def _cmd_cd(self, arg: str) -> None:
-        """Switch the working directory without naming/binding a project."""
+        """Switch (and create if needed) the working directory."""
         if self.busy:
             self._flash_status("正在运行，请稍候…")
             return
@@ -1181,7 +1713,9 @@ class BioAApp(App):
             root = self.project.get("data_root")
             self._show_system(
                 Text(
-                    f"当前工作目录：{root}" if root else "当前未选择工作目录。用法：/cd <目录>",
+                    f"当前工作目录：{root}\n用法：/cd <目录>（目录不存在时会自动创建）"
+                    if root
+                    else "当前未选择工作目录。用法：/cd <目录>（目录不存在时会自动创建）",
                     style=R.SUBTLE if root else R.WARNING,
                 )
             )
@@ -1191,35 +1725,36 @@ class BioAApp(App):
         if not candidate.is_absolute():
             base = Path(self.project.get("data_root") or Path.cwd())
             candidate = base / candidate
+        existed = candidate.exists()
         try:
             info = await asyncio.to_thread(
-                set_data_root, str(self.project["id"]), str(candidate)
+                set_data_root, str(self.project["id"]), str(candidate), create=True
             )
         except Exception as exc:
             self._show_system(Text(f"切换工作目录失败：{exc}", style=R.ERROR))
             return
         self.project["data_root"] = info.data_root
-        self._refresh_chrome()
+        await self._refresh_chrome()
         file_count = len(self.view.get("files", []))
         detail = (
             f"发现 {file_count} 个数据文件"
             if file_count
             else "暂未发现支持的数据文件"
         )
+        prefix = "已创建并切换工作目录" if not existed else "已切换工作目录"
         self._show_system(
             Text(
-                f"已切换工作目录：{info.data_root}（{detail}）",
+                f"{prefix}：{info.data_root}（{detail}）",
                 style=R.SUCCESS,
             )
         )
-        self.call_after_refresh(self.conversation.scroll_end, animate=False)
         self.composer.focus()
 
     async def _cmd_output(self, arg: str) -> None:
         """View or set the unified results directory for all skills."""
         raw = arg.strip().strip('"').strip("'")
         if not raw:
-            self._refresh_view_data()
+            await self._refresh_view_data_async()
             out = self.view.get("output_dir") or self.project.get("output_dir") or "（未设置）"
             mode = "自定义" if self.view.get("output_dir_custom") else "默认"
             self._show_system(
@@ -1236,8 +1771,8 @@ class BioAApp(App):
         except Exception as exc:
             self._show_system(Text(f"设置输出目录失败：{exc}", style=R.ERROR))
             return
-        self._refresh_view_data()
-        self._refresh_chrome(refresh_data=False)
+        await self._refresh_view_data_async()
+        await self._refresh_chrome(refresh_data=False)
         out = self.view.get("output_dir") or self.project.get("output_dir") or "（未设置）"
         if raw.lower() in ("default", "reset", "auto"):
             message = f"已恢复默认输出目录：{out}（所有技能写入同一目录）"
@@ -1247,7 +1782,6 @@ class BioAApp(App):
                 "（所有技能产物直接写入该目录，不再按技能分文件夹）"
             )
         self._show_system(Text(message, style=R.SUCCESS))
-        self.call_after_refresh(self.conversation.scroll_end, animate=False)
         self.composer.focus()
 
     def _cmd_jobs(self, arg: str) -> None:
@@ -1334,6 +1868,17 @@ class BioAApp(App):
             return
         name = tokens[0]
         data_root = " ".join(tokens[1:]) if len(tokens) > 1 else None
+        if data_root:
+            candidate = Path(data_root).expanduser()
+            if not candidate.is_absolute():
+                base = Path(self.project.get("data_root") or Path.cwd())
+                candidate = base / candidate
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+                data_root = str(candidate.resolve())
+            except OSError as exc:
+                self._show_system(Text(f"创建数据目录失败：{exc}", style=R.ERROR))
+                return
         try:
             info = await asyncio.to_thread(create_project, name, data_root)
         except Exception as exc:
@@ -1341,7 +1886,7 @@ class BioAApp(App):
             return
         await self._switch_project(info, notice=f"已创建并切换到项目：{info.name}")
         if data_root:
-            self._refresh_chrome()
+            await self._refresh_chrome()
 
     async def _cmd_use(self, arg: str) -> None:
         if self.active_jobs:
@@ -1417,7 +1962,6 @@ class BioAApp(App):
                 next_info = await asyncio.to_thread(resolve_project, None)
             await self._switch_project(next_info)
         self._show_system(R.cleanup_result_text(result))
-        self.call_after_refresh(self.conversation.scroll_end, animate=False)
 
     async def _cmd_reset(self, arg: str) -> None:
         if self.active_jobs:
@@ -1469,11 +2013,10 @@ class BioAApp(App):
             self.attachments.clear()
             self.input_area.set_attachments(self.attachments)
             self._load_input_history()
-            self._refresh_chrome()
+            await self._refresh_chrome()
             await self._load_transcript()
             self._update_status()
             self._show_system(R.cleanup_result_text(result))
-            self.call_after_refresh(self.conversation.scroll_end, animate=False)
             self.composer.focus()
         else:
             self._show_system(R.cleanup_result_text(result))
@@ -1546,11 +2089,12 @@ class BioAApp(App):
         self.attachments.clear()
         self.input_area.set_attachments(self.attachments)
         self._load_input_history()
-        self._refresh_view_data()
+        await self._refresh_view_data_async()
         self.topbar.update_bar(
             self.project, self.settings, pending=bool(self.pending_proposal)
         )
-        self.sidebar.set_view(self.view)
+        if self.sidebar.display:
+            self.sidebar.set_view(self.view, force=True)
         await self._load_transcript()
         self._update_status()
         if notice:
@@ -1558,18 +2102,100 @@ class BioAApp(App):
         self.composer.focus()
 
     # ---------------------------------------------------------------- actions
+    def _scroll_conversation(self, direction: str) -> None:
+        conversation = getattr(self, "conversation", None)
+        if conversation is None:
+            return
+        if direction == "page_up":
+            conversation.scroll_page_up(animate=False)
+        elif direction == "page_down":
+            conversation.scroll_page_down(animate=False)
+        elif direction == "line_up":
+            conversation.scroll_relative(y=-3, animate=False)
+        elif direction == "line_down":
+            conversation.scroll_relative(y=3, animate=False)
+        elif direction == "top":
+            conversation.scroll_home(animate=False)
+        elif direction == "bottom":
+            conversation.scroll_end(animate=False)
+
+    def action_scroll_conversation_up(self) -> None:
+        self._scroll_conversation("page_up")
+
+    def action_scroll_conversation_down(self) -> None:
+        self._scroll_conversation("page_down")
+
+    def action_scroll_conversation_line_up(self) -> None:
+        self._scroll_conversation("line_up")
+
+    def action_scroll_conversation_line_down(self) -> None:
+        self._scroll_conversation("line_down")
+
+    def action_scroll_conversation_top(self) -> None:
+        self._scroll_conversation("top")
+
+    def action_scroll_conversation_bottom(self) -> None:
+        self._scroll_conversation("bottom")
+
+    def _widget_contains_pointer(self, widget: Any, event: events.MouseEvent) -> bool:
+        try:
+            target, _ = self.get_widget_at(event.x, event.y)
+        except Exception:
+            return False
+        node: Any = target
+        while node is not None:
+            if node is widget:
+                return True
+            node = getattr(node, "parent", None)
+        return False
+
+    def _handle_mouse_scroll(self, event: events.MouseEvent, delta: int) -> None:
+        if not getattr(self, "_mounted", False):
+            return
+        conversation = getattr(self, "conversation", None)
+        if conversation is None:
+            return
+        if (
+            getattr(self, "sidebar", None) is not None
+            and self.sidebar.display
+            and self._widget_contains_pointer(self.sidebar, event)
+        ):
+            self.sidebar.scroll_relative(y=delta, animate=False)
+        elif (
+            getattr(self, "slash_menu", None) is not None
+            and self.slash_menu.display
+            and self._widget_contains_pointer(self.slash_menu, event)
+        ):
+            self.slash_menu.scroll_relative(y=delta, animate=False)
+        else:
+            conversation.scroll_relative(y=delta, animate=False)
+        event.stop()
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        self._handle_mouse_scroll(event, max(1, event.delta_y * 3))
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        self._handle_mouse_scroll(event, -max(1, event.delta_y * 3))
+
     def action_toggle_sidebar(self) -> None:
         self._sidebar_user_toggled = True
-        self._set_sidebar_visible(not self.sidebar.display)
+        visible = not self.sidebar.display
+        self._set_sidebar_visible(visible)
+        if visible:
+            self.sidebar.set_view(self.view, force=True)
 
     async def _clear_screen(self) -> None:
         await self.conversation.remove_children()
         self.active_card = None
+        self._subagent_cards = {}
+        self._stream_widget = None
+        self._stream_id = None
+        self._stream_buffer = ""
         await self.conversation.mount(
             WelcomeBanner(self.project, self.view, classes="welcome-banner")
         )
         if self.pending_proposal:
-            self._refresh_view_data()
+            await self._refresh_view_data_async()
             if self.pending_proposal:
                 card = ProposalCard(
                     self.pending_proposal["proposal"],
@@ -1578,6 +2204,9 @@ class BioAApp(App):
                 )
                 self.active_card = card
                 await self.conversation.mount(card)
+        for job in self.active_jobs:
+            self._ensure_subagent_card(job)
+        self.conversation.anchor()
 
     async def action_clear_screen(self) -> None:
         if self.busy:
@@ -1589,7 +2218,213 @@ class BioAApp(App):
     async def action_show_help(self) -> None:
         self._show_system(R.help_renderable())
 
-    def _copy_active_selection(self) -> bool:
+    def _selected_screen_text(self) -> str:
+        """Extract mouse-selected text from the conversation transcript."""
+        try:
+            text = self.screen.get_selected_text()
+        except Exception:
+            text = None
+        if text:
+            return text
+        # Fallback: walk Textual's selection map directly in case a widget
+        # container returns None while its child holds the actual selection.
+        chunks: list[str] = []
+        try:
+            selections = dict(self.screen.selections)
+        except Exception:
+            selections = {}
+        for widget, selection in selections.items():
+            getter = getattr(widget, "get_selection", None)
+            if not callable(getter):
+                continue
+            try:
+                result = getter(selection)
+            except Exception:
+                continue
+            if result is None:
+                continue
+            selected, ending = result
+            if selected:
+                chunks.append(selected + (ending or ""))
+        return "".join(chunks).rstrip("\n")
+
+    def _set_terminal_selection_mode(self, enabled: bool) -> None:
+        """Toggle terminal-native mouse selection by releasing mouse capture."""
+        self._terminal_selection_mode = enabled
+        driver = getattr(self, "_driver", None)
+        if driver is None:
+            return
+        if enabled:
+            sequence = (
+                "\x1b[?1000l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?1016l"
+            )
+        else:
+            sequence = "\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h"
+            if getattr(driver, "_mouse_pixels", False):
+                sequence += "\x1b[?1016h"
+        try:
+            driver.write(sequence)
+            flush = getattr(driver, "flush", None)
+            if callable(flush):
+                flush()
+        except Exception:
+            pass
+
+    def _driver_is_headless(self) -> bool:
+        driver = getattr(self, "_driver", None)
+        try:
+            return bool(getattr(driver, "is_headless", False))
+        except Exception:
+            return False
+
+    def _maybe_auto_switch_native_selection(self) -> bool:
+        """Switch to terminal-native selection once when OSC 52 is unverified.
+
+        On remote SSH clients that drop OSC 52 (MobaXterm, PuTTY, Xshell, ...)
+        Textual's mouse capture prevents the terminal from selecting text
+        natively, so copied text would only land in BioA's internal clipboard.
+        Releasing mouse capture lets the terminal copy into the OS clipboard.
+        """
+        if not self._auto_native_fallback:
+            return False
+        if self._terminal_selection_mode:
+            return False
+        if self._driver_is_headless():
+            return False
+        if terminal_likely_supports_osc52():
+            return False
+        self._auto_native_fallback = False
+        self._set_terminal_selection_mode(True)
+        try:
+            self.screen.clear_selection()
+        except Exception:
+            pass
+        self._last_auto_selection_sig = None
+        try:
+            self._update_status()
+        except Exception:
+            pass
+        self._show_system(
+            Text(
+                "检测到当前终端可能不支持 OSC 52（如 MobaXterm / PuTTY / Xshell 等 SSH 客户端），"
+                "刚复制的内容只在 BioA 内有效。已自动切换为终端原生选择模式："
+                "请重新用鼠标拖选文本，再用终端复制快捷键（Ctrl+Shift+C / Ctrl+Insert / 右键“复制”）"
+                "即可粘贴到其他窗口。按 F2 或输入 /select 可恢复 TUI 鼠标操作（本会话不再自动切换）。",
+                style=R.WARNING,
+            )
+        )
+        return True
+
+    def action_toggle_selection_mode(self) -> None:
+        # An explicit toggle means the user picked a mode; stop auto-switching.
+        self._auto_native_fallback = False
+        enabled = not self._terminal_selection_mode
+        self._set_terminal_selection_mode(enabled)
+        if enabled:
+            try:
+                self.screen.clear_selection()
+            except Exception:
+                pass
+            self._last_auto_selection_sig = None
+            self._show_system(
+                Text(
+                    "已开启终端原生选择模式：用鼠标拖选文本后，"
+                    "使用终端自带的复制方式（自动复制 / 右键“复制” / Ctrl+Shift+C / Ctrl+Insert / Cmd+C）"
+                    "即可复制到任何其他窗口；按 F2 或输入 /select 可恢复 TUI 鼠标操作。",
+                    style=R.SUCCESS,
+                )
+            )
+        else:
+            self._show_system(
+                Text(
+                    "已恢复 TUI 鼠标操作（滚轮滚动、拖选松开自动复制，也可按 Ctrl+C / Ctrl+Shift+C 复制）。",
+                    style=R.MUTED,
+                )
+            )
+        try:
+            self._update_status()
+        except Exception:
+            pass
+        self.call_after_refresh(self.composer.focus)
+
+    def _selection_signature(self) -> Any | None:
+        try:
+            selections = self.screen.selections
+        except Exception:
+            return None
+        if not selections:
+            return None
+        try:
+            return tuple(
+                (id(widget), repr(selection))
+                for widget, selection in selections.items()
+            )
+        except Exception:
+            return None
+
+    def on_text_selected(self, event: events.TextSelected) -> None:
+        """Auto-copy transcript selections as soon as the mouse is released."""
+        if not self._selection_copy_enabled or self._terminal_selection_mode:
+            return
+        signature = self._selection_signature()
+        if signature is None:
+            # Clicking elsewhere cleared the selection; allow re-copying the
+            # same range with a fresh drag later.
+            self._last_auto_selection_sig = None
+            return
+        if signature == self._last_auto_selection_sig:
+            # Selection did not change (e.g. clicking the scrollbar keeps the
+            # old selection); do not overwrite the user's clipboard again.
+            return
+        try:
+            if self._copy_screen_selection(clear=False, notify=True):
+                self._last_auto_selection_sig = signature
+        except Exception:
+            logger.debug("failed to auto-copy selection", exc_info=True)
+
+    def _copy_screen_selection(self, *, clear: bool = False, notify: bool = True) -> bool:
+        """Copy mouse-selected transcript text to the clipboard."""
+        text = self._selected_screen_text()
+        if not text or not text.strip():
+            return False
+        try:
+            outcome = copy_text_detailed(self, text)
+        except Exception:
+            outcome = CopyOutcome()
+        copied = outcome.system or outcome.terminal or outcome.internal
+        if clear:
+            try:
+                self.screen.clear_selection()
+            except Exception:
+                pass
+            self._last_auto_selection_sig = None
+        if notify:
+            switched = False
+            if not outcome.system:
+                switched = self._maybe_auto_switch_native_selection()
+            if switched:
+                self._flash_status(
+                    "已切换终端原生选择模式 · 请重新拖选后按终端复制快捷键",
+                    R.WARNING,
+                )
+            elif outcome.system:
+                self._flash_status(
+                    f"已复制选中内容（{len(text)} 字符）",
+                    R.SUCCESS,
+                )
+            elif copied:
+                self._flash_status(
+                    f"已复制选中内容（{len(text)} 字符）· 外部粘贴失败按 F2",
+                    R.SUCCESS,
+                )
+            else:
+                self._flash_status(
+                    "未能写入系统剪贴板；按 F2 切换终端原生选择模式",
+                    R.WARNING,
+                )
+        return True
+
+    def _copy_active_selection(self, *, clear: bool = True) -> bool:
         """Copy selected text from the composer or conversation transcript."""
         try:
             selected = self.composer.selected_text
@@ -1597,64 +2432,46 @@ class BioAApp(App):
             selected = ""
         if selected:
             try:
-                copy_with_fallback(self, selected, self._copy_fallback_path())
+                outcome = copy_text_detailed(self, selected)
             except Exception:
-                pass
+                outcome = CopyOutcome()
             try:
                 self.composer.move_cursor(self.composer.cursor_location)
             except Exception:
                 pass
-            self._flash_status(f"已复制选中内容（{len(selected)} 字符）", R.SUCCESS)
+            switched = False
+            if not outcome.system:
+                switched = self._maybe_auto_switch_native_selection()
+            if switched:
+                self._flash_status(
+                    "已切换终端原生选择模式 · 请重新拖选后按终端复制快捷键",
+                    R.WARNING,
+                )
+            elif outcome.system:
+                self._flash_status(
+                    f"已复制选中内容（{len(selected)} 字符）",
+                    R.SUCCESS,
+                )
+            elif outcome.terminal or outcome.internal:
+                self._flash_status(
+                    f"已复制选中内容（{len(selected)} 字符）· 外部粘贴失败按 F2",
+                    R.SUCCESS,
+                )
+            else:
+                self._flash_status(
+                    "未能写入系统剪贴板；按 F2 切换终端原生选择模式",
+                    R.WARNING,
+                )
             return True
-        try:
-            screen_selected = self.screen.get_selected_text()
-        except Exception:
-            screen_selected = None
-        if screen_selected:
-            try:
-                copy_with_fallback(self, screen_selected, self._copy_fallback_path())
-            except Exception:
-                pass
-            try:
-                self.screen.clear_selection()
-            except Exception:
-                pass
-            self._flash_status(
-                f"已复制选中内容（{len(screen_selected)} 字符）", R.SUCCESS
-            )
-            return True
-        return False
+        return self._copy_screen_selection(clear=clear, notify=True)
 
     def action_copy_selection(self) -> None:
-        if not self._copy_active_selection():
-            self._flash_status(
-                "没有选中的文本；拖动可选中，或用 /copy 复制全部对话；F2 可切换终端选择模式", R.MUTED
-            )
-
-    def action_toggle_selection_mode(self) -> None:
-        """Toggle terminal-native mouse selection (bypass Textual mouse capture)."""
-        self._terminal_selection_mode = not self._terminal_selection_mode
-        driver = getattr(self, "_driver", None)
-        if driver is not None:
-            try:
-                if self._terminal_selection_mode:
-                    driver.write("\x1b[?1000l\x1b[?1003l\x1b[?1015l\x1b[?1006l")
-                else:
-                    driver.write("\x1b[?1000h\x1b[?1003h\x1b[?1015h\x1b[?1006h")
-            except Exception:
-                pass
-        if self._terminal_selection_mode:
-            self._flash_status(
-                "终端选择模式：可用鼠标拖选并复制；按 F2 恢复 TUI 鼠标操作", R.SUCCESS
-            )
-        else:
-            self._flash_status("已恢复 TUI 鼠标操作", R.MUTED)
+        """Explicit copy shortcut (Ctrl+Shift+C / Cmd+C)."""
+        if not self._copy_active_selection(clear=True):
+            self._flash_status("当前没有选中的内容", R.MUTED)
 
     def action_interrupt(self) -> None:
         if self._copy_active_selection():
-            return
-        if self.busy:
-            self._flash_status("分析正在运行，请等待完成")
             return
         if self.composer.text:
             self.composer.load_text("")
@@ -1662,6 +2479,11 @@ class BioAApp(App):
             self._history_index = None
             self._history_draft = ""
             self.composer.focus()
+            return
+        if self.busy:
+            self._flash_status(
+                "当前步骤运行中；可继续输入补充需求（自动排队），后台任务用 /jobs cancel 取消"
+            )
             return
         if self.active_jobs:
             self._flash_status(

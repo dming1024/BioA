@@ -62,6 +62,10 @@ params:
       type: number
       default: 0
       description: "Total download size cap in MiB (0 = unlimited); files exceeding the cap are skipped with a warning."
+    workers:
+      type: integer
+      default: 8
+      description: "Concurrent download workers (default 8; 1 = sequential). GDC per-file downloads are slow, so parallelism cuts whole-project download time substantially."
     base_url:
       type: string
       default: "https://api.gdc.cancer.gov"
@@ -169,6 +173,8 @@ TCGA barcode 命名的独立表达文件，并生成 `sample_metadata.csv` 与�
   controlled-access BAM/FASTQ 或原始测序数据。
 - 默认下载整个项目所有匹配样本，数据量可能较大（数百个文件、数 GB）；可用
   `max_files` / `max_total_mb` / `sample_types` 限制范围。
+- 默认使用 `workers=8` 并发下载并在 stderr 输出进度（已完成/总数、MiB、复用缓存数与预计剩余时间）；
+  任务被中断后重新运行会校验历史运行中已完整下载的文件并复用（manifest 中记录 `reused_count`）。
 - 只做下载、命名、MD5 校验、样本元数据与清单记录；不做合并、标准化或统计分析。
 - 使用 GDC REST API：`/projects/{project}`、`/files`、`/data/{file_id}`；`base_url`
   仅用于镜像或本地测试。

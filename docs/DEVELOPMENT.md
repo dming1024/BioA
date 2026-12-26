@@ -32,6 +32,10 @@ BioA/
 │   │   ├── base.py               # SQLAlchemy 引擎/Session
 │   │   ├── models.py             # Project/Task/Artifact/Provenance/ProjectContext 等
 │   │   └── enums.py              # 状态枚举与约束
+│   ├── data/
+│   │   ├── group_table.py        # 样本/分组列识别（按取值排序）与分组筛选解析
+│   │   ├── selection.py          # 统一数据子集选择 bioa.sample_selection/v1
+│   │   ├── profiles.py / dataset_spec.py / profiler.py / adapter.py / interview.py / table_io.py
 │   ├── skills/
 │   │   ├── contract.py           # skill.md 契约解析/校验（inputs/params/outputs/environment/handoff）
 │   │   ├── registry.py           # 技能发现（内置 + 社区目录）
@@ -95,8 +99,8 @@ BioA/
          （继承项目输入/参数/产物；特殊处理 style 对象合并）
       5. 查询缺失输入（规则匹配/LLM 匹配）；必要时追问
       6. _proposal_from_context()
-         - compute_readiness + 输入体检/适配（preflight/adapters）
-         - 构建 proposal（inputs/params/defaults/warnings/adaptation）
+         - compute_readiness + 数据子集选择（分组/样本筛选）+ 输入体检/适配（preflight/adapters）
+         - 构建 proposal（inputs/params/defaults/warnings/adaptation/sample_selection）
          - 分析环境解析 EnvManager.resolve()：
              已有 profile 环境 / 已有可用 R / 需要懒创建 → 写入 analysis_environment + warning
          - 缺失 R 包预检 → missing_r_packages + warning
@@ -219,6 +223,105 @@ handoff:
   `style/figures/highlight_genes` 并生成 `metadata.json`。
 - `dependencies.r_packages` 使用逻辑包名；Conda 映射在 `r_packages.CONDA_PACKAGE_MAP` /
   `env_manager` 统一维护。
+
+### 4.1 数据子集选择（Sample / Group Selection，跨技能一等能力）
+
+用户可以在分析前从数据集中选择一部分样本/分组，不需要修改原始数据，也不需要
+LLM 生成转换代码：
+
+```text
+❯ 请使用如下14例样本的基因表达数据进行PCA分析，即Cancer(10) + Benign(4)，剔除 Surveillance(1)
+❯ 只使用样本 ST-1, ST-2, ST-5 做 PCA
+❯ 使用 ST-1 到 ST-5 做质控
+❯ 只保留 Cancer 和 Benign 组并排除 ST-15
+❯ 只分析 Cancer 组的数据做 PCA
+❯ 只分析其中两个分组（未指明时 BioA 列出可选分组并追问）
+❯ 取消筛选，使用全部样本重新做 PCA
+```
+
+#### 架构与代码位置
+
+| 层 | 位置 | 职责 |
+|---|---|---|
+| 列识别/分组解析 | `bioa/data/group_table.py` | 按实际取值与字段权重识别 sample/group 列（例如 `cancer_status` 优先于常量 `tissue`）；解析分组包含/排除、单分组/两组/“指定分组”与计数标注（`Cancer(10)`）；未指明分组时的澄清追问 |
+| 统一选择 schema | `bioa/data/selection.py` | `bioa.sample_selection/v1`；解析样本 ID 列表、区间、排除、中英文表达；合并分组+样本约束；校验已持久化选择；生成展示文本 |
+| 通用角色识别/预处理 | `bioa/data/preprocessing.py` | `inspect_input_roles` 识别矩阵（counts/expression/generic 数值矩阵）、分组表（canonical/generic metadata/traits）、样本表、目录；`build_selection_scope` 聚合可用分组/样本；`apply_sample_selection` 对**所有相关输入**同步过滤（矩阵列/行、元数据行），保留额外协变量列；宽表分组等先规范化的 fallback 在 preflight 完成 |
+| 修复建议 | `bioa/data/remediation.py` | 按 issue code 输出可执行的处理建议（缺失值、重复基因/样本、样本 ID 不一致、`.xls`、series_matrix、ranked list 等），阻断消息附带“处理建议”；不静默修改数据语义 |
+| 格式适配 | `bioa/execution/adapters.py`、`preflight.py` | XLSX 读取并转 CSV 规范化副本、`.xls` 明确提示另存；转置/注释列/宽表分组/列名/编码/样本对齐；重做 profile 复检 |
+| 对话解析与持久化 | `bioa/agent/project_chat.py` (`_resolve_sample_selection`, `_adapt_inputs_if_needed`) | 从最新用户消息解析 selection 并写入任务上下文 `__sample_selection__`；后续“确认”沿用同一子集；支持“全部样本/取消筛选”恢复原始输入（`__sample_selection_origin__`）；预处理完成后自动构造对应认证技能 proposal |
+| 确定性过滤入口 | `bioa/execution/preflight.py` (`_apply_sample_selection`, `prepare_input_adaptation(sample_selection=...)`) | 委托 preprocessing；在格式适配/QC/提案前筛选；输入格式不规范时先尝试确定性规范化再筛选 |
+| 展示与审计 | proposal `sample_selection`、adaptation `records[].selection/preprocessing_stage`、`Artifact.meta_json.selection`、`ProvenanceRecord` | 方案卡片显示“样本筛选：保留分组…；预处理：先由 BioA 生成筛选副本…”；适配/产物/运行追溯记录筛选条件 |
+
+`bioa.sample_selection/v1` 结构：
+
+```json
+{
+  "schema": "bioa.sample_selection/v1",
+  "keep_groups": ["Cancer", "Benign"],
+  "excluded_groups": ["Surveillance"],
+  "keep_samples": ["ST-1", "ST-2", "ST-5"],
+  "excluded_samples": ["ST-15"],
+  "explicit_sample_filter": true,
+  "source_text": "只保留 Cancer 和 Benign 组并排除 ST-15"
+}
+```
+
+- `keep_groups` / `excluded_groups` 针对分组表的分组标签；
+- `keep_samples` / `excluded_samples` 针对样本 ID；显式样本筛选时设置
+  `explicit_sample_filter=true`；
+- 仅分组选择时可不出现 `keep_samples` 字段，由分组表成员推导实际样本；
+- 选择结果在验证前与实际分组标签/样本 ID 做核对，匹配忽略大小写/空白/标点差异，
+  不存在的分组/样本会返回可操作的错误。
+
+#### 行为与安全保证
+
+1. **原始文件只读**：过滤结果写入
+   `data/workspaces/<project_id>/normalized/<skill>/<task_id>/selection/`，原始文件哈希不变；
+2. **同步过滤**：分组/metadata/traits/样本表按组/样本过滤行（保留 batch 等额外列），
+   表达矩阵按选中样本过滤列（转置矩阵过滤行）；非样本注释列保留，避免下游 R 脚本看到
+   样本集合不一致；
+3. **不掩盖数据质量缺陷**：空白分组行、空白样本行、缺失样本 ID、缺失表达值、重复基因等
+   会阻断并提示修复，不允许用筛选或自动适配静默掩盖；
+4. **跨技能自动生效**：声明矩阵（`counts_matrix`/`expression_matrix`）或通用表格
+   （`generic_table`/`sample_group_table`/`sample_metadata`）的技能均可自动使用，
+   如 batch_correction（counts + generic metadata）、wgcna_coexpression（generic expression +
+   traits）；技能 R 脚本无需改动，也不需要新增 `params`；
+5. **格式先处理再筛选**：XLSX 自动转 CSV 副本；宽表分组矩阵/非 UTF-8 等先确定性规范化
+   再应用分组/样本筛选；`.xls` 等无法自动解析的格式阻断并给出另存建议；
+6. **处理建议系统化**：`bioa/data/remediation.py` 按 issue code 生成具体步骤（例如缺失值不
+   自动填补、重复基因需 annotation+policy、样本 ID 对齐示例、GEO series matrix 先拆分），
+   在阻断消息中作为“处理建议”返回；
+7. **子集充分性门禁（系统不变量）**：筛选后由 `subset_requirement_blockers` 检查技能
+   `preconditions`（`min_samples` / `min_rows` / `min_genes` / `min_events` /
+   `require_valid_contrast` / `allowed_scales`）及输入/QC 约束；满足时直接生成认证技能
+   方案（正常审批执行），不满足时才阻断并返回“所选数据子集不满足技能…当前筛选…放宽筛选
+   条件…”的提醒；绝不在子集失败时静默回退全量数据；
+8. **跨场景通用**：矩阵、通用 metadata/traits/clinical 表、任意位置含样本 ID 列的长表
+   （如 `Tumor_Sample_Barcode` / `cell_line_name`）以及仅含分组列的表格均支持；新增技能
+   只要声明标准 profile 或使用可识别样本表即自动继承（见 `docs/ARCHITECTURE.md` §0）；
+9. **探索性与确认性 QC 分级**：`explore_data` / `sample_clustering` / `deg_heatmap` /
+   `normalize_expression` / `metadata_group_table` 以及 `inference_type=exploratory`
+   的分析中，单样本分组只产生 WARNING，不再阻断 PCA/质控；确认性差异分析保持严格 BLOCKER；
+10. **清除与恢复**：用户说“使用全部样本/取消筛选/清除筛选”时，上下文输入路径恢复到
+    `__sample_selection_origin__` 记录的原始文件并删除筛选状态；
+11. **测试**：`tests/test_data_selection.py`、`tests/test_group_selection_pca.py`、
+   `tests/test_preprocessing_engineering.py` 与 `tests/test_universal_subset_selection.py`
+   覆盖分组筛选、样本列表/区间/排除、中英文表达、分组+样本组合、单分组/未指明分组追问、
+   纯 counts 技能、XLSX 转换与子集、`.xls` 建议、宽表分组先规范化后筛选、通用
+   metadata/traits/表达矩阵/临床/ROC/MAF/drug-response 跨技能子集、任意位置样本列、
+   group-only 表、全技能 profile 角色审计、子集不满足 preconditions/QC 的阻断提醒
+   （min_samples/min_rows/min_events/DE 重复样本）、有效子集放行、对话提案与 14 样本 PCA
+   端到端执行、结果富集目录输入自动匹配。
+
+#### 扩展新技能时的约定
+
+- 声明矩阵或通用表格输入即继承数据预处理/子集选择能力；不要在 R 脚本或新参数里重复实现
+  自然语言筛选；
+- R 脚本应继续以 `inputs$group` 的 `sample` 列对齐 `inputs$counts` 的样本列（现有技能已如此）；
+- 若技能只需要 counts（无 group），仍支持显式样本 ID 筛选（按表达矩阵样本列/行过滤）；
+  通用 metadata/traits 表要求含可识别样本列（如 sample/sample_id/样本），分组列可为
+  group/condition/分组 或可按取值识别的注释列；
+- 数据质量/设计问题应通过 `bioa/validation` 的 QC 分级处理，不要在适配器里静默删行。
 
 ## 5. 双轨环境管理（App uv + Analysis Mamba Profile）
 
@@ -352,6 +455,7 @@ cd /root/r_agent/BioA
   `test_output_location.py`、`test_service_flow.py`、`test_project_cleanup.py`
 - 输入泛化：`test_generalization_inputs.py`、`test_geo_supplementary.py`、
   `test_input_profiler_upgrades.py`、`test_metadata_group_skill.py`
+- 数据子集选择：`test_data_selection.py`、`test_group_selection_pca.py`
 - 在线数据夹具：`test_geo_download.py`、`test_tcga_download.py`
 - Agent：`test_agent_context.py`、`test_agent_extract.py`、`test_agent_interview.py`、
   `test_agent_llm.py`、`test_agent_usability.py`、`test_project_agent_rules.py`、
@@ -376,7 +480,9 @@ cd /root/r_agent/BioA
 
 1. 创建 `skills/<name>/skill.md` + `lib/analysis.R`；
 2. `skill.md` 声明完整 frontmatter（含 `environment.profile`、`dependencies.r_packages`、
-   `outputs` schema、`handoff` 如需要）；
+   `outputs` schema、`handoff` 如需要）；样本矩阵输入使用
+   `format: profile:counts_matrix`、分组表使用 `format: profile:sample_group_table`
+   即自动继承数据子集选择；
 3. R 脚本入口签名 `run_<name>(inputs, params, output_dir)`，使用
    `bioa_theme_from_params` / `bioa_save_from_params` 等共享样式函数；
 4. 添加测试：至少 `run_skill` 端到端、契约校验、路由/规则测试；

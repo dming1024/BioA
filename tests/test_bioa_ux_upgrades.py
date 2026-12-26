@@ -11,7 +11,7 @@ import pytest
 from bioa.core.config import Settings
 from bioa.presentation.professional_report import detect_report_request
 from bioa.services import create_project, init_runtime, project_view, send_message
-from bioa.ui.clipboard import copy_with_fallback
+from bioa.ui.clipboard import copy_text
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
@@ -181,11 +181,10 @@ def test_report_request_detection_and_copy_fallback(tmp_path):
             self.clipboard = text
 
     app = DummyApp()
-    fallback = tmp_path / "clipboard" / "last_copy.txt"
-    res = copy_with_fallback(app, "copy-me-123", fallback)
+    res = copy_text(app, "copy-me-123")
     assert app.clipboard == "copy-me-123"
-    assert fallback.read_text(encoding="utf-8") == "copy-me-123"
-    assert res["fallback"] == str(fallback)
+    assert res is True
+    assert not (tmp_path / "clipboard" / "last_copy.txt").exists()
 
 
 @pytest.mark.asyncio

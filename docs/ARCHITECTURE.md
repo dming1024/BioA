@@ -5,6 +5,41 @@
 `validation` 不依赖 `agent/project_chat` 或 `ui`；`presentation` 只依赖 `results` 与 `data`；
 `benchmark` 依赖 `skills`/`validation`/`data` 不依赖 `ui`。
 
+## 0. 系统工程属性（System Invariants）
+
+BioA 的科学计算代码只能来自认证技能；以下性质是跨技能、跨输入格式的**系统级不变量**，
+由 `bioa/data/preprocessing.py`、`bioa/data/selection.py`、`bioa/execution/preflight.py`、
+`bioa/validation/` 与回归测试共同强制，适用于现有技能及未来新增技能：
+
+1. **通用子集选择（Universal Subset Selection）**：只要输入具有样本/分组维度
+   （`counts_matrix`/`expression_matrix` 矩阵的样本列或样本行、`sample_group_table`/
+   `sample_metadata`、通用 metadata/traits/clinical 样本表、任意位置含样本 ID 列的长表
+   如 MAF/drug-response、仅含分组列的表格），用户都可以在自然语言中选择部分样本/分组。
+   BioA 在调用认证技能前用确定性 Python 预处理生成只读规范化副本：
+   矩阵过滤样本列/行，所有元数据/样本表同步过滤行并保留协变量列；宽表分组、XLSX 等
+   格式不规范输入先规范化再筛选。R 技能脚本不得重复实现筛选，新技能自动继承。
+2. **子集充分性优先，能分析就分析（Subset Adequacy Gate）**：筛选后继续检查技能
+   `preconditions`（`min_samples` / `min_rows` / `min_genes` / `min_events` /
+   `require_valid_contrast` / `require_any_input` / `allowed_scales`）以及执行前科学 QC
+   （重复样本、样本对齐、设计可识别性、重复组、批次混杂等）。**只有当所选子集确实
+   无法满足技能输入/QC 要求时才阻断**；满足要求时直接进入方案生成（含后续审批执行），
+   不因启用了子集筛选而额外设卡；探索性技能保持 WARNING 分级（例如单样本分组的 PCA
+   只警告，不升级为阻断）。
+3. **可解释提醒（Actionable Reminder）**：阻断提醒必须包含当前筛选摘要（保留分组/样本、
+   样本数）、未满足的具体技能要求或 QC 条目，以及可执行的放宽/替代建议；不得只返回
+   笼统的“数据不行”。无法安全自动修复的格式/数据缺陷由 `bioa/data/remediation.py`
+   给出具体处理建议。
+4. **不静默降级/不掩盖缺陷**：所选子集不合格时不得偷偷回退到全部数据、不得静默填补
+   缺失值/删除样本/改尺度/改分组；原始文件始终只读。目录型表达输入无法直接筛选时
+   提示先 `expression_import` 合并。
+5. **可追溯（Provenance）**：筛选信息写入任务上下文、proposal `sample_selection`、
+   adaptation records（`selection` / `preprocessing_stage`）、`Artifact.meta_json`
+   与 `ProvenanceRecord`；“取消筛选/使用全部样本”恢复原始输入。
+
+回归测试入口：`tests/test_preprocessing_engineering.py`、
+`tests/test_universal_subset_selection.py`、`tests/test_data_selection.py`、
+`tests/test_group_selection_pca.py`。
+
 ## 1. 六层架构与代码映射
 
 ```text
@@ -19,6 +54,8 @@ bioa/core/{schemas,clarification,context,plan_card,orchestrator,state,workflow}.
   │ LLM 仅选择已注册技能；输出经 Pydantic 校验；自然语言不直接进执行引擎
   ▼ Layer 3 Data Adapter
 bioa/data/{profiles,dataset_spec,profiler,table_io,adapter,validator,interview}.py  ← 新增
+bioa/data/{group_table,selection}.py  # 样本/分组列识别 + 统一数据子集选择 bioa.sample_selection/v1
+bioa/data/{preprocessing,remediation}.py # 通用预处理（跨技能子集筛选/角色识别）+ 不可修复问题的处理建议
 bioa/execution/{discovery,preflight,adapters,paths,file_preview,geo_metadata}.py    ← 兼容保留
   │ 确定性转换；原文件只读；操作可追溯
   ▼ Layer 4 Skill Execution Engine
@@ -48,6 +85,9 @@ bioa/agent/style.py, bioa/execution/plot_style.R（既有 R 绘图样式，保�
 | `DataProfile` | `bioa/data/profiles.py` | 8 个标准 profile + 4 个兼容技术 profile |
 | `ProfileResult` | `bioa/data/profiler.py` | 确定性数据画像（结构、候选 profile、尺度证据、质量问题） |
 | `DataAdapter` | `bioa/data/adapter.py` | `inspect/propose/transform/validate/materialize` |
+| `SampleSelection` | `bioa/data/selection.py` | 数据子集选择 schema `bioa.sample_selection/v1`（分组/样本/区间/排除）；preflight 生成只读过滤副本 |
+| `InputRole` / `apply_sample_selection` | `bioa/data/preprocessing.py` | 识别矩阵/分组表/样本表/目录角色；跨技能对所有相关输入同步应用分组/样本筛选；宽表分组等先规范化再筛选 |
+| `remediation_advice` | `bioa/data/remediation.py` | 对无法安全自动修复的格式/数据质量问题生成可执行的处理建议，随阻断消息返回 |
 | `SkillContract` | `bioa/skills/contract.py` | `skill.md` 契约；新增 `preconditions`、`scientific_constraints`、`tier/species` |
 | `SkillResult` / `BaseSkill` / `SkillExecutor` | `bioa/skills/{base,executor}.py` | 统一结果与生命周期状态机 |
 | `QCReport` | `bioa/validation/models.py` | BLOCKER/WARNING/INFO 分级 QC |
@@ -64,7 +104,7 @@ bioa/agent/style.py, bioa/execution/plot_style.R（既有 R 绘图样式，保�
 ```text
 project_chat.handle_project_chat
   → (Phase 6) TaskIntent 规则/LLM 校验、ClarificationManager 追问
-  → _proposal_from_context：readiness → preflight/adapters → 环境/包预检 → proposal
+  → _proposal_from_context：readiness → 数据子集预处理（preprocessing/selection）→ preflight/adapters → 环境/包预检 → proposal
       + proposal["plan_card"]（Plan Card 文本，随提案展示）
   → execute_and_record（bioa/execution/service.py）
       → run_skill（固定 R 脚本）

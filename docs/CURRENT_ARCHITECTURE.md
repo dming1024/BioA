@@ -17,9 +17,13 @@ agent/project_chat.py (对话主流程)
   ├─ agent/style.py          样式自然语言解析
   ├─ agent/interpret.py      确定性模板 + LLM 解读
   ├─ agent/memory.py         项目级记忆、对话历史、产物目录
+  ├─ data/group_table.py     样本/分组列识别（按取值排序）与分组筛选解析
+  ├─ data/selection.py       统一数据子集选择 bioa.sample_selection/v1
+  ├─ data/preprocessing.py   通用预处理：输入角色识别 + 跨技能分组/样本子集过滤
+  ├─ data/remediation.py     不可安全自动修复问题的可执行处理建议
   └─ execution/
        ├─ discovery.py       文件发现与角色匹配
-       ├─ preflight.py       输入 profile 检测与适配计划
+       ├─ preflight.py       输入 profile 检测、数据子集选择过滤与适配计划
        ├─ adapters.py        确定性表转换 ops
        ├─ service.py         execute_and_record：运行 + 提升 + manifest + provenance
        ├─ runner.py          生成薄 R glue 并执行技能 entrypoint
@@ -61,7 +65,7 @@ expression_source, generic_table, table`。
 4. 样式微调意图与上一轮合并（只改样式参数，不改统计参数）。
 5. 继承项目上下文（输入/参数/产物/style）。
 6. 缺失输入追问（规则/LLM）。
-7. `_proposal_from_context`：readiness → preflight/adaptation → 环境解析 → 缺失 R 包预检 → proposal。
+7. `_proposal_from_context`：readiness → 数据子集预处理（分组/样本筛选；宽表/格式不规范先确定性规范化）→ preflight/adaptation（XLSX→CSV、转置/列名/宽表分组等）→ 环境解析 → 缺失 R 包预检 → proposal（含 `sample_selection` / `adaptation` / `preprocessing_stage`）；不可自动修复时返回带“处理建议”的阻断问题。
 8. 用户确认 → `_execute_task` → 环境创建/补装 → `execute_and_record`：
    复制只读输入、写 run_spec/run.R、执行 R、finalize 输出、提升产物、写 manifest/provenance。
 9. 记录记忆，结果解读，生成 handoff 下一步。

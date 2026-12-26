@@ -82,6 +82,33 @@ def _write_counts_gz(path: Path) -> None:
         writer.writerows(rows)
 
 
+def test_extract_auto_heals_transposed_supplementary_counts(tmp_path):
+    """A transposed counts file (samples as rows) is self-corrected by the skill."""
+    registry = discover(SKILLS_DIR)
+    sm = tmp_path / "GSE_test_series_matrix.txt.gz"
+    _write_series_matrix(sm)
+    counts = tmp_path / "transposed_counts.tsv.gz"
+    genes = [f"ENSG{i:011d}.1" for i in range(1, 61)]
+    with gzip.open(counts, "wt", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh, delimiter="\t", lineterminator="\n")
+        writer.writerow(["gene", *genes])
+        for col, title in enumerate(TITLES):
+            writer.writerow([title, *[str(10 + col + i) for i in range(60)]])
+    ws = TaskWorkspace.create(tmp_path / "ws", "p", "extract_transposed")
+    result = run_skill(
+        registry.get("geo_series_matrix_extract"),
+        inputs={"series_matrix": sm, "counts": counts},
+        params={"group_field": "cell subtype"},
+        workspace=ws,
+    )
+    assert result.ok, result.stderr
+    summary = json.loads((ws.outputs / "extract_summary.json").read_text())
+    assert summary["n_features"] == 60
+    assert summary["n_samples"] == 6
+    assert summary["sample_alignment"]["n_matched"] == 6
+    assert any("auto-transposed" in str(w) for w in summary["warnings"])
+
+
 def test_extract_accepts_supplementary_counts_and_aligns_titles(tmp_path):
     registry = discover(SKILLS_DIR)
     sm = tmp_path / "GSE_test_series_matrix.txt.gz"

@@ -469,3 +469,31 @@ def test_tcga_download_service_handoff_to_import_and_de(tmp_path):
         de_summary = turn.execution["summary"]
         assert de_summary["n_tested"] == 60
         assert de_summary["n_significant"] >= 2
+
+
+def test_tcga_download_progress_and_resume_cache(tmp_path):
+    fixture = _fixture_files()
+    with _serve_gdc(fixture) as base_url:
+        first, ws = _run_tcga(
+            tmp_path, base_url, {"project": "TCGA-TEST", "workers": 3}, run_id="first"
+        )
+        assert first.ok, first.stderr
+        assert "[tcga_download] 待下载 6 个样本文件" in first.stderr
+        assert "[tcga_download] 下载进度 6/6 (100%)" in first.stderr
+        manifest = json.loads((ws.outputs / "download_manifest.json").read_text())
+        assert manifest["reused_count"] == 0
+        assert manifest["params"]["workers"] == 3
+
+        # A second run for the same project reuses valid cached files from the
+        # previous run archive instead of downloading them again.
+        second, ws2 = _run_tcga(
+            tmp_path, base_url, {"project": "TCGA-TEST", "workers": 3}, run_id="second"
+        )
+        assert second.ok, second.stderr
+        manifest2 = json.loads((ws2.outputs / "download_manifest.json").read_text())
+        assert manifest2["downloaded_count"] == 6
+        assert manifest2["reused_count"] == 6
+        assert manifest2["total_bytes"] == manifest["total_bytes"]
+        assert "复用缓存 6" in second.stderr
+        for barcode in TUMOR_BARCODES + NORMAL_BARCODES:
+            assert (ws2.outputs / "expression_files" / f"{barcode}.tsv").is_file()

@@ -672,12 +672,17 @@ def rule_extract_project(
             raw_types = m.group(1).strip().rstrip("，。；;")
             _add_param(contract, params, notes, "sample_types", raw_types, m.group(0))
         else:
+            # Match bare "tumor" / "normal" tokens too (e.g. "包括tumor和normal"),
+            # not only the full GDC phrase "Solid Tissue Normal".  Word
+            # boundaries avoid false positives such as "normalize".
             wants_normal = bool(re.search(
-                r"(solid tissue normal|正常样本|癌旁|normal sample|only normal|只要正常)",
+                r"(solid tissue normal|正常样本|正常组织|癌旁|normal sample|only normal|"
+                r"只要正常|(?<![a-z0-9])normal(?![a-z0-9]))",
                 lowered,
             ))
             wants_tumor = bool(re.search(
-                r"(primary tumor|肿瘤样本|癌组织|tumor sample|only tumor|只要肿瘤)",
+                r"(primary tumor|肿瘤样本|肿瘤组织|癌组织|tumor sample|only tumor|"
+                r"只要肿瘤|(?<![a-z0-9])tumou?r(?![a-z0-9]))",
                 lowered,
             ))
             if wants_normal and wants_tumor:

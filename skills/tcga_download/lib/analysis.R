@@ -203,6 +203,133 @@
   )
 }
 
+.tcga_progress <- function(...) {
+  msg <- paste0(...)
+  cat(msg, "\n", file = stderr())
+  try(flush(stderr()), silent = TRUE)
+  invisible(NULL)
+}
+
+# Reuse a valid previously downloaded file from sibling run archives so an
+# interrupted download (cancel/crash) resumes instead of starting from zero.
+.tcga_find_cached_file <- function(output_dir, safe_barcode, expected_bytes = NA_real_,
+                                   md5_expected = "") {
+  current <- file.path(output_dir, "expression_files", paste0(safe_barcode, ".tsv"))
+  candidates <- c(
+    current,
+    paste0(current, ".gz"),
+    file.path(output_dir, "expression_files", paste0(safe_barcode, ".tsv.gz"))
+  )
+  runs_dir <- dirname(dirname(output_dir))  # .../_runs
+  if (dir.exists(runs_dir)) {
+    pattern <- paste0("^", gsub("([][{}()+*^$|\\\\?.])", "\\\\\\1", safe_barcode),
+                      "\\.tsv(\\.gz)?$")
+    found <- tryCatch(
+      list.files(runs_dir, pattern = pattern, recursive = TRUE, full.names = TRUE),
+      error = function(e) character(0)
+    )
+    if (length(found)) {
+      found <- found[grepl("outputs/expression_files/", found, fixed = TRUE)]
+      if (length(found)) {
+        info <- file.info(found)
+        found <- found[order(info$mtime, decreasing = TRUE)]
+        candidates <- c(candidates, found)
+      }
+    }
+  }
+  for (cand in unique(candidates)) {
+    if (!file.exists(cand) || dir.exists(cand)) next
+    size <- suppressWarnings(file.info(cand)$size)
+    if (!is.na(expected_bytes) && !is.na(size) && size != expected_bytes) next
+    if (!is.na(expected_bytes) && is.na(size)) next
+    if (nzchar(md5_expected)) {
+      got <- tryCatch(tolower(unname(tools::md5sum(cand))), error = function(e) NA_character_)
+      if (is.na(got) || !identical(got, tolower(md5_expected))) next
+    }
+    return(cand)
+  }
+  NULL
+}
+
+.tcga_fetch_one <- function(task, output_dir, expr_dir, timeout_sec, max_file_bytes) {
+  barcode <- task$barcode
+  fid <- task$fid
+  fname <- task$fname
+  entry <- task$entry
+  md5_expected <- trimws(.tcga_first(entry$md5sum, ""))
+  expected <- task$expected
+  dest <- task$dest
+  url <- task$url
+  rel_path <- task$rel_path
+  reused <- FALSE
+  cached <- tryCatch(
+    .tcga_find_cached_file(output_dir, task$safe_barcode, expected, md5_expected),
+    error = function(e) NULL
+  )
+  if (!is.null(cached)) {
+    if (!identical(normalizePath(cached, mustWork = FALSE),
+                   normalizePath(dest, mustWork = FALSE))) {
+      ok_copy <- tryCatch({
+        file.copy(cached, dest, overwrite = TRUE)
+      }, error = function(e) FALSE)
+      if (isTRUE(ok_copy)) reused <- TRUE
+    } else {
+      reused <- TRUE
+    }
+  }
+  if (!reused) {
+    result <- tryCatch({
+      nbytes <- .tcga_download_file(
+        url, dest, timeout_sec = timeout_sec,
+        max_bytes = max_file_bytes, expected_bytes = expected
+      )
+      if (nzchar(md5_expected)) {
+        got <- tolower(unname(tools::md5sum(dest)))
+        if (!identical(got, tolower(md5_expected))) {
+          stop(sprintf("md5 mismatch (expected %s, got %s)", md5_expected, got))
+        }
+      }
+      as.numeric(nbytes)
+    }, error = function(e) conditionMessage(e))
+  } else {
+    result <- as.numeric(file.info(dest)$size)
+  }
+  if (is.character(result)) {
+    if (file.exists(dest)) unlink(dest)
+    return(list(status = "failed", barcode = barcode, fid = fid, fname = fname,
+                url = url, error = result))
+  }
+  stype <- .tcga_first(entry$sample_type, "")
+  group <- .tcga_broad_group(stype)
+  list(
+    status = "ok",
+    reused = reused,
+    downloaded = list(
+      file_id = fid,
+      original_file_name = fname,
+      sample_barcode = barcode,
+      patient_barcode = .tcga_first(entry$patient_barcode, ""),
+      sample_type = stype,
+      sample_type_group = group,
+      n_samples_in_file = entry$n_samples_in_file,
+      md5sum = md5_expected,
+      url = url,
+      path = rel_path,
+      size_bytes = result
+    ),
+    metadata = data.frame(
+      file_id = fid,
+      original_file_name = fname,
+      sample_barcode = barcode,
+      patient_barcode = .tcga_first(entry$patient_barcode, ""),
+      sample_type = stype,
+      sample_type_group = group,
+      path = rel_path,
+      stringsAsFactors = FALSE
+    )
+  )
+}
+
 run_tcga_download <- function(inputs, params, output_dir) {
   dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
   warnings <- character(0)
@@ -234,6 +361,10 @@ run_tcga_download <- function(inputs, params, output_dir) {
   if (is.na(max_total_mb) || max_total_mb < 0) stop("max_total_mb must be a non-negative number", call. = FALSE)
   max_file_bytes <- if (max_file_mb > 0) max_file_mb * 1024^2 else Inf
   max_total_bytes <- if (max_total_mb > 0) max_total_mb * 1024^2 else Inf
+  workers <- suppressWarnings(as.integer(params$workers))
+  if (is.na(workers) || workers < 1L) workers <- 8L
+  workers <- min(workers, 16L)
+  if (.Platform$OS.type != "unix") workers <- 1L
   timeout_sec <- 600
 
   # ---- 1) project metadata (best effort) ----------------------------------
@@ -286,7 +417,12 @@ run_tcga_download <- function(inputs, params, output_dir) {
   seen_barcodes <- character(0)
   attempted <- 0L
   limit_hit <- FALSE
+  planned_bytes <- 0
 
+  # Pre-filter entries deterministically, then fetch in parallel chunks.  The
+  # GDC serves each ~4 MB file slowly (~10 s), so a whole TCGA project (~200
+  # files) would otherwise appear frozen for ~45 minutes.
+  plan_tasks <- list()
   for (entry in entries) {
     barcode <- trimws(.tcga_first(entry$sample_barcode, ""))
     fid <- trimws(.tcga_first(entry$file_id, ""))
@@ -337,7 +473,7 @@ run_tcga_download <- function(inputs, params, output_dir) {
       next
     }
     if (!is.null(expected) && !is.na(expected) &&
-        is.finite(max_total_bytes) && total_bytes + expected > max_total_bytes) {
+        is.finite(max_total_bytes) && planned_bytes + expected > max_total_bytes) {
       reason <- sprintf("would exceed max_total_mb (%s)", format(max_total_mb))
       warnings <- c(warnings, sprintf(
         "skipped %s: would exceed max_total_mb=%s", barcode, format(max_total_mb)
@@ -352,58 +488,95 @@ run_tcga_download <- function(inputs, params, output_dir) {
     dest <- file.path(expr_dir, paste0(safe_barcode, ext))
     url <- paste0(base, "/data/", utils::URLencode(fid, reserved = TRUE))
     attempted <- attempted + 1L
-    result <- tryCatch({
-      nbytes <- .tcga_download_file(
-        url, dest, timeout_sec = timeout_sec,
-        max_bytes = max_file_bytes, expected_bytes = expected
-      )
-      md5_expected <- trimws(.tcga_first(entry$md5sum, ""))
-      if (nzchar(md5_expected)) {
-        got <- tolower(unname(tools::md5sum(dest)))
-        if (!identical(got, tolower(md5_expected))) {
-          stop(sprintf("md5 mismatch (expected %s, got %s)", md5_expected, got))
+    if (!is.null(expected) && !is.na(expected)) planned_bytes <- planned_bytes + expected
+    plan_tasks[[length(plan_tasks) + 1L]] <- list(
+      barcode = barcode, fid = fid, fname = fname, entry = entry,
+      safe_barcode = safe_barcode, expected = expected, dest = dest, url = url,
+      rel_path = sprintf("outputs/expression_files/%s", basename(dest))
+    )
+  }
+
+  n_tasks <- length(plan_tasks)
+  total_expected_mb <- planned_bytes / 1024^2
+  workers_eff <- if (n_tasks > 0L) min(workers, n_tasks) else 1L
+  .tcga_progress(sprintf(
+    "[tcga_download] 待下载 %d 个样本文件（共约 %.1f MiB），并发 %d，来源 %s",
+    n_tasks, total_expected_mb, workers_eff, base
+  ))
+
+  run_chunk <- function(indices) {
+    # Fork-based parallelism works well on Linux; fall back to sequential when
+    # only one worker is requested or the platform does not support fork.
+    if (workers_eff <= 1L || .Platform$OS.type != "unix") {
+      return(lapply(indices, function(i) {
+        .tcga_fetch_one(plan_tasks[[i]], output_dir, expr_dir, timeout_sec, max_file_bytes)
+      }))
+    }
+    tryCatch(
+      parallel::mclapply(indices, function(i) {
+        .tcga_fetch_one(plan_tasks[[i]], output_dir, expr_dir, timeout_sec, max_file_bytes)
+      }, mc.cores = workers_eff, mc.preschedule = TRUE, mc.silent = TRUE),
+      error = function(e) {
+        lapply(indices, function(i) {
+          .tcga_fetch_one(plan_tasks[[i]], output_dir, expr_dir, timeout_sec, max_file_bytes)
+        })
+      }
+    )
+  }
+
+  completed <- 0L
+  reused_count <- 0L
+  failed_count <- 0L
+  started_at <- Sys.time()
+  chunk_size <- max(1L, workers_eff)
+  if (n_tasks > 0L) {
+    offsets <- seq.int(1L, n_tasks, by = chunk_size)
+    for (off in offsets) {
+      idx <- off:min(n_tasks, off + chunk_size - 1L)
+      results <- run_chunk(idx)
+      for (k in seq_along(idx)) {
+        res <- results[[k]]
+        task <- plan_tasks[[idx[[k]]]]
+        if (!is.list(res) || is.null(res$status)) {
+          res <- list(status = "failed", barcode = task$barcode, fid = task$fid,
+                      fname = task$fname, url = task$url,
+                      error = "download worker returned no result")
+        }
+        if (identical(res$status, "ok")) {
+          total_bytes <- total_bytes + as.numeric(res$downloaded$size_bytes)
+          if (isTRUE(res$reused)) reused_count <- reused_count + 1L
+          downloaded[[length(downloaded) + 1L]] <- res$downloaded
+          metadata_rows[[length(metadata_rows) + 1L]] <- res$metadata
+        } else {
+          failed_count <- failed_count + 1L
+          barcode <- task$barcode
+          fid <- task$fid
+          fname <- task$fname
+          warnings <- c(warnings, sprintf(
+            "failed to download %s (%s): %s", barcode, fid, res$error
+          ))
+          skipped <- c(skipped, list(list(
+            file_id = fid, file_name = fname, sample_barcode = barcode,
+            reason = res$error, size_bytes = NA_real_
+          )))
         }
       }
-      as.numeric(nbytes)
-    }, error = function(e) conditionMessage(e))
-    if (is.character(result)) {
-      if (file.exists(dest)) unlink(dest)
-      warnings <- c(warnings, sprintf(
-        "failed to download %s (%s): %s", barcode, fid, result
+      completed <- min(n_tasks, completed + length(idx))
+      elapsed <- as.numeric(difftime(Sys.time(), started_at, units = "secs"))
+      done_mb <- total_bytes / 1024^2
+      pct <- if (n_tasks > 0L) round(100 * completed / n_tasks) else 100
+      eta <- ""
+      if (completed > 0L && completed < n_tasks && elapsed > 0) {
+        rate <- completed / elapsed
+        remaining <- (n_tasks - completed) / max(rate, 1e-6)
+        eta <- sprintf(" · 预计剩余 %ds", as.integer(round(remaining)))
+      }
+      .tcga_progress(sprintf(
+        "[tcga_download] 下载进度 %d/%d (%d%%) · %.1f/%.1f MiB · 复用缓存 %d · 失败 %d%s",
+        completed, n_tasks, pct, done_mb, total_expected_mb,
+        reused_count, failed_count, eta
       ))
-      skipped <- c(skipped, list(list(
-        file_id = fid, file_name = fname, sample_barcode = barcode,
-        reason = result, size_bytes = NA_real_
-      )))
-      next
     }
-    total_bytes <- total_bytes + result
-    rel_path <- sprintf("outputs/expression_files/%s", basename(dest))
-    stype <- .tcga_first(entry$sample_type, "")
-    group <- .tcga_broad_group(stype)
-    downloaded[[length(downloaded) + 1L]] <- list(
-      file_id = fid,
-      original_file_name = fname,
-      sample_barcode = barcode,
-      patient_barcode = .tcga_first(entry$patient_barcode, ""),
-      sample_type = stype,
-      sample_type_group = group,
-      n_samples_in_file = entry$n_samples_in_file,
-      md5sum = .tcga_first(entry$md5sum, ""),
-      url = url,
-      path = rel_path,
-      size_bytes = result
-    )
-    metadata_rows[[length(metadata_rows) + 1L]] <- data.frame(
-      file_id = fid,
-      original_file_name = fname,
-      sample_barcode = barcode,
-      patient_barcode = .tcga_first(entry$patient_barcode, ""),
-      sample_type = stype,
-      sample_type_group = group,
-      path = rel_path,
-      stringsAsFactors = FALSE
-    )
   }
 
   if (limit_hit) {
@@ -438,12 +611,14 @@ run_tcga_download <- function(inputs, params, output_dir) {
       sample_types = sample_types_raw,
       max_files = max_files,
       max_file_mb = max_file_mb,
-      max_total_mb = max_total_mb
+      max_total_mb = max_total_mb,
+      workers = workers
     ),
     filters = query$filters,
     total_files_reported = query$total,
     matched_files = length(entries),
     downloaded_count = length(downloaded),
+    reused_count = reused_count,
     downloaded_by_sample_type = as.list(stats::setNames(
       as.integer(type_counts), names(type_counts)
     )),

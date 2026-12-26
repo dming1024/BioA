@@ -132,6 +132,37 @@ lifecycle 转换序列、声明的 scientific_constraints。
 
 规则由代码维护，不由 LLM 生成。新增技能可在同一函数按技能名添加确定性规则。
 
+## 6.1 数据子集选择与预处理（跨技能能力）
+
+任何声明矩阵（`counts_matrix` / `expression_matrix`）或通用表格输入（`generic_table` /
+`sample_group_table` / `sample_metadata` / `expression_source` 等）的技能，都会在执行前
+自动获得统一的数据预处理与子集选择能力（实现见 `bioa/data/selection.py`、
+`bioa/data/group_table.py`、`bioa/data/preprocessing.py`、
+`bioa/data/remediation.py`、`bioa/execution/preflight.py`）：
+
+- 用户可在自然语言中指定保留/剔除分组、保留/剔除样本 ID、样本区间或组合条件
+  （如“只分析 Cancer 组的数据做 PCA”“分析 Cancer 和 Benign 两组数据”）；
+  未指明具体分组时会列出可选分组并追问；
+- 解析结果为 `bioa.sample_selection/v1`，提案中展示 `sample_selection`；
+- preflight/preprocessing 在格式校验、QC 与技能调用之前生成规范化过滤副本：
+  分组/metadata/traits/样本表按行过滤（保留 batch/协变量等额外列），矩阵按样本列过滤
+  （转置矩阵按行），原始文件只读；若输入格式不规范（如宽表分组矩阵、XLSX）先由 BioA
+  确定性规范化再筛选；适配记录与 `Artifact.meta_json` 保存 `selection` 与
+  `preprocessing_stage`；
+- 技能 R 脚本仍只接收 `inputs`（已过滤/规范化后的副本），**无需新增参数或修改脚本**；
+- 技能契约如存在 `params.contrast`，对比校验、QC 与设计检查都基于过滤后的样本集合；
+- 无法安全自动修复的格式/数据质量问题由 `bioa/data/remediation.py` 生成具体处理建议
+  （缺失值、重复基因、样本 ID 不一致、`.xls` 等），不会静默改变统计语义；
+- **子集充分性门禁**：筛选后在生成提案前调用 `subset_requirement_blockers` 检查技能
+  `preconditions`（`min_samples`/`min_rows`/`min_genes`/`min_events`/
+  `require_valid_contrast`/`allowed_scales`）与输入/QC 约束；满足要求必须继续提案
+  （大部分场景满足用户子集分析需求），只有不满足时才阻断并返回包含当前筛选与放宽
+  建议的提醒（不静默回退全量数据）；
+- 新技能不得在 R 脚本中重复实现自然语言筛选，保持“BioA 确定性 Python 预处理 +
+  认证技能固定 R 统计”边界；预处理不属于分析代码生成，LLM 仍不得生成统计代码。
+  新技能只要声明标准矩阵/样本表 profile，或输入表含可识别样本列/分组列，即自动继承
+  通用子集选择与子集充分性门禁（系统工程不变量见 `docs/ARCHITECTURE.md` §0）。
+
 ## 7. 兼容性
 
 - 现有 27 个内置技能全部通过 `validate_contract`（`test_skill_engine.py`）。

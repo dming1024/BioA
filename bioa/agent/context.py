@@ -118,6 +118,19 @@ def upsert_field(
     return row
 
 
+def delete_field(db: Session, *, task_id: str, key: str) -> None:
+    """Remove a task-scoped context field (used to clear internal selections)."""
+    row = db.execute(
+        select(ScientificContext).where(
+            ScientificContext.task_id == task_id,
+            ScientificContext.field_key == key,
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        db.delete(row)
+        db.flush()
+
+
 def required_keys(contract: SkillContract) -> list[str]:
     """Required inputs plus required params that have no default."""
     keys = [key for key, spec in contract.inputs.items() if spec.required]

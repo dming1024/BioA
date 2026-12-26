@@ -11,7 +11,9 @@ from rich.table import Table
 from rich.text import Text
 
 from bioa import __version__
+from bioa.data.selection import selection_display_parts
 from bioa.services import shorten_path
+from bioa.ui.terminal_image import image_renderable
 
 ACCENT = "#D97757"
 ACCENT_SOFT = "#F0B49E"
@@ -24,6 +26,33 @@ INFO = "#7AA2F7"
 TEXT = "#E8E6E3"
 SURFACE = "#1F1E1D"
 BORDER = "#3A3937"
+
+# stage -> (category label, symbol) used by live progress traces.
+_STAGE_META: dict[str, tuple[str, str]] = {
+    "session": ("载入", "◦"),
+    "understand": ("思考", "✻"),
+    "llm": ("思考", "◈"),
+    "discover": ("调度", "▸"),
+    "plan": ("调度", "◇"),
+    "workflow": ("调度", "⇄"),
+    "prepare": ("执行", "⚙"),
+    "execute": ("执行", "▶"),
+    "qc": ("质控", "◎"),
+    "run": ("执行", "▶"),
+    "r": ("执行", "R"),
+    "validate": ("校验", "✓"),
+    "result": ("整理", "✔"),
+    "interpret": ("整理", "✦"),
+    "rerender": ("整理", "◌"),
+    "report": ("整理", "▤"),
+}
+
+
+def stage_meta(stage: str | None) -> tuple[str, str]:
+    """Return the human category and symbol for a progress stage."""
+    if stage and stage in _STAGE_META:
+        return _STAGE_META[stage]
+    return ("过程", "•")
 
 
 def brand_text() -> Text:
@@ -54,12 +83,13 @@ def welcome_panel(project: dict[str, Any], view: dict[str, Any]) -> Panel:
         lines.append("BioA", style=f"bold {ACCENT}")
         lines.append(f"  v{__version__}", style=MUTED)
         lines.append("   ·   terminal agent\n", style=MUTED)
-        lines.append("描述你的分析需求开始分析；可在对话中直接给出数据路径。\n", style=SUBTLE)
-        lines.append("/cd <目录>", style=ACCENT)
-        lines.append(" 切换工作目录", style=SUBTLE)
+        lines.append("描述你的分析需求开始分析；默认工作目录为启动时的当前目录。\n", style=SUBTLE)
         if data_root:
-            lines.append("  ·  ", style=MUTED)
-            lines.append(shorten_path(data_root, 56), style=SUBTLE)
+            lines.append("工作目录  ", style=MUTED)
+            lines.append(shorten_path(data_root, 60), style=SUBTLE)
+            lines.append("\n", style=SUBTLE)
+        lines.append("/cd <目录>", style=ACCENT)
+        lines.append(" 切换，或新建并进入某个目录", style=SUBTLE)
         lines.append("  ·  ", style=MUTED)
         lines.append("/help", style=ACCENT)
         lines.append(" 查看命令", style=SUBTLE)
@@ -100,10 +130,10 @@ def welcome_panel(project: dict[str, Any], view: dict[str, Any]) -> Panel:
 def help_renderable() -> Group:
     commands = [
         ("/help", "显示帮助与快捷键"),
-        ("/cd <目录>", "切换工作目录（比 /new 更轻量，无需命名项目）"),
+        ("/cd <目录>", "切换工作目录（目录不存在时自动创建；无需命名项目）"),
         ("/output [<目录>|default]", "设置/查看统一的分析结果输出目录（所有技能写入同一目录）"),
-        ("/jobs [cancel <id>|all]", "查看后台分析任务进度，或取消正在运行的后台任务"),
-        ("/new <名称> [数据目录]", "新建并切换项目"),
+        ("/jobs [cancel <id>|all]", "查看后台子代理（Subagent）任务进度，或取消正在运行的任务"),
+        ("/new <名称> [数据目录]", "新建并切换项目（数据目录不存在时自动创建）"),
         ("/use <名称|ID>", "切换或恢复已有项目"),
         ("/projects", "列出全部项目"),
         ("/delete <名称|ID> [--yes] [--purge-results]", "删除项目及 BioA 记录（需 --yes 确认）"),
@@ -120,6 +150,8 @@ def help_renderable() -> Group:
         ("/sidebar", "展开 / 收起项目侧栏"),
         ("/report", "生成 NSFChelp 风格的专业 HTML 分析报告（支持图表与专家解读）"),
         ("/copy [all|last|序号]", "复制全部对话历史、最后一条回复或指定序号消息到剪贴板"),
+        ("/select", "切换终端原生鼠标选择模式（拖选后用终端快捷键复制到其他窗口）"),
+        ("/shell", "切换到 shell 原生滚动模式（使用终端自带滚动条/回滚；别名 /classic、/native）"),
         ("/clear", "清空当前屏幕显示（不删除项目历史）"),
         ("/exit, /quit", "退出 BioA"),
     ]
@@ -132,14 +164,20 @@ def help_renderable() -> Group:
     keys = [
         ("Enter", "发送消息；斜杠菜单打开时补全命令"),
         ("Ctrl+J / Alt+Enter", "输入框内换行"),
+        ("右键 / Ctrl+V / Shift+Insert", "粘贴系统剪贴板内容到输入框（对话区右键复制选区）"),
+        ("!<shell 命令>", "直接在当前工作目录执行 shell 命令并显示输出（如 !ls -la）"),
         ("↑ / ↓", "回溯上一条 / 下一条历史输入（类似 bash）"),
+        ("鼠标滚轮 / 滚动条", "滚动对话时间线（右侧滚动条可点击或拖动；PgUp/PgDn 为隐藏备选）"),
         ("Tab", "补全当前斜杠命令"),
-        ("确认 / y", "待确认方案时发送即执行（在后台运行，可继续交互）"),
+        ("确认 / y", "待确认方案时发送即执行（作为后台子代理运行，可继续交互）"),
         ("Ctrl+B", "展开 / 收起项目侧栏"),
         ("Ctrl+L", "清空对话显示"),
-        ("Ctrl+C", "复制选中内容；无选中时清空输入；连续两次退出"),
-        ("Ctrl+Shift+C / Super+C", "复制当前选中的文本（也可用 /copy 复制全部对话）"),
-        ("F2", "切换终端选择模式（鼠标拖选复制；再次按 F2 恢复 TUI 鼠标）"),
+        ("Ctrl+C", "有选中内容时复制；否则清空输入；输入为空时连续两次退出"),
+        ("Ctrl+Shift+C / Cmd+C", "复制当前选中的对话或输入内容（Windows 终端也可用 Ctrl+C）"),
+        ("鼠标拖选", "松开鼠标即自动复制到剪贴板；右键可再次复制选区；按住 Shift 拖动使用终端原生选择"),
+        ("F2 / Ctrl+Shift+S", "切换终端原生选择模式（MobaXterm/Xshell 等不支持 OSC 52 时，拖选后用终端快捷键复制到任意窗口）"),
+        ("/copy [all|last|序号]", "复制全部对话历史、最后一条回复或指定序号消息到剪贴板"),
+        ("/select", "终端原生选择模式（释放鼠标捕获后拖选，用终端快捷键复制；再次输入或按 F2 恢复）"),
         ("Ctrl+D", "退出"),
     ]
     key_table = Table(show_header=True, box=None, padding=(0, 2), expand=True)
@@ -152,8 +190,9 @@ def help_renderable() -> Group:
         Panel(cmd_table, title="[bold]斜杠命令[/bold]", border_style=BORDER, title_align="left"),
         Panel(key_table, title="[bold]快捷键[/bold]", border_style=BORDER, title_align="left"),
         Text(
-            "提示：直接回答追问即可；参数齐全后会生成待确认方案，确认后在后台运行 R 脚本，"
-            "界面保持可交互（/jobs 查看进度）。",
+            "提示：分析进行中仍可输入需求或补充要求（自动排队，当前步骤完成后处理）；"
+            "参数齐全后生成待确认方案，确认后以后台子代理（Subagent）运行 R 脚本，"
+            "可在活动轨迹卡片中查看思考/调度/脚本执行进度（/jobs 查看全部任务）。",
             style=MUTED,
         ),
     )
@@ -190,6 +229,17 @@ def proposal_renderable(proposal: dict[str, Any]) -> Group:
             rows.append(f"{value}\n", style=SUBTLE)
     else:
         rows.append("  （无）\n", style=MUTED)
+
+    sel = proposal.get("sample_selection")
+    if isinstance(sel, dict):
+        sel_parts = selection_display_parts(sel)
+        if sel_parts:
+            rows.append("样本筛选  ", style=f"bold {SUBTLE}")
+            rows.append("；".join(sel_parts) + "\n", style=SUBTLE)
+            rows.append(
+                "  预处理：先由 BioA 生成筛选副本，再交给认证技能分析（原文件只读）\n",
+                style=MUTED,
+            )
 
     rows.append("参数\n", style=f"bold {SUBTLE}")
     params = proposal.get("params") or {}
@@ -431,6 +481,19 @@ def status_summary(
         f"{len(view.get('artifacts', []))} 个产物 · {len(view.get('tasks', []))} 个任务\n",
         style=SUBTLE,
     )
+    usage = view.get("token_usage") if isinstance(view, dict) else None
+    usage = usage if isinstance(usage, dict) else {}
+    usage_total = int(usage.get("total_tokens") or 0)
+    rows.append("Token  ", style=MUTED)
+    if usage_total or usage.get("prompt_tokens") or usage.get("completion_tokens"):
+        rows.append(
+            f"累计 {usage_total:,}（输入 {int(usage.get('prompt_tokens') or 0):,} · "
+            f"输出 {int(usage.get('completion_tokens') or 0):,} · "
+            f"调用 {int(usage.get('calls') or 0)} 次）\n",
+            style=SUBTLE,
+        )
+    else:
+        rows.append("暂无消耗\n", style=SUBTLE)
     rows.append("待确认 ", style=MUTED)
     if pending:
         rows.append(f"技能 {pending.get('skill')} (任务 {str(pending.get('task_id'))[:8]})\n", style=WARNING)
@@ -528,6 +591,16 @@ def meta_line(turn: dict[str, Any]) -> Text:
         bits.append(str(turn["state"]))
     if turn.get("execution") is not None and turn.get("execution_ok") is not None:
         bits.append("执行成功" if turn["execution_ok"] else "执行失败")
+    usage = turn.get("usage")
+    if isinstance(usage, dict):
+        prompt = int(usage.get("prompt_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or 0)
+        total = int(usage.get("total_tokens") or 0) or prompt + completion
+        if prompt or completion or total:
+            if prompt or completion:
+                bits.append(f"tokens ↑{prompt} ↓{completion}")
+            else:
+                bits.append(f"tokens {total}")
     t.append("  ·  ".join(bits), style=MUTED)
     return t
 

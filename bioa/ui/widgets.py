@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import time
 from typing import Any
 
@@ -10,6 +11,7 @@ from rich.console import Console, RenderableType
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.widget import Widget
@@ -17,7 +19,27 @@ from textual.widgets import Button, Markdown, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from bioa.services import shorten_path
+from bioa.ui import clipboard as clipboard_io
 from bioa.ui import render as R
+
+
+def _markdown_parser():
+    """MarkdownIt configured to preserve single newlines (Claude-style output)."""
+    from markdown_it import MarkdownIt
+
+    md = MarkdownIt("gfm-like", {"breaks": True})
+
+    def _softbreaks_to_hardbreaks(state: Any) -> None:
+        for token in state.tokens:
+            children = getattr(token, "children", None)
+            if token.type != "inline" or not children:
+                continue
+            for child in children:
+                if child.type == "softbreak":
+                    child.type = "hardbreak"
+
+    md.core.ruler.after("inline", "bioa_line_breaks", _softbreaks_to_hardbreaks)
+    return md
 
 
 def renderable_to_text(renderable: RenderableType, *, width: int = 120) -> str:
@@ -42,9 +64,33 @@ class CopyableStatic(Static):
 
     Textual 8 wraps Rich renderables (Panel/Table/Group) in a ``RichVisual``
     for which the default ``get_selection`` returns ``None``. We fall back to
-    rendering the original renderable at the widget width so every visible
-    message, proposal card and system panel is selectable and copyable.
+    rendering the original renderable at the widget's actual content width so
+    every visible message, proposal card and system panel is selectable and
+    copyable. The rendered plain text is cached per width/content object so
+    selection extraction stays cheap even on large transcripts.
     """
+
+    def _selection_plain_text(self) -> str:
+        content = self.content
+        width = 0
+        try:
+            width = int(self.content_size.width or 0)
+        except Exception:
+            width = 0
+        if width <= 0:
+            try:
+                width = max(1, int(self.size.width or 0) - 2)
+            except Exception:
+                width = 120
+        cache = getattr(self, "_selection_text_cache", None)
+        if cache is not None and cache[0] == width and cache[1] is content:
+            return cache[2]
+        text = renderable_to_text(content, width=width)
+        try:
+            self._selection_text_cache = (width, content, text)
+        except Exception:
+            pass
+        return text
 
     def get_selection(self, selection):
         try:
@@ -53,11 +99,13 @@ class CopyableStatic(Static):
             result = None
         if result is not None:
             return result
-        width = self.size.width if self.size.width > 0 else 120
-        text = renderable_to_text(self.content, width=width)
+        text = self._selection_plain_text()
         if not text:
             return None
-        return selection.extract(text), "\n"
+        extracted = selection.extract(text)
+        if not extracted:
+            return None
+        return extracted, "\n"
 
 
 class TopBar(Horizontal):
@@ -67,11 +115,24 @@ class TopBar(Horizontal):
         yield Static(id="top-model")
 
     def on_mount(self) -> None:
+        self._last_signature: tuple[Any, ...] | None = None
         self.update_bar(None, None, False)
 
     def update_bar(
         self, project: dict[str, Any] | None, settings: Any, pending: bool = False
     ) -> None:
+        signature = (
+            project.get("name") if project else None,
+            project.get("data_root") if project else None,
+            bool(project.get("blank")) if project else False,
+            pending,
+            getattr(settings, "model_label", None),
+            getattr(settings, "llm_enabled", None),
+        )
+        if signature == getattr(self, "_last_signature", None):
+            return
+        self._last_signature = signature
+
         brand = R.brand_text()
         brand.append("  terminal agent", style=R.MUTED)
         self.query_one("#top-brand", Static).update(brand)
@@ -124,6 +185,76 @@ class UserMessage(CopyableStatic):
         return f"❯ {self.content_text}"
 
 
+class TerminalImage(Static):
+    """Render an analysis image and keep it fitted inside the TUI viewport.
+
+    The backend image descriptor carries the default fixed display box, but a
+    terminal TUI conversation is often shorter than that box (e.g. a 24-row
+    terminal leaves only ~15 rows for the transcript) and can be narrower when
+    the sidebar is open.  Re-rendering against the actual conversation region
+    ensures the whole figure is visible instead of being clipped or requiring
+    scrolling to see the rest.
+    """
+
+    def __init__(self, image: dict[str, Any], **kwargs: Any) -> None:
+        self._image = image
+        self._rendered_box: tuple[int, int] | None = None
+        kwargs.setdefault("classes", "terminal-image")
+        super().__init__(R.image_renderable(image), **kwargs)
+
+    def on_mount(self) -> None:
+        self.call_after_refresh(self._fit_render)
+
+    def on_resize(self, event: events.Resize) -> None:
+        # Layout changes (terminal resize, sidebar toggle) change the usable
+        # image box; defer so the parent sizes are final before re-rendering.
+        self.call_after_refresh(self._fit_render)
+
+    def _conversation_size(self) -> tuple[int, int]:
+        node: Any = self.parent
+        while node is not None:
+            if (
+                getattr(node, "id", None) == "conversation"
+                or isinstance(node, VerticalScroll)
+            ):
+                return int(node.size.width or 0), int(node.size.height or 0)
+            node = getattr(node, "parent", None)
+        return 0, 0
+
+    def _available_box(self) -> tuple[int, int]:
+        base_width = max(1, int(self._image.get("width") or 60))
+        base_height = max(1, int(self._image.get("max_height") or 24))
+        own_width = int(self.size.width or 0)
+        if own_width > 0:
+            width = min(base_width, max(8, own_width))
+        else:
+            conv_width, _ = self._conversation_size()
+            width = min(base_width, max(8, conv_width - 6)) if conv_width else base_width
+        _, conv_height = self._conversation_size()
+        if conv_height > 0:
+            # Reserve room for the conversation padding and message header.
+            height = min(base_height, max(4, conv_height - 4))
+        else:
+            height = base_height
+        return width, height
+
+    def _fit_render(self) -> None:
+        if not getattr(self, "is_mounted", False):
+            return
+        width, max_height = self._available_box()
+        box = (width, max_height)
+        if box == self._rendered_box:
+            return
+        self._rendered_box = box
+        try:
+            renderable = R.image_renderable(
+                self._image, width=width, max_height=max_height
+            )
+        except Exception:
+            return
+        self.update(renderable)
+
+
 class AssistantMessage(Vertical):
     _LABELS = {
         "text": ("✻ BioA", R.ACCENT),
@@ -139,6 +270,7 @@ class AssistantMessage(Vertical):
         kind: str = "text",
         meta: dict[str, Any] | None = None,
         artifacts: list[dict[str, Any]] | None = None,
+        image: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -146,6 +278,7 @@ class AssistantMessage(Vertical):
         self._kind = kind
         self._meta = meta
         self._artifacts = artifacts or []
+        self._image = image if isinstance(image, dict) and image.get("path") else None
 
     def compose(self) -> ComposeResult:
         label, color = self._LABELS.get(self._kind, self._LABELS["text"])
@@ -155,7 +288,13 @@ class AssistantMessage(Vertical):
             if self._kind == "error":
                 yield CopyableStatic(Text(self._content, style=R.ERROR), classes="msg-error")
             else:
-                yield Markdown(self._content, classes="msg-markdown")
+                yield Markdown(
+                    self._content,
+                    classes="msg-markdown",
+                    parser_factory=_markdown_parser,
+                )
+        if self._image is not None:
+            yield TerminalImage(self._image)
         if self._artifacts:
             yield CopyableStatic(R.artifact_table(self._artifacts), classes="artifact-table")
         if self._meta:
@@ -166,11 +305,131 @@ class AssistantMessage(Vertical):
         parts = [f"⏺ {label}"]
         if self._content.strip():
             parts.append(self._content.strip())
+        if self._image is not None:
+            parts.append(f"[终端图片] {self._image.get('name') or self._image.get('path')}")
         if self._artifacts:
             parts.append(renderable_to_text(R.artifact_table(self._artifacts)))
         if self._meta:
             parts.append(renderable_to_text(R.meta_line(self._meta)))
         return "\n".join(part for part in parts if part.strip())
+
+
+class StreamingMessage(AssistantMessage):
+    """Live token-streamed reply that finalizes in place without reflowing.
+
+    Replacing the streamed bubble with a freshly-parsed Markdown widget made
+    the output visibly collapse/re-wrap once a turn finished.  This widget
+    keeps the EXACT streamed plain-text layout and simply drops the cursor,
+    updates the label and appends artifacts/metadata when the turn ends.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        kwargs.setdefault("classes", "assistant-stream")
+        super().__init__("", kind="text", **kwargs)
+        self._stream_text = ""
+        self._finalized = False
+
+    def compose(self) -> ComposeResult:
+        label, color = self._LABELS.get(self._kind, self._LABELS["text"])
+        yield CopyableStatic(
+            Text(f"⏺ {label}", style=f"bold {color}"), classes="msg-label"
+        )
+        cursor = "" if self._finalized else "▍"
+        yield CopyableStatic(
+            Text(f"{self._stream_text}{cursor}" if self._stream_text else "", style=R.TEXT),
+            classes="msg-markdown streaming-body",
+        )
+
+    def on_mount(self) -> None:
+        self.set_text(self._stream_text)
+
+    def set_text(self, text: str) -> None:
+        if self._finalized:
+            return
+        self._stream_text = text
+        if not getattr(self, "is_mounted", False):
+            return
+        try:
+            body = self.query_one(".streaming-body", CopyableStatic)
+            body.update(Text(f"{text}▍", style=R.TEXT))
+        except Exception:
+            pass
+
+    def plain_text(self) -> str:
+        if self._finalized:
+            return super().plain_text()
+        return f"⏺ ✻ BioA\n{self._stream_text}" if self._stream_text else ""
+
+    def seal(self, *, kind: str = "text") -> None:
+        """Freeze streamed text in place, dropping the cursor.
+
+        Used when a turn spawns another LLM stream, or when a proposal/error
+        interrupts streaming: the text that was already shown must stay in the
+        conversation instead of disappearing.
+        """
+        if self._finalized:
+            return
+        self._finalized = True
+        self._content = self._stream_text
+        self._kind = kind
+        label, color = self._LABELS.get(self._kind, self._LABELS["text"])
+        try:
+            header = self.query_one(".msg-label", CopyableStatic)
+            header.update(Text(f"⏺ {label}", style=f"bold {color}"))
+        except Exception:
+            pass
+        try:
+            body = self.query_one(".streaming-body", CopyableStatic)
+            body.update(Text(self._stream_text, style=R.TEXT))
+            body.remove_class("streaming-body")
+            body.add_class("stream-body")
+        except Exception:
+            pass
+
+    async def finalize(
+        self,
+        content: str,
+        *,
+        kind: str = "text",
+        artifacts: list[dict[str, Any]] | None = None,
+        meta: dict[str, Any] | None = None,
+        image: dict[str, Any] | None = None,
+    ) -> None:
+        self._finalized = True
+        final_text = content if content is not None and content.strip() else self._stream_text
+        self._content = final_text
+        self._kind = kind
+        self._artifacts = artifacts or []
+        self._meta = meta
+        self._image = image if isinstance(image, dict) and image.get("path") else None
+        label, color = self._LABELS.get(self._kind, self._LABELS["text"])
+        try:
+            header = self.query_one(".msg-label", CopyableStatic)
+            header.update(Text(f"⏺ {label}", style=f"bold {color}"))
+        except Exception:
+            pass
+        if not final_text.strip():
+            try:
+                await self.query_one(".streaming-body", CopyableStatic).remove()
+            except Exception:
+                pass
+        else:
+            # Keep plain-text line breaks and wrapping identical to streaming.
+            try:
+                body = self.query_one(".streaming-body", CopyableStatic)
+                body.update(Text(final_text, style=R.TEXT))
+                body.remove_class("streaming-body")
+                body.add_class("stream-body")
+            except Exception:
+                pass
+        if self._image is not None:
+            await self.mount(TerminalImage(self._image))
+        if self._artifacts:
+            await self.mount(
+                CopyableStatic(R.artifact_table(self._artifacts), classes="artifact-table")
+            )
+        if self._meta:
+            await self.mount(CopyableStatic(R.meta_line(self._meta), classes="meta-line"))
 
 
 class SystemMessage(CopyableStatic):
@@ -187,29 +446,49 @@ class ThinkingIndicator(Static):
     """Claude-style live activity trace.
 
     Shows a spinner + elapsed time for the active step and keeps a compact
-    checklist of completed steps so long analyses visibly progress instead of
-    appearing frozen.
+    checklist of completed steps (with stage category and per-step timing) so
+    long analyses visibly progress instead of appearing frozen.
+
+    The TUI app drives animation through its single UI frame clock
+    (``animate=False`` + ``tick()``), which avoids a second timer repainting
+    the inline screen independently. Standalone uses keep their own timer.
     """
 
     _FRAMES = ("✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳")
 
-    def __init__(self, label: str = "BioA 正在思考", **kwargs: Any) -> None:
+    def __init__(
+        self,
+        label: str = "BioA 正在思考",
+        *,
+        animate: bool = True,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(**kwargs)
         self._label = label
         self._current = label
         self._detail: str | None = None
+        self._stage: str | None = None
         self._events: list[dict[str, Any]] = []
         self._started = time.monotonic()
         self._frame = 0
         self._timer = None
+        self._animate = animate
+        self._last_layout_key: tuple[Any, ...] | None = None
 
     def on_mount(self) -> None:
         self._tick()
-        self._timer = self.set_interval(0.12, self._tick)
+        if self._animate:
+            self._timer = self.set_interval(0.12, self._tick)
 
     def on_unmount(self) -> None:
         if self._timer is not None:
             self._timer.stop()
+            self._timer = None
+
+    def tick(self) -> None:
+        """Advance the spinner/elapsed display one frame."""
+        if getattr(self, "is_mounted", False):
+            self._tick()
 
     def set_stage(
         self,
@@ -217,20 +496,37 @@ class ThinkingIndicator(Static):
         *,
         detail: str | None = None,
         stage: str | None = None,
+        key: str | None = None,
     ) -> None:
         now = time.monotonic()
-        if self._events:
-            self._events[-1].setdefault("done_at", now)
-        self._events.append(
-            {
-                "stage": stage,
-                "message": message,
-                "detail": detail,
-                "at": now,
-            }
-        )
+        if (
+            key
+            and self._events
+            and self._events[-1].get("key") == key
+        ):
+            # Live in-place update (e.g. R script heartbeat) — keep the
+            # original start timestamp so the per-step timer stays accurate.
+            item = self._events[-1]
+            item["message"] = message
+            item["detail"] = detail
+            if stage is not None:
+                item["stage"] = stage
+            item["updated_at"] = now
+        else:
+            if self._events:
+                self._events[-1].setdefault("done_at", now)
+            self._events.append(
+                {
+                    "stage": stage,
+                    "message": message,
+                    "detail": detail,
+                    "key": key,
+                    "at": now,
+                }
+            )
         self._current = message
         self._detail = detail
+        self._stage = stage
         if getattr(self, "is_mounted", False):
             self._tick()
 
@@ -248,6 +544,11 @@ class ThinkingIndicator(Static):
                 if event.get("stage") is not None
                 else None
             ),
+            key=(
+                str(event["key"])
+                if event.get("key") is not None
+                else None
+            ),
         )
 
     def _tick(self) -> None:
@@ -255,8 +556,10 @@ class ThinkingIndicator(Static):
         elapsed = now - self._started
         frame = self._FRAMES[self._frame % len(self._FRAMES)]
         self._frame += 1
+        category, _symbol = R.stage_meta(self._stage)
         t = Text()
         t.append(f"{frame} ", style=f"bold {R.ACCENT}")
+        t.append(f"[{category}] ", style=f"bold {R.ACCENT_SOFT}")
         t.append(f"{self._current}… ", style=R.ACCENT_SOFT)
         if self._detail:
             t.append(f"{self._detail}  ", style=R.SUBTLE)
@@ -266,15 +569,132 @@ class ThinkingIndicator(Static):
             for item in completed[-8:]:
                 at = item.get("at", now)
                 done_at = item.get("done_at", at)
+                item_category, item_symbol = R.stage_meta(item.get("stage"))
                 t.append("\n")
                 t.append("  ✓ ", style=f"bold {R.SUCCESS}")
+                t.append(f"[{item_category}] ", style=R.MUTED)
                 t.append(str(item.get("message") or ""), style=R.SUBTLE)
                 detail = item.get("detail")
                 if detail:
                     t.append(f" · {detail}", style=R.MUTED)
                 if done_at > at:
                     t.append(f"  ({(done_at - at):.1f}s)", style=R.MUTED)
-        self.update(t)
+        layout_key = (
+            len(self._events),
+            bool(self._detail),
+            self._current,
+            self._stage,
+        )
+        layout = layout_key != self._last_layout_key
+        self._last_layout_key = layout_key
+        # Spinner/elapsed ticks keep the same text shape; skip reflow so the
+        # parent conversation does not have to re-arrange on every frame.
+        self.update(t, layout=layout)
+
+
+class SubagentCard(CopyableStatic):
+    """Live card presenting a background job as a subagent.
+
+    The card mirrors the Claude Code subagent model: when a confirmed analysis
+    is moved to the background, it appears in the transcript as an independent
+    agent with its own live activity trace. Completion is also announced in the
+    main conversation (notice + result message) by the app.
+    """
+
+    _FRAMES = ("✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳")
+    _STATUS = {
+        "running": ("运行中", R.ACCENT, "◐"),
+        "cancelling": ("取消中", R.WARNING, "◑"),
+        "completed": ("已完成", R.SUCCESS, "✓"),
+        "failed": ("失败", R.ERROR, "✖"),
+        "cancelled": ("已取消", R.WARNING, "✕"),
+    }
+
+    def __init__(self, job: Any, **kwargs: Any) -> None:
+        self.job = job
+        kwargs.setdefault("classes", "subagent-card")
+        text = self._build(job, time.monotonic())
+        super().__init__(text, **kwargs)
+        self._plain = text.plain
+        self._lines = self._plain.count("\n")
+
+    def update_job(self, job: Any) -> None:
+        self.job = job
+        text = self._build(job, time.monotonic())
+        plain = text.plain
+        if getattr(self, "is_mounted", False) and plain == self._plain:
+            # Nothing visible changed (same stage/detail/elapsed/spinner
+            # frame): avoid an unnecessary repaint.
+            return
+        lines = plain.count("\n")
+        layout = lines != self._lines
+        self._plain = plain
+        self._lines = lines
+        if getattr(self, "is_mounted", False):
+            self.update(text, layout=layout)
+
+    def plain_text(self) -> str:
+        return self._plain
+
+    def _build(self, job: Any, now: float) -> Text:
+        status = str(getattr(job, "status", "running") or "running")
+        active = status in ("running", "cancelling")
+        label, color, icon = self._STATUS.get(
+            status, (status, R.SUBTLE, "•")
+        )
+        if active:
+            frame_index = int(now * 8) % len(self._FRAMES)
+            icon = self._FRAMES[frame_index]
+        elapsed = getattr(job, "elapsed_s", lambda: 0.0)()
+        t = Text()
+        t.append("⏺ Subagent ", style=f"bold {R.ACCENT}")
+        t.append("子代理", style=f"bold {R.ACCENT_SOFT}")
+        title = getattr(job, "skill", None) or getattr(job, "label", None) or "分析"
+        t.append(f" · {title}", style=f"bold {R.TEXT}")
+        job_id = str(getattr(job, "job_id", "") or "")
+        if job_id:
+            t.append(f"  {job_id[:8]}", style=R.MUTED)
+        t.append(f"  {icon} {label}", style=f"bold {color}")
+        if elapsed:
+            t.append(f"  {elapsed:.1f}s", style=R.MUTED)
+        stage = getattr(job, "current_stage", None)
+        message = getattr(job, "current_message", None)
+        detail = getattr(job, "detail", None)
+        progress = list(getattr(job, "progress", []) or [])
+
+        if active and message:
+            category, _symbol = R.stage_meta(stage)
+            t.append("\n  ")
+            t.append(f"[{category}] ", style=f"bold {R.ACCENT_SOFT}")
+            t.append(f"{message}…", style=R.ACCENT_SOFT)
+            if detail:
+                t.append(f" · {detail}", style=R.SUBTLE)
+        elif not active:
+            final = {
+                "completed": "结果已更新到主对话",
+                "failed": "任务失败，详情见主对话",
+                "cancelled": "任务已取消",
+            }.get(status, "")
+            if final:
+                t.append(f"\n  {final}", style=R.SUBTLE)
+
+        completed = progress[:-1] if active and progress else progress
+        for item in completed[-8:]:
+            at = item.get("at", now)
+            done_at = item.get("done_at", at)
+            category, _symbol = R.stage_meta(item.get("stage"))
+            t.append("\n  ✓ ", style=f"bold {R.SUCCESS}")
+            t.append(f"[{category}] ", style=R.MUTED)
+            t.append(str(item.get("message") or ""), style=R.SUBTLE)
+            item_detail = item.get("detail")
+            if item_detail:
+                t.append(f" · {item_detail}", style=R.MUTED)
+            if done_at > at:
+                t.append(f"  ({(done_at - at):.1f}s)", style=R.MUTED)
+        if active:
+            t.append("\n  ", style="")
+            t.append("可继续输入需求；/jobs 查看全部任务，/jobs cancel <id> 可取消", style=R.MUTED)
+        return t
 
 
 class ProposalCard(Vertical):
@@ -380,6 +800,11 @@ class SlashMenu(OptionList):
 
 
 class Composer(TextArea):
+    BINDINGS = [
+        Binding("shift+insert", "paste", "粘贴", show=False, priority=False),
+        Binding("ctrl+shift+v", "paste", "粘贴", show=False, priority=False),
+    ]
+
     class SendRequested(Message):
         pass
 
@@ -402,7 +827,59 @@ class Composer(TextArea):
 
     def __init__(self, **kwargs: Any) -> None:
         kwargs.setdefault("placeholder", "描述你的分析需求，或输入 / 查看命令…")
-        super().__init__(soft_wrap=True, show_line_numbers=False, tab_behavior="focus", **kwargs)
+        super().__init__(
+            soft_wrap=True,
+            show_line_numbers=False,
+            tab_behavior="focus",
+            **kwargs,
+        )
+        # Textual's TextArea blinks the cursor on a 0.5s timer. In inline mode
+        # every tick repaints the whole terminal region, so an idle BioA would
+        # keep streaming ~20KB/s and feel laggy. A steady cursor (like a
+        # terminal's own) keeps the idle UI completely quiet.
+        blink = os.environ.get("BIOA_TUI_CURSOR_BLINK", "").strip().lower()
+        self.cursor_blink = blink in ("1", "true", "yes", "on")
+
+    def _paste_from_clipboard(self) -> bool:
+        """Paste OS clipboard text (or the app clipboard) at the cursor/selection."""
+        if self.read_only:
+            return False
+        try:
+            text = clipboard_io.read_text(self.app)
+        except Exception:
+            text = None
+        if not text:
+            return False
+        result = self._replace_via_keyboard(text, *self.selection)
+        if result is None:
+            return False
+        self.move_cursor(result.end_location)
+        self.focus()
+        return True
+
+    def action_paste(self) -> None:
+        """Prefer the real OS clipboard; Textual only keeps in-app clipboard."""
+        if self._paste_from_clipboard():
+            return
+        super().action_paste()
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        # With mouse capture enabled the terminal sends right/middle clicks to
+        # the app instead of pasting itself, so handle paste here.
+        if event.button in (2, 3):
+            event.stop()
+            event.prevent_default()
+            self.focus()
+            self._paste_from_clipboard()
+            return
+        await super()._on_mouse_down(event)
+
+    async def _on_mouse_up(self, event: events.MouseUp) -> None:
+        if event.button in (2, 3):
+            event.stop()
+            event.prevent_default()
+            return
+        await super()._on_mouse_up(event)
 
     def _slash_like(self) -> bool:
         value = self.text
@@ -478,15 +955,19 @@ class InputArea(Vertical):
     def update_hint(self) -> None:
         hint = Text()
         hint.append(" Enter", style=f"bold {R.TEXT}")
-        hint.append(" 发送  ·  ", style=R.MUTED)
+        hint.append(" 发送（分析中也可输入，自动排队）  ·  ", style=R.MUTED)
         hint.append("Ctrl+J", style=f"bold {R.TEXT}")
         hint.append(" 换行  ·  ", style=R.MUTED)
+        hint.append("右键 / Ctrl+V", style=f"bold {R.TEXT}")
+        hint.append(" 粘贴  ·  ", style=R.MUTED)
         hint.append("↑↓", style=f"bold {R.TEXT}")
         hint.append(" 历史  ·  ", style=R.MUTED)
+        hint.append("滚轮/滚动条", style=f"bold {R.TEXT}")
+        hint.append(" 滚动  ·  ", style=R.MUTED)
         hint.append("/", style=f"bold {R.TEXT}")
         hint.append(" 命令  ·  ", style=R.MUTED)
-        hint.append("Ctrl+C", style=f"bold {R.TEXT}")
-        hint.append(" 复制/清空/退出  ·  ", style=R.MUTED)
+        hint.append("拖选", style=f"bold {R.TEXT}")
+        hint.append(" 自动复制  ·  ", style=R.MUTED)
         hint.append("Ctrl+B", style=f"bold {R.TEXT}")
         hint.append(" 侧栏", style=R.MUTED)
         self.query_one("#input-hint", Static).update(hint)
@@ -511,19 +992,55 @@ class InputArea(Vertical):
 
 class Sidebar(VerticalScroll):
     def compose(self) -> ComposeResult:
-        yield Static(id="sidebar-content")
+        yield CopyableStatic(id="sidebar-content")
 
-    def set_view(self, view: dict[str, Any]) -> None:
-        self.query_one("#sidebar-content", Static).update(R.sidebar_renderable(view))
+    def set_view(self, view: dict[str, Any], *, force: bool = False) -> None:
+        # Hidden sidebars need no work at all; when opened, refresh the content
+        # only if the underlying project summary changed.
+        if not self.display and not force:
+            return
+        try:
+            renderable = R.sidebar_renderable(view)
+            plain = renderable_to_text(renderable, width=36)
+        except Exception:
+            return
+        if not force and plain == getattr(self, "_last_plain", None):
+            return
+        self._last_plain = plain
+        self.query_one("#sidebar-content", Static).update(renderable)
 
 
 class Conversation(VerticalScroll):
-    """Scrolling transcript; helper methods mount and auto-scroll."""
+    """Scrolling transcript with Claude-style pinned-to-bottom follow.
+
+    Textual's scroll anchor keeps the view glued to the newest content while
+    new widgets/text grow the transcript, and automatically releases when the
+    user scrolls up (then re-engages once they scroll back to the bottom).
+    This removes the per-message ``scroll_end`` repaint storm while streaming.
+    """
+
+    async def on_mount(self) -> None:
+        self.anchor()
 
     def add_widget(self, widget: Widget) -> Widget:
         self.mount(widget)
-        self.call_after_refresh(self.scroll_end, animate=False)
         return widget
+
+    async def _on_mouse_down(self, event: events.MouseDown) -> None:
+        # Right-click over the transcript copies an active selection; other
+        # buttons keep Textual's normal selection/scroll behavior.
+        if event.button == 3:
+            copier = getattr(self.app, "_copy_screen_selection", None)
+            if callable(copier):
+                try:
+                    copied = copier(clear=False, notify=True)
+                except Exception:
+                    copied = False
+                if copied:
+                    event.stop()
+                    event.prevent_default()
+                    return
+        await super()._on_mouse_down(event)
 
     def clear_all(self) -> None:
         for child in list(self.children):
@@ -558,11 +1075,27 @@ class Conversation(VerticalScroll):
         return None
 
 
+def format_token_count(value: int) -> str:
+    try:
+        number = max(0, int(value))
+    except (TypeError, ValueError):
+        return "0"
+    if number >= 1_000_000:
+        return f"{number / 1_000_000:.1f}M"
+    if number >= 1_000:
+        return f"{number / 1_000:.1f}k"
+    return str(number)
+
+
 class StatusBar(Horizontal):
     def compose(self) -> ComposeResult:
         yield Static(id="status-left")
         yield Static(id="status-project")
         yield Static(id="status-right")
+
+    def reset_cache(self) -> None:
+        """Force the next ``set_status`` to repaint (used after status flashes)."""
+        self._last_signature = None
 
     def set_status(
         self,
@@ -571,7 +1104,37 @@ class StatusBar(Horizontal):
         project: dict[str, Any] | None = None,
         settings: Any = None,
         jobs: list[Any] | None = None,
+        queued: int = 0,
+        token_usage: dict[str, int] | None = None,
+        native_selection: bool = False,
     ) -> None:
+        active = [j for j in (jobs or []) if getattr(j, "active", False)]
+        signature = (
+            state,
+            queued,
+            bool(native_selection),
+            project.get("name") if project else None,
+            project.get("data_root") if project else None,
+            bool(project.get("blank")) if project else False,
+            getattr(settings, "model_label", None) if settings is not None else None,
+            tuple(
+                (
+                    getattr(job, "job_id", ""),
+                    getattr(job, "status", ""),
+                    getattr(job, "current_stage", None),
+                    getattr(job, "current_message", None),
+                    getattr(job, "detail", None),
+                )
+                for job in active
+            ),
+            tuple(sorted((token_usage or {}).items()))
+            if isinstance(token_usage, dict)
+            else (),
+        )
+        if signature == getattr(self, "_last_signature", None):
+            return
+        self._last_signature = signature
+
         left = Text()
         colors = {
             "idle": R.SUCCESS,
@@ -593,7 +1156,10 @@ class StatusBar(Horizontal):
         dot = "◐" if state in ("busy", "background") else "●"
         left.append(f" {dot} ", style=f"bold {color}")
         left.append(labels.get(state, state), style=color)
-        active = [j for j in (jobs or []) if getattr(j, "active", False)]
+        if queued:
+            left.append(f" +{queued} 待处理", style=f"bold {R.INFO}")
+        if native_selection:
+            left.append(" · 原生选择模式(F2恢复)", style=f"bold {R.WARNING}")
         if active:
             job = active[0]
             stage = (
@@ -621,5 +1187,20 @@ class StatusBar(Horizontal):
         right = Text()
         if settings is not None:
             right.append(settings.model_label, style=R.SUBTLE)
-            right.append(" ")
+        usage = token_usage if isinstance(token_usage, dict) else {}
+        total = int(usage.get("total_tokens") or 0)
+        prompt_tokens = int(usage.get("prompt_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or 0)
+        if total or prompt_tokens or completion_tokens:
+            if prompt_tokens or completion_tokens:
+                right.append("  ", style=R.MUTED)
+                right.append(
+                    f"tok ↑{format_token_count(prompt_tokens)} "
+                    f"↓{format_token_count(completion_tokens)}",
+                    style=R.MUTED,
+                )
+            else:
+                right.append("  ", style=R.MUTED)
+                right.append(f"tok {format_token_count(total)}", style=R.MUTED)
+        right.append(" ")
         self.query_one("#status-right", Static).update(right)
