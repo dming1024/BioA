@@ -129,13 +129,23 @@ async def test_tui_modal_image_viewer_halfblock_and_ascii(tmp_path):
     async with app.run_test(size=(100, 32)) as pilot:
         await pilot.pause()
         await app._cmd_view("halfblock")
-        await pilot.pause(0.4)
         assert isinstance(app.screen, ImageViewerScreen)
-        body = app.screen.query_one("#image-viewer-body").content.plain
+        body_widget = app.screen.query_one("#image-viewer-body")
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            await pilot.pause(0.02)
+            if "▀" in body_widget.content.plain:
+                break
+        body = body_widget.content.plain
         assert "▀" in body
         await pilot.press("a")
-        await pilot.pause(0.3)
-        ascii_body = app.screen.query_one("#image-viewer-body").content.plain
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            await pilot.pause(0.02)
+            ascii_body = body_widget.content.plain
+            if "▀" not in ascii_body and ascii_body.strip():
+                break
+        ascii_body = body_widget.content.plain
         assert "▀" not in ascii_body
         assert ascii_body.strip()
         await pilot.press("escape")
@@ -165,8 +175,17 @@ async def test_tui_native_viewer_failure_falls_back_to_visible_preview(
                 image={"path": str(image), "name": "fig.png"},
             )
         )
-        await pilot.pause(0.3)
-        widget = app.query_one(".terminal-image")
+        widget = None
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            await pilot.pause(0.02)
+            try:
+                widget = app.query_one(".terminal-image")
+            except Exception:
+                continue
+            if "▀" in widget.content.plain:
+                break
+        assert widget is not None
         # Native protocol terminals still keep a visible inline half-block
         # preview in the transcript (so images never disappear when the
         # terminal ignores/forwards-block graphics escapes).
@@ -175,9 +194,14 @@ async def test_tui_native_viewer_failure_falls_back_to_visible_preview(
         await app._open_image_task(
             {"path": str(image), "name": "fig.png"}
         )
-        await pilot.pause(0.4)
         assert isinstance(app.screen, ImageViewerScreen)
-        body = app.screen.query_one("#image-viewer-body").content.plain
+        body_widget = app.screen.query_one("#image-viewer-body")
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            await pilot.pause(0.02)
+            if "▀" in body_widget.content.plain:
+                break
+        body = body_widget.content.plain
         assert "▀" in body
         await pilot.press("escape")
         await pilot.pause(0.3)

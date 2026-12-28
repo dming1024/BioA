@@ -118,13 +118,35 @@ Linux PTY（120×40，SGR 滚轮事件）下从发送滚轮到输出最后一个
 
 ## 4. 全量回归与批处理
 
-- 全量 `pytest -q`：在最终交付阶段运行（结果见交付说明；本环境既有 DESeq2 合成数据环境性
-  失败按原文档记录为基线已知项）。
+### 4.1 全量 pytest
+
+```bash
+.venv/bin/python -m pytest -q
+# 3 failed, 656 passed in 1836.36s (30:36)
+```
+
+失败项与结论：
+
+1. `tests/test_phase5_step1_qc.py::test_metadata_extra_columns_preserved_and_dataset_spec_design_fields`
+   （`pairing_column` 为 `None` 而期望 `patient_id`）——**既有失败，与本次改动无关**：已在基线
+   commit `499be59` 的独立 worktree 中复现完全相同的失败（1 failed），本次未触碰
+   `bioa/data/*` / `bioa/services.py` / phase5 相关逻辑。
+2. `tests/test_tui_experience_upgrades.py::test_tui_modal_image_viewer_halfblock_and_ascii`
+   与 `tests/test_tui_scroll_and_terminal_image.py::test_tui_mounts_terminal_image_widget`——
+   异步图片 worker 渲染在整机高负载全量运行下超过测试固定的 `pilot.pause(0.4)` 等待窗口，断言读到了
+   “正在渲染…”占位符。已将测试改为轮询等待 `.terminal-image`/`#image-viewer-body` 出现
+   `▀`（3s 超时），重跑 `tests/test_tui_scroll_and_terminal_image.py tests/test_tui_experience_upgrades.py`
+   → **21 passed in 14.49s**；相关 4 个图片用例单独重跑亦全部通过。
+
+除上述 1 个既有失败外，全量其余 658 项测试全部通过（含本次新增的剪贴板/性能/终端能力测试）。
+
+### 4.2 批处理与回归声明
+
 - 生信分析批处理回归（`tests/run_batch_tests.py`）：本次修改仅涉及 `bioa/ui/*` 与对应测试/文档，
   未改动 Agent Core、Skill Engine、R 执行器、数据库 schema 与产物格式；批处理完整运行需真实 R
-  环境，本环境按原项目文档存在已知 DESeq2 合成数据环境性失败；TUI 改动不触及该链路。
+  环境与较长时间，本次未重跑（**Not Run**），非 TUI 代码路径 0 改动。
 - 已知非本次引入的环境限制（审计前既有）：R 4.5.3/DESeq2 1.50.2 在少量合成数据上的
-  `estimateDispersionsFit` 环境性失败。
+  `estimateDispersionsFit` 环境性失败；`test_phase5_step1_qc` 的 `pairing_column` 失败（见 4.1）。
 
 ## 5. 未解决风险
 

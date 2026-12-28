@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import time
 from pathlib import Path
 
 import pytest
@@ -210,8 +211,17 @@ async def test_tui_mounts_terminal_image_widget(tmp_path):
                 },
             )
         )
-        await pilot.pause(0.4)
-        widget = app.query_one(".terminal-image")
+        widget = None
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            await pilot.pause(0.02)
+            try:
+                widget = app.query_one(".terminal-image")
+            except Exception:
+                continue
+            if "▀" in widget.content.plain:
+                break
+        assert widget is not None
         lines = widget.content.plain.splitlines()
         assert len(lines) >= 1
         assert all(len(line) <= TERMINAL_IMAGE_WIDTH for line in lines)
@@ -239,8 +249,17 @@ async def test_tui_terminal_image_fits_small_viewport(tmp_path):
                 },
             )
         )
-        await pilot.pause(0.5)
-        widget = app.query_one(".terminal-image")
+        widget = None
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            await pilot.pause(0.02)
+            try:
+                widget = app.query_one(".terminal-image")
+            except Exception:
+                continue
+            if "▀" in widget.content.plain:
+                break
+        assert widget is not None
         lines = widget.content.plain.splitlines()
         assert lines
         assert "▀" in lines[0]
