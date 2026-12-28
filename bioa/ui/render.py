@@ -127,6 +127,74 @@ def welcome_panel(project: dict[str, Any], view: dict[str, Any]) -> Panel:
         expand=True,
     )
 
+def terminal_capabilities_panel(
+    caps: Any,
+    *,
+    color_mode: str,
+    clipboard_info: dict[str, Any],
+    image_protocol_override: str = "",
+) -> Panel:
+    """User-readable terminal/image/clipboard diagnostics for /terminal."""
+    lines = Text()
+    lines.append("终端", style=f"bold {ACCENT_SOFT}")
+    lines.append("  ")
+    lines.append(str(getattr(caps, "terminal_program", None) or "未知"), style=TEXT)
+    if getattr(caps, "is_ssh", False):
+        lines.append("  ·  SSH", style=INFO)
+    if getattr(caps, "is_tmux", False):
+        lines.append("  ·  tmux/screen", style=WARNING)
+    lines.append("\n\n")
+
+    lines.append("图片协议", style=f"bold {ACCENT_SOFT}")
+    lines.append("  ")
+    protocol = getattr(caps, "selected_image_protocol", "halfblock")
+    lines.append(protocol, style=f"bold {SUCCESS if protocol != 'halfblock' else SUBTLE}")
+    lines.append(
+        f"  ·  来源: {getattr(caps, 'detection_source', 'fallback')}",
+        style=SUBTLE,
+    )
+    if image_protocol_override:
+        lines.append(f"  ·  覆盖: {image_protocol_override}", style=SUBTLE)
+    lines.append(
+        f"\n  kitty={bool(getattr(caps, 'supports_kitty', False))} "
+        f"sixel={bool(getattr(caps, 'supports_sixel', False))} "
+        f"iterm2={bool(getattr(caps, 'supports_iterm2', False))}",
+        style=MUTED,
+    )
+    note = getattr(caps, "note", None)
+    if note:
+        lines.append(f"\n  说明: {note}", style=WARNING)
+    lines.append(f"\n  图片色彩模式: {color_mode}", style=MUTED)
+    lines.append("\n  对话内图片: 半块预览（worker 线程渲染并缓存）", style=MUTED)
+    lines.append("；/view 优先使用原生原图查看器", style=MUTED)
+    lines.append("\n\n")
+
+    lines.append("剪贴板", style=f"bold {ACCENT_SOFT}")
+    lines.append("  ")
+    if clipboard_info.get("osc52_disabled"):
+        lines.append("OSC 52 已禁用（BIOA_OSC52=0）", style=WARNING)
+    elif clipboard_info.get("osc52_likely"):
+        lines.append("OSC 52 终端已知支持", style=SUCCESS)
+    else:
+        lines.append("OSC 52 支持未确认（仅发送序列，不保证写入）", style=WARNING)
+    commands = clipboard_info.get("write_commands") or []
+    if commands:
+        lines.append("\n  本地 helper: " + ", ".join(commands), style=MUTED)
+    else:
+        lines.append("\n  本地 helper: 未检测到（使用 OSC 52 / 应用内剪贴板 / 终端原生选择）", style=MUTED)
+    lines.append(
+        "\n  复制: 拖选自动复制 · Ctrl+Shift+C / Ctrl+Insert · /copy · Shift+拖动为终端原生选择",
+        style=MUTED,
+    )
+    return Panel(
+        lines,
+        title=Text("终端能力诊断", style=f"bold {ACCENT}"),
+        border_style=BORDER,
+        title_align="left",
+        padding=(0, 1),
+    )
+
+
 def help_renderable() -> Group:
     commands = [
         ("/help", "显示帮助与快捷键"),
@@ -146,13 +214,14 @@ def help_renderable() -> Group:
         ("/attach <key>=<path>", "为下一条消息附加输入文件（如 counts=/x.csv）"),
         ("/clear-attach", "清空待发送附件"),
         ("/view [路径|文件名|halfblock|ascii]", "全屏查看分析图片（Kitty/iTerm2/Sixel 原图优先，支持半块/ASCII 回退）"),
+        ("/terminal", "显示终端能力诊断（图片协议/来源、色彩模式、剪贴板 helper、tmux/SSH）"),
         ("/confirm", "确认并执行待确认的方案"),
         ("/cancel", "取消待确认的方案"),
         ("/status", "显示项目、模型与运行状态"),
         ("/sidebar", "展开 / 收起项目侧栏"),
         ("/report", "生成 NSFChelp 风格的专业 HTML 分析报告（支持图表与专家解读）"),
         ("/copy [all|last|raw|序号]", "复制全部对话历史、最后一条回复（渲染后纯文本）、raw 原始 Markdown 或指定序号消息到剪贴板"),
-        ("/select", "切换终端原生鼠标选择模式（拖选后用终端快捷键复制到其他窗口）"),
+        ("/select", "切换终端原生鼠标选择模式（拖选后用终端快捷键复制到其他窗口；兼容 F2）"),
         ("/shell", "切换到 shell 原生滚动模式（使用终端自带滚动条/回滚；别名 /classic、/native）"),
         ("/clear", "清空当前屏幕显示（不删除项目历史）"),
         ("/exit, /quit", "退出 BioA"),
@@ -174,12 +243,12 @@ def help_renderable() -> Group:
         ("确认 / y", "待确认方案时发送即执行（作为后台子代理运行，可继续交互）"),
         ("Ctrl+B", "展开 / 收起项目侧栏"),
         ("Ctrl+L", "清空对话显示"),
-        ("Ctrl+C", "有选中内容时复制；否则清空输入；任务运行中中断当前任务；输入为空时连续两次退出"),
-        ("Ctrl+Shift+C / Cmd+C", "复制当前选中的对话或输入内容（Windows 终端也可用 Ctrl+C）"),
+        ("Ctrl+C", "保留中断语义：清空输入 / 中断当前任务 / 输入为空时连续两次退出"),
+        ("Ctrl+Shift+C / Ctrl+Insert / Cmd+C", "复制当前选中的对话或输入内容"),
         ("鼠标拖选", "松开鼠标即自动复制到剪贴板；右键可再次复制选区；按住 Shift 拖动使用终端原生选择"),
-        ("F2 / Ctrl+Shift+S", "切换终端原生选择模式（MobaXterm/Xshell 等不支持 OSC 52 时，拖选后用终端快捷键复制到任意窗口）"),
+        ("F2 / Ctrl+Shift+S", "兼容键：切换终端原生选择模式（推荐使用 Shift+拖动 或 /select）"),
         ("/copy [all|last|raw|序号]", "复制全部对话历史、最后一条回复（渲染后纯文本）、raw 原始 Markdown 或指定序号消息到剪贴板"),
-        ("/select", "终端原生选择模式（释放鼠标捕获后拖选，用终端快捷键复制；再次输入或按 F2 恢复）"),
+        ("/select", "终端原生选择模式（释放鼠标捕获后拖选，用终端快捷键复制；再次输入 /select 恢复）"),
         ("/view [路径|ascii]", "全屏查看图片：原图协议优先；无图形协议时在 TUI 内打开半块/ASCII 预览"),
         ("Ctrl+J / 多行输入", "输入框自动随多行内容增高（最高 10 行），不再挤压成单行"),
         ("Ctrl+D", "退出"),

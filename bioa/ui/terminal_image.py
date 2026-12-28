@@ -20,8 +20,11 @@ import select
 import shutil
 import sys
 import termios
+import threading
 import time
 import tty
+from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -33,6 +36,46 @@ DEFAULT_WIDTH = 60
 DEFAULT_MAX_HEIGHT = 24
 DEFAULT_BACKGROUND = "#141413"
 _ERROR = "#E06C75"
+
+# Safety bounds: refuse to decode absurdly large images on the UI/worker thread.
+DEFAULT_MAX_INPUT_PIXELS = 40_000_000
+DEFAULT_MAX_INPUT_BYTES = 64 * 1024 * 1024
+MAX_DISPLAY_WIDTH = 240
+MAX_DISPLAY_MAX_HEIGHT = 120
+
+
+def _max_input_pixels() -> int:
+    raw = os.environ.get("BIOA_IMAGE_MAX_PIXELS", "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = 0
+    return value if value > 0 else DEFAULT_MAX_INPUT_PIXELS
+
+
+def _check_input_limits(opened: Any, path: Path) -> None:
+    """Raise ValueError when an image exceeds configured safety limits."""
+    width, height = getattr(opened, "size", (0, 0))
+    if width <= 0 or height <= 0:
+        raise ValueError("图片尺寸无效")
+    limit = _max_input_pixels()
+    if width * height > limit:
+        raise ValueError(
+            f"图片过大（{width}×{height}={width * height} 像素，上限 {limit}）"
+        )
+    try:
+        size_bytes = path.stat().st_size
+    except OSError:
+        size_bytes = 0
+    max_bytes = int(
+        os.environ.get("BIOA_IMAGE_MAX_BYTES", DEFAULT_MAX_INPUT_BYTES)
+        or DEFAULT_MAX_INPUT_BYTES
+    )
+    if max_bytes > 0 and size_bytes > max_bytes:
+        raise ValueError(
+            f"图片文件过大（{size_bytes / (1024 * 1024):.1f} MB，"
+            f"上限 {max_bytes / (1024 * 1024):.0f} MB）"
+        )
 
 
 def _fit_cells(
@@ -192,6 +235,7 @@ def render_image_text(
         return Text(f"图片文件不存在：{p}", style=_ERROR)
     try:
         with Image.open(p) as opened:
+            _check_input_limits(opened, p)
             opened.load()
             rgba = opened.convert("RGBA")
     except Exception as exc:
@@ -274,6 +318,7 @@ def render_ascii_image(
         return Text(f"图片文件不存在：{p}", style=_ERROR)
     try:
         with Image.open(p) as opened:
+            _check_input_limits(opened, p)
             opened.load()
             rgba = opened.convert("RGBA")
     except Exception as exc:
@@ -367,42 +412,198 @@ def image_renderable(
     )
 
 
+def _format_bytes(value: int) -> str:
+    try:
+        number = max(0, int(value))
+    except (TypeError, ValueError):
+        return "0 B"
+    if number >= 1024 * 1024:
+        return f"{number / (1024 * 1024):.1f} MB"
+    if number >= 1024:
+        return f"{number / 1024:.1f} KB"
+    return f"{number} B"
+
+
+def image_metadata(path: str | Path) -> dict[str, Any]:
+    """Return lightweight metadata for an image without keeping it decoded."""
+    p = Path(path).expanduser()
+    meta: dict[str, Any] = {
+        "path": str(p),
+        "name": p.name,
+        "pixel_width": None,
+        "pixel_height": None,
+        "format": p.suffix.lstrip(".").upper() or None,
+        "size_bytes": None,
+        "dpi": None,
+        "error": None,
+    }
+    try:
+        stat = p.stat()
+        meta["size_bytes"] = stat.st_size
+        meta["mtime_ns"] = stat.st_mtime_ns
+    except OSError as exc:
+        meta["error"] = f"图片文件不存在：{p}"
+        return meta
+    try:
+        from PIL import Image
+
+        with Image.open(p) as opened:
+            meta["pixel_width"], meta["pixel_height"] = opened.size
+            if opened.format:
+                meta["format"] = str(opened.format).upper()
+            dpi = opened.info.get("dpi")
+            if isinstance(dpi, (tuple, list)) and dpi:
+                meta["dpi"] = tuple(int(round(v)) for v in dpi[:2])
+    except Exception as exc:
+        meta["error"] = f"无法读取图片 {p.name}：{exc}"
+    return meta
+
+
+_PREVIEW_CACHE: "OrderedDict[tuple[Any, ...], tuple[Text, dict[str, Any]]]" = OrderedDict()
+_PREVIEW_CACHE_LOCK = threading.Lock()
+_PREVIEW_CACHE_MAX = 32
+
+
+def clear_preview_cache() -> None:
+    with _PREVIEW_CACHE_LOCK:
+        _PREVIEW_CACHE.clear()
+
+
+def render_cached_preview(
+    image: dict[str, Any] | str | Path,
+    *,
+    width: int,
+    max_height: int,
+    protocol: str = "halfblock",
+    ascii_mode: bool = False,
+    color_mode: str | None = None,
+) -> tuple[Text, dict[str, Any]]:
+    """Render (and cache) an inline preview.
+
+    Pure function safe to call from a worker thread.  Cache key includes the
+    file path, mtime/size, terminal display box, rendering protocol and color
+    mode so changed files or resized terminals never reuse stale output.
+    """
+    descriptor = image if isinstance(image, dict) else {"path": str(image)}
+    raw_path = str(descriptor.get("path") or "")
+    p = Path(raw_path).expanduser()
+    width = max(8, min(int(width), MAX_DISPLAY_WIDTH))
+    max_height = max(4, min(int(max_height), MAX_DISPLAY_MAX_HEIGHT))
+    if not raw_path:
+        return Text("（图片路径缺失）", style=_ERROR), {}
+    if ascii_mode:
+        resolved_mode = "ascii"
+    elif color_mode:
+        resolved_mode = str(color_mode).strip().lower()
+    else:
+        resolved_mode = detect_image_color_mode()
+    try:
+        st = p.stat()
+        stat_key: tuple[Any, ...] = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        stat_key = (None, None)
+    key = (str(p), stat_key, width, max_height, protocol, ascii_mode, resolved_mode)
+    with _PREVIEW_CACHE_LOCK:
+        cached = _PREVIEW_CACHE.get(key)
+        if cached is not None:
+            _PREVIEW_CACHE.move_to_end(key)
+            return cached
+    meta = image_metadata(p)
+    if not p.is_file():
+        renderable = Text(f"图片文件不存在：{p}", style=_ERROR)
+    else:
+        try:
+            if ascii_mode:
+                renderable = render_ascii_image(
+                    p, width=width, max_height=max_height
+                )
+            else:
+                renderable = render_terminal_image(
+                    p,
+                    width=width,
+                    max_height=max_height,
+                    color_mode=resolved_mode,
+                )
+        except Exception as exc:
+            renderable = Text(f"无法渲染图片：{exc}", style=_ERROR)
+            meta = dict(meta)
+            meta["error"] = str(exc)
+    if p.is_file() and stat_key[0] is not None:
+        with _PREVIEW_CACHE_LOCK:
+            _PREVIEW_CACHE[key] = (renderable, meta)
+            _PREVIEW_CACHE.move_to_end(key)
+            while len(_PREVIEW_CACHE) > _PREVIEW_CACHE_MAX:
+                _PREVIEW_CACHE.popitem(last=False)
+    return renderable, meta
+
+
 # ---------------------------------------------------------------------------
 # Full-screen image viewer (Kitty / iTerm2 / Sixel / high-res half-block)
 # ---------------------------------------------------------------------------
 
-def detect_image_protocol(env: dict[str, str] | None = None) -> str:
-    """Pick the best inline graphics protocol for the current terminal."""
-    environ = os.environ if env is None else env
-    override = (
+_PROTOCOL_ALIASES = {
+    "kitty": "kitty",
+    "iterm": "iterm2",
+    "iterm2": "iterm2",
+    "sixel": "sixel",
+    "halfblock": "halfblock",
+    "half-block": "halfblock",
+    "blocks": "halfblock",
+    "text": "halfblock",
+    "none": "halfblock",
+}
+_INVALID_OVERRIDE_WARNED: set[str] = set()
+_OVERRIDE_WARN_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class TerminalCapabilities:
+    terminal_program: str | None
+    is_ssh: bool
+    is_tmux: bool
+    supports_kitty: bool
+    supports_sixel: bool
+    supports_iterm2: bool
+    selected_image_protocol: str
+    detection_source: str  # override / probe / heuristic / fallback
+    note: str | None = None
+
+
+def _normalize_protocol(value: str) -> str | None:
+    return _PROTOCOL_ALIASES.get((value or "").strip().lower())
+
+
+def _explicit_protocol_override(environ: dict[str, str]) -> tuple[str | None, str]:
+    """Return (protocol, mode) for BIOA_IMAGE_PROTOCOL override.
+
+    ``mode`` is ``"none"`` (not set), ``"override"`` (valid explicit protocol),
+    ``"auto"`` (explicit auto detection) or ``"invalid"``.
+    """
+    raw = (
         environ.get("BIOA_IMAGE_PROTOCOL")
         or environ.get("BIOA_TERMINAL_IMAGE_PROTOCOL")
         or ""
     ).strip().lower()
-    aliases = {
-        "kitty": "kitty",
-        "iterm": "iterm2",
-        "iterm2": "iterm2",
-        "sixel": "sixel",
-        "halfblock": "halfblock",
-        "half-block": "halfblock",
-        "blocks": "halfblock",
-        "text": "halfblock",
-        "none": "halfblock",
-    }
-    if override in aliases:
-        return aliases[override]
-    detected = (
-        environ.get("BIOA_DETECTED_IMAGE_PROTOCOL", "").strip().lower()
-    )
-    if detected in aliases:
-        return aliases[detected]
-    # Inside tmux/screen the outer terminal's env markers are forwarded but
-    # raw graphics escapes are usually swallowed unless passthrough is enabled.
-    # Fail safe to the always-visible inline half-block viewer unless the user
-    # explicitly forces a protocol (which is then wrapped for tmux passthrough).
-    if environ.get("TMUX") or environ.get("STY"):
-        return "halfblock"
+    if not raw:
+        return None, "none"
+    if raw == "auto":
+        return None, "auto"
+    normalized = _normalize_protocol(raw)
+    if normalized:
+        return normalized, "override"
+    with _OVERRIDE_WARN_LOCK:
+        should_warn = raw not in _INVALID_OVERRIDE_WARNED
+        _INVALID_OVERRIDE_WARNED.add(raw)
+    if should_warn:
+        logger.warning(
+            "Ignoring invalid BIOA_IMAGE_PROTOCOL=%r; expected "
+            "auto|kitty|iterm2|sixel|halfblock. Falling back to halfblock.",
+            raw,
+        )
+    return None, "invalid"
+
+
+def _heuristic_protocol(environ: dict[str, str]) -> tuple[str, str | None]:
     term = environ.get("TERM", "").lower()
     term_program = environ.get("TERM_PROGRAM", "").lower()
     lc_terminal = environ.get("LC_TERMINAL", "").lower()
@@ -412,21 +613,96 @@ def detect_image_protocol(env: dict[str, str] | None = None) -> str:
         or "ghostty" in term
         or term_program in ("kitty", "ghostty")
     ):
-        return "kitty"
+        return "kitty", None
     if (
         term_program in ("iterm.app", "wezterm", "warpterminal")
         or lc_terminal in ("iterm2", "wezterm")
         or environ.get("ITERM_SESSION_ID")
         or environ.get("WEZTERM_EXECUTABLE")
     ):
-        return "iterm2"
+        return "iterm2", None
     if (
         "sixel" in term
         or term_program in ("mlterm",)
         or any(marker in term for marker in ("foot", "contour", "mlterm"))
     ):
-        return "sixel"
-    return "halfblock"
+        return "sixel", None
+    return "halfblock", None
+
+
+def detect_terminal_capabilities(
+    env: dict[str, str] | None = None,
+) -> TerminalCapabilities:
+    """Detect terminal capabilities with explicit precedence rules.
+
+    Order: explicit override > tmux conservative fallback > probe result
+    (``BIOA_DETECTED_IMAGE_PROTOCOL``) > local env heuristic (never trusted
+    over SSH) > ``halfblock``.  Invalid overrides warn once and fall back to
+    the always-visible half-block path.
+    """
+    environ = os.environ if env is None else env
+    is_ssh = bool(
+        environ.get("SSH_CONNECTION")
+        or environ.get("SSH_CLIENT")
+        or environ.get("SSH_TTY")
+    )
+    is_tmux = bool(environ.get("TMUX") or environ.get("STY"))
+    term_program = (
+        environ.get("TERM_PROGRAM")
+        or ("kitty" if environ.get("KITTY_WINDOW_ID") else None)
+        or ("wezterm" if environ.get("WEZTERM_EXECUTABLE") else None)
+        or ("iterm2" if environ.get("ITERM_SESSION_ID") else None)
+        or ("windows-terminal" if environ.get("WT_SESSION") else None)
+    )
+    override, mode = _explicit_protocol_override(environ)
+    if mode == "override" and override:
+        selected, source, note = override, "override", "explicit BIOA_IMAGE_PROTOCOL"
+    elif mode == "invalid":
+        selected, source, note = (
+            "halfblock",
+            "fallback",
+            "invalid BIOA_IMAGE_PROTOCOL ignored (defaulting to halfblock)",
+        )
+    elif is_tmux:
+        selected, source, note = (
+            "halfblock",
+            "fallback",
+            "tmux/screen defaults to halfblock unless BIOA_IMAGE_PROTOCOL is set",
+        )
+    else:
+        detected = _normalize_protocol(
+            environ.get("BIOA_DETECTED_IMAGE_PROTOCOL", "")
+        )
+        if detected:
+            selected, source, note = detected, "probe", "terminal probe response"
+        else:
+            heuristic, _ = _heuristic_protocol(environ)
+            if is_ssh:
+                selected, source, note = (
+                    "halfblock",
+                    "fallback",
+                    "SSH heuristic is unverified; set BIOA_IMAGE_PROTOCOL or rely on probe",
+                )
+            elif heuristic != "halfblock":
+                selected, source, note = heuristic, "heuristic", "environment markers"
+            else:
+                selected, source, note = "halfblock", "fallback", None
+    return TerminalCapabilities(
+        terminal_program=term_program,
+        is_ssh=is_ssh,
+        is_tmux=is_tmux,
+        supports_kitty=selected == "kitty",
+        supports_sixel=selected == "sixel",
+        supports_iterm2=selected == "iterm2",
+        selected_image_protocol=selected,
+        detection_source=source,
+        note=note,
+    )
+
+
+def detect_image_protocol(env: dict[str, str] | None = None) -> str:
+    """Pick the best inline graphics protocol for the current terminal."""
+    return detect_terminal_capabilities(env).selected_image_protocol
 
 
 def _tmux_enabled() -> bool:
@@ -468,14 +744,65 @@ def _termios_inputs() -> tuple[int, int, Any, Any] | None:
 
 
 _PROBE_DONE = False
+_PROBE_PENDING_INPUT = ""
+_PROBE_PENDING_LOCK = threading.Lock()
+_KITTY_RESPONSE_RE = re.compile(r"\x1b_G[^\x1b\x07]*(?:\x1b\\|\x07)")
+_DA1_RESPONSE_RE = re.compile(r"\x1b\[\?([0-9;]*)c")
+_PROBE_QUERY = b"\x1b[c\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"
+
+
+def take_probe_pending_input() -> str:
+    """Return (and clear) user keystrokes captured while probing the terminal."""
+    global _PROBE_PENDING_INPUT
+    with _PROBE_PENDING_LOCK:
+        value = _PROBE_PENDING_INPUT
+        _PROBE_PENDING_INPUT = ""
+    return value
+
+
+def _clear_probe_pending_input() -> None:
+    global _PROBE_PENDING_INPUT
+    with _PROBE_PENDING_LOCK:
+        _PROBE_PENDING_INPUT = ""
+
+
+def _split_probe_output(text: str) -> tuple[str | None, str]:
+    """Separate terminal query responses from user-typed leftover input."""
+    kitty_ok = bool(re.search(r"\x1b_G[^;\x1b]*;[^;\x1b]*OK", text))
+    da1 = _DA1_RESPONSE_RE.search(text)
+    protocol: str | None = None
+    if kitty_ok:
+        protocol = "kitty"
+    elif da1 and "4" in da1.group(1).split(";"):
+        protocol = "sixel"
+    leftover = _KITTY_RESPONSE_RE.sub("", text)
+    leftover = _DA1_RESPONSE_RE.sub("", leftover)
+    # Drop other terminal escape sequences (arrow keys, OSC, etc.) so only
+    # ordinary typed characters are replayed to the composer.
+    leftover = re.sub(r"\x1b\[[0-9;?]*[A-Za-z~]", "", leftover)
+    leftover = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", leftover)
+    leftover = re.sub(r"\x1b[OPQRS]", "", leftover)
+    leftover = leftover.replace("\x1b", "")
+    return protocol, leftover
 
 
 def probe_image_protocol(timeout: float = 0.35) -> str | None:
-    """Ask the terminal for DA1 / Kitty-graphics support before starting TUI."""
-    global _PROBE_DONE
-    if os.environ.get("BIOA_IMAGE_PROTOCOL") or os.environ.get(
-        "BIOA_TERMINAL_IMAGE_PROTOCOL"
-    ):
+    """Ask the terminal for DA1 / Kitty-graphics support before starting TUI.
+
+    Safety guarantees:
+    - skipped inside tmux/screen (conservative halfblock default);
+    - skipped when input is already pending, so typed-ahead keys are not
+      consumed;
+    - any keystrokes typed while waiting are returned later via
+      :func:`take_probe_pending_input` instead of being swallowed;
+    - original termios attributes are always restored.
+    """
+    global _PROBE_DONE, _PROBE_PENDING_INPUT
+    _override, mode = _explicit_protocol_override(os.environ)
+    if mode == "override":
+        return None
+    if os.environ.get("TMUX") or os.environ.get("STY"):
+        _PROBE_DONE = True
         return None
     _PROBE_DONE = True
     try:
@@ -483,15 +810,17 @@ def probe_image_protocol(timeout: float = 0.35) -> str | None:
         if fds is None:
             return None
         fd_in, fd_out, _in_stream, _out_stream = fds
+        try:
+            if select.select([fd_in], [], [], 0)[0]:
+                # User already typed something; do not consume it.
+                return None
+        except Exception:
+            return None
         old = termios.tcgetattr(fd_in)
         tty.setcbreak(fd_in)
         data = b""
         try:
-            # DA1 (sixel terminals report parameter 4) + Kitty graphics query.
-            os.write(
-                fd_out,
-                b"\x1b[c\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
-            )
+            os.write(fd_out, _PROBE_QUERY)
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 remaining = max(0.0, deadline - time.monotonic())
@@ -506,36 +835,36 @@ def probe_image_protocol(timeout: float = 0.35) -> str | None:
                     break
                 data += chunk
                 text = data.decode("utf-8", "replace")
-                if re.search(r"\x1b_G[^;\x1b]*;[^;\x1b]*OK", text) and re.search(
-                    r"\x1b\[\?[0-9;]*c", text
-                ):
+                if re.search(
+                    r"\x1b_G[^;\x1b]*;[^;\x1b]*OK", text
+                ) and _DA1_RESPONSE_RE.search(text):
                     break
         finally:
             termios.tcsetattr(fd_in, termios.TCSADRAIN, old)
         text = data.decode("utf-8", "replace")
-        if re.search(r"\x1b_G[^;\x1b]*;[^;\x1b]*OK", text):
-            return "kitty"
-        da1 = re.search(r"\x1b\[\?([0-9;]*)c", text)
-        if da1 and "4" in da1.group(1).split(";"):
-            return "sixel"
+        protocol, leftover = _split_probe_output(text)
+        if leftover:
+            with _PROBE_PENDING_LOCK:
+                _PROBE_PENDING_INPUT += leftover
+        return protocol
     except Exception:
         return None
-    return None
 
 
 def ensure_image_protocol_probed() -> str | None:
     """Probe once on demand (e.g. classic mode or when launch probe failed)."""
     global _PROBE_DONE
-    if (
-        os.environ.get("BIOA_IMAGE_PROTOCOL")
-        or os.environ.get("BIOA_TERMINAL_IMAGE_PROTOCOL")
-        or os.environ.get("BIOA_DETECTED_IMAGE_PROTOCOL")
-    ):
-        return os.environ.get("BIOA_DETECTED_IMAGE_PROTOCOL") or None
+    _override, mode = _explicit_protocol_override(os.environ)
+    if mode == "override":
+        return None
+    detected_env = _normalize_protocol(
+        os.environ.get("BIOA_DETECTED_IMAGE_PROTOCOL", "")
+    )
+    if detected_env:
+        return detected_env
     if _PROBE_DONE:
         return None
     detected = probe_image_protocol()
-    _PROBE_DONE = True
     if detected:
         os.environ["BIOA_DETECTED_IMAGE_PROTOCOL"] = detected
     return detected
@@ -545,6 +874,7 @@ def _load_rgb(path: Path):
     from PIL import Image
 
     with Image.open(path) as opened:
+        _check_input_limits(opened, path)
         opened.load()
         rgba = opened.convert("RGBA")
         bg = Image.new("RGBA", rgba.size, (20, 20, 19, 255))
@@ -572,6 +902,7 @@ def _encode_png_bytes(path: Path) -> bytes:
         except OSError:
             pass
     with Image.open(path) as opened:
+        _check_input_limits(opened, path)
         opened.load()
         rgb = opened.convert("RGBA")
         buf = io.BytesIO()
@@ -807,6 +1138,7 @@ def _run_image_viewer(
         from PIL import Image
 
         with Image.open(path) as opened:
+            _check_input_limits(opened, path)
             img_w, img_h = opened.size
     except Exception:
         return None

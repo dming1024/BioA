@@ -248,12 +248,15 @@ def test_terminal_image_widget_shows_preview_even_in_native_protocol(
     monkeypatch.setenv("BIOA_IMAGE_PROTOCOL", "kitty")
     image = _make_png(tmp_path / "fig.png")
     widget = TerminalImage({"path": str(image), "name": "fig.png"})
-    plain = widget.content.plain
+    # Construction is a cheap placeholder; Pillow decoding happens in a
+    # worker thread once the widget is mounted.
+    assert "正在渲染" in widget.content.plain
     # Native graphics protocols are an enhancement; the half-block preview
     # stays visible inline so the figure never disappears.
-    assert "kitty" in plain
-    assert "▀" in plain
-    assert "半块" in plain
+    preview = widget._preview_text(40, 10)
+    assert "kitty" in preview.plain
+    assert "▀" in preview.plain
+    assert "半块" in preview.plain
     widget._fallback_blocks = True
     preview = widget._preview_text(40, 10)
     assert "▀" in preview.plain

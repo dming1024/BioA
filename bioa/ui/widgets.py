@@ -17,7 +17,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widget import Widget
-from textual.widgets import Button, Markdown, OptionList, Static, TextArea
+from textual.widgets import Button, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from bioa.services import shorten_path
@@ -26,29 +26,9 @@ from bioa.ui import render as R
 from bioa.ui.markdown_stream import markdown_to_plain, render_streaming_markdown
 from bioa.ui.terminal_image import (
     detect_image_protocol,
-    render_ascii_image,
-    render_image_text,
-    render_terminal_image,
+    render_cached_preview,
+    _format_bytes,
 )
-
-
-def _markdown_parser():
-    """MarkdownIt configured to preserve single newlines (Claude-style output)."""
-    from markdown_it import MarkdownIt
-
-    md = MarkdownIt("gfm-like", {"breaks": True})
-
-    def _softbreaks_to_hardbreaks(state: Any) -> None:
-        for token in state.tokens:
-            children = getattr(token, "children", None)
-            if token.type != "inline" or not children:
-                continue
-            for child in children:
-                if child.type == "softbreak":
-                    child.type = "hardbreak"
-
-    md.core.ruler.after("inline", "bioa_line_breaks", _softbreaks_to_hardbreaks)
-    return md
 
 
 def renderable_to_text(renderable: RenderableType, *, width: int = 120) -> str:
@@ -197,26 +177,26 @@ class UserMessage(CopyableStatic):
 class TerminalImage(Static):
     """Represent an analysis image in the TUI transcript.
 
-    In terminals with a native graphics protocol (Kitty / iTerm2 / Sixel) the
-    transcript starts as a compact card; the original image is shown
-    full-screen.  If that external viewer fails, ``enable_halfblock_fallback``
-    turns the card into a visible truecolor half-block preview (and the
-    Textual modal viewer is always available via click or ``/view``).
-    Terminals without a graphics protocol always render the half-block
-    preview inline, with an optional full-screen modal viewer inside Textual
-    (no terminal takeover, works in every terminal that can run the TUI).
+    The inline half-block preview is always rendered so figures stay visible in
+    every terminal (including terminals that advertise a graphics protocol but
+    ignore it over SSH/tmux).  Decoding/resizing runs in a Textual worker
+    thread with a bounded cache, so mounting a transcript never blocks the UI
+    thread on Pillow.  Native protocols (Kitty / iTerm2 / Sixel) are available
+    full-screen via click or ``/view``.
     """
 
     def __init__(self, image: dict[str, Any], **kwargs: Any) -> None:
         self._image = image
         self._rendered_box: tuple[int, int] | None = None
+        self._pending_box: tuple[int, int] | None = None
+        self._render_token = 0
+        self._meta: dict[str, Any] = {}
+        self._fallback_reason: str | None = None
         kwargs.setdefault("classes", "terminal-image")
         self._native_protocol = detect_image_protocol()
         self._fallback_blocks = False
-        # Always render the inline half-block preview so the figure stays
-        # visible even when a terminal advertises a native protocol that is
-        # actually unavailable through SSH/tmux or simply ignores it.
-        super().__init__(self._preview_text(60, 24), **kwargs)
+        # Cheap placeholder only: never decode the image on the UI thread.
+        super().__init__(self._placeholder_text(), **kwargs)
 
     # --------------------------------------------------------------- content
     def _display_name(self) -> str:
@@ -226,51 +206,85 @@ class TerminalImage(Static):
             or "image"
         )
 
-    def _card_text(self) -> Text:
-        card = Text()
-        card.append("🖼 ", style=R.ACCENT)
-        card.append(self._display_name(), style=f"bold {R.TEXT}")
-        card.append(
-            f"  ·  {self._native_protocol} 原图模式（未转换）"
-            " · 点击或 /view 再次打开全屏原图",
-            style=R.MUTED,
-        )
-        path = str(self._image.get("path") or "")
-        if path:
-            card.append(f"\n{path}", style=R.SUBTLE)
-        return card
+    def _placeholder_text(self) -> Text:
+        placeholder = Text(no_wrap=True, overflow="ellipsis")
+        placeholder.append("🖼 ", style=R.ACCENT)
+        placeholder.append(self._display_name(), style=f"bold {R.TEXT}")
+        placeholder.append("  ·  正在渲染半块预览…", style=R.MUTED)
+        return placeholder
 
-    def _caption_text(self) -> Text:
-        caption = Text(no_wrap=True, overflow="ellipsis")
-        caption.append("🖼 ", style=R.ACCENT)
-        caption.append(self._display_name(), style=f"bold {R.TEXT}")
+    def _caption_text(
+        self, meta: dict[str, Any] | None = None, *, width: int = 60
+    ) -> Text:
+        info = meta if isinstance(meta, dict) else {}
+        line1 = Text(no_wrap=True, overflow="ellipsis")
+        line1.append("🖼 ", style=R.ACCENT)
+        line1.append(self._display_name(), style=f"bold {R.TEXT}")
         native = self._native_protocol in ("kitty", "iterm2", "sixel")
         if native:
-            caption.append(
-                f"  ·  半块缩略预览（{self._native_protocol} 原图全屏）"
-                " · 点击或 /view 打开",
+            line1.append(
+                f"  ·  半块缩略预览（{self._native_protocol} 原图全屏）",
                 style=R.MUTED,
             )
         else:
-            caption.append(
-                "  ·  半块预览 · 点击或 /view 全屏查看",
-                style=R.MUTED,
+            line1.append("  ·  半块预览 · 点击或 /view 全屏", style=R.MUTED)
+
+        line2 = Text(no_wrap=True, overflow="ellipsis")
+        if info.get("pixel_width") and info.get("pixel_height"):
+            fmt = str(info.get("format") or "IMG").upper()
+            size_bytes = info.get("size_bytes")
+            size_text = (
+                f" · {_format_bytes(size_bytes)}" if size_bytes is not None else ""
             )
-        return caption
+            line2.append(
+                f"{fmt} {info['pixel_width']}×{info['pixel_height']}{size_text}",
+                style=R.SUBTLE,
+            )
+        if self._fallback_reason:
+            line2.append(f" · {self._fallback_reason}", style=R.WARNING)
+        elif info.get("error"):
+            line2.append(f" · {info['error']}", style=R.WARNING)
+        line2.append(" · 点击或 /view 全屏", style=R.MUTED)
+        max_width = max(8, int(width))
+        for line in (line1, line2):
+            try:
+                line.truncate(max_width, overflow="ellipsis")
+            except Exception:
+                pass
+        line1.append("\n")
+        line1.append_text(line2)
+        return line1
+
+    def _compose_preview(
+        self,
+        renderable: Text,
+        meta: dict[str, Any] | None,
+        width: int,
+    ) -> Text:
+        try:
+            content = renderable.copy()
+        except Exception:
+            content = Text(renderable.plain, style=R.TEXT)
+        content.append("\n")
+        content.append_text(self._caption_text(meta, width=width))
+        return content
 
     def _preview_text(self, width: int, max_height: int) -> Text:
-        blocks = R.image_renderable(
-            self._image, width=max(8, width), max_height=max(4, max_height)
+        """Synchronous preview helper (used by fallback/tests)."""
+        renderable, meta = render_cached_preview(
+            self._image,
+            width=max(8, width),
+            max_height=max(4, max_height),
+            protocol=self._native_protocol,
         )
-        content = blocks
-        content.append("\n")
-        content.append_text(self._caption_text())
-        return content
+        return self._compose_preview(renderable, meta, max(8, width))
 
     def enable_halfblock_fallback(self, *, note: str | None = None) -> None:
         """Show an inline half-block preview after native display failed."""
         self._fallback_blocks = True
+        self._fallback_reason = note or "原生显示不可用，已切换半块预览"
         self._rendered_box = None
+        self._pending_box = None
         self.call_after_refresh(self._fit_render)
 
     def on_mount(self) -> None:
@@ -321,9 +335,9 @@ class TerminalImage(Static):
             # Keep the caption line on a single row inside the transcript.
             width = min(width, max(8, conv_width - 8))
         if conv_height > 0:
-            # Reserve room for conversation padding, message header, caption
-            # and the meta line so the preview never clips off-screen.
-            height = min(base_height, max(4, conv_height - 5))
+            # Reserve room for conversation padding, message header, two-line
+            # caption and the meta line so the preview never clips off-screen.
+            height = min(base_height, max(4, conv_height - 6))
         else:
             height = base_height
         return width, height
@@ -335,14 +349,60 @@ class TerminalImage(Static):
             return
         width, max_height = self._available_box()
         box = (width, max_height)
-        if box == self._rendered_box:
+        if box == self._pending_box or box == self._rendered_box:
+            return
+        self._pending_box = box
+        self._render_token += 1
+        token = self._render_token
+        protocol = self._native_protocol
+        image = self._image
+
+        def _worker() -> None:
+            renderable, meta = render_cached_preview(
+                image,
+                width=box[0],
+                max_height=box[1],
+                protocol=protocol,
+            )
+            try:
+                self.app.call_from_thread(
+                    self._apply_preview, box, token, renderable, meta
+                )
+            except Exception:
+                pass
+
+        try:
+            self.run_worker(
+                _worker,
+                thread=True,
+                exclusive=True,
+                group="image-preview",
+                exit_on_error=False,
+            )
+        except Exception:
+            self.call_after_refresh(self._fit_render)
+
+    def _apply_preview(
+        self,
+        box: tuple[int, int],
+        token: int,
+        renderable: Text,
+        meta: dict[str, Any],
+    ) -> None:
+        if not getattr(self, "is_mounted", False):
+            return
+        if token != self._render_token:
             return
         self._rendered_box = box
+        self._pending_box = None
+        self._meta = meta if isinstance(meta, dict) else {}
         try:
-            renderable = self._preview_text(width, max_height)
+            content = self._compose_preview(
+                renderable, self._meta, box[0]
+            )
+            self.update(content, layout=True)
         except Exception:
-            return
-        self.update(renderable, layout=True)
+            pass
 
 
 class ImageViewerScreen(ModalScreen[None]):
@@ -425,9 +485,12 @@ class ImageViewerScreen(ModalScreen[None]):
             return
         path = self._path()
         if not path or not Path(path).expanduser().is_file():
-            self.query_one("#image-viewer-body", Static).update(
-                Text(f"图片文件不存在：{path}", style=R.ERROR)
-            )
+            try:
+                self.query_one("#image-viewer-body", Static).update(
+                    Text(f"图片文件不存在：{path}", style=R.ERROR)
+                )
+            except Exception:
+                pass
             return
         width = max(16, int(self.size.width or 80) - 4)
         height = max(6, int(self.size.height or 24) - 4)
@@ -435,17 +498,50 @@ class ImageViewerScreen(ModalScreen[None]):
         if key == self._rendered_for:
             return
         self._rendered_for = key
+        self._render_token = getattr(self, "_render_token", 0) + 1
+        token = self._render_token
+        ascii_mode = self._ascii
         try:
-            if self._ascii:
-                renderable = render_ascii_image(
-                    path, width=width, max_height=height
+            self.query_one("#image-viewer-body", Static).update(
+                Text("正在渲染图片…", style=R.MUTED)
+            )
+        except Exception:
+            pass
+
+        def _worker() -> None:
+            try:
+                renderable, _meta = render_cached_preview(
+                    path,
+                    width=width,
+                    max_height=height,
+                    protocol="halfblock",
+                    ascii_mode=ascii_mode,
                 )
-            else:
-                renderable = render_terminal_image(
-                    path, width=width, max_height=height
+            except Exception as exc:
+                renderable = Text(f"无法渲染图片：{exc}", style=R.ERROR)
+            try:
+                self.app.call_from_thread(
+                    self._apply_image_render, token, renderable
                 )
-        except Exception as exc:
-            renderable = Text(f"无法渲染图片：{exc}", style=R.ERROR)
+            except Exception:
+                pass
+
+        try:
+            self.run_worker(
+                _worker,
+                thread=True,
+                exclusive=True,
+                group="image-viewer",
+                exit_on_error=False,
+            )
+        except Exception:
+            pass
+
+    def _apply_image_render(self, token: int, renderable: RenderableType) -> None:
+        if not getattr(self, "is_mounted", False):
+            return
+        if token != getattr(self, "_render_token", 0):
+            return
         try:
             self.query_one("#image-viewer-body", Static).update(renderable)
         except Exception:
@@ -457,12 +553,20 @@ class ImageViewerScreen(ModalScreen[None]):
         self._refresh_texts()
         self._render_image()
 
+    def _restore_focus(self) -> None:
+        try:
+            self.app.call_after_refresh(self.app.composer.focus)
+        except Exception:
+            pass
+
     def action_close(self) -> None:
         self.dismiss(None)
+        self._restore_focus()
 
     def on_click(self, event: events.Click) -> None:
         event.stop()
         self.dismiss(None)
+        self._restore_focus()
 
 
 class AssistantMessage(Vertical):
@@ -490,19 +594,46 @@ class AssistantMessage(Vertical):
         self._artifacts = artifacts or []
         self._image = image if isinstance(image, dict) and image.get("path") else None
 
+    @classmethod
+    def _header_text(cls, kind: str) -> Text:
+        label, color = cls._LABELS.get(kind, cls._LABELS["text"])
+        return Text(f"⏺ {label}", style=f"bold {color}")
+
+    @classmethod
+    def _combined_text(
+        cls,
+        content: str,
+        *,
+        kind: str,
+        streaming: bool,
+        cursor: str = "",
+    ) -> Text:
+        out = Text(style=R.TEXT)
+        label, color = cls._LABELS.get(kind, cls._LABELS["text"])
+        out.append(f"⏺ {label}", style=f"bold {color}")
+        out.append("\n")
+        if kind == "error" and content:
+            out.append(content, style=R.ERROR)
+        elif content or streaming:
+            rendered = render_streaming_markdown(
+                content, streaming=streaming, cursor=cursor
+            )
+            out.append_text(rendered)
+        return out
+
     def compose(self) -> ComposeResult:
-        label, color = self._LABELS.get(self._kind, self._LABELS["text"])
-        header = Text(f"⏺ {label}", style=f"bold {color}")
-        yield CopyableStatic(header, classes="msg-label")
         if self._content.strip():
-            if self._kind == "error":
-                yield CopyableStatic(Text(self._content, style=R.ERROR), classes="msg-error")
-            else:
-                yield Markdown(
-                    self._content,
-                    classes="msg-markdown",
-                    parser_factory=_markdown_parser,
-                )
+            classes = "msg-error" if self._kind == "error" else "msg-markdown"
+            yield CopyableStatic(
+                self._combined_text(
+                    self._content, kind=self._kind, streaming=False
+                ),
+                classes=classes,
+            )
+        else:
+            # Keep the label visible for content-less messages (e.g. image-only
+            # results) without adding another widget to normal text messages.
+            yield CopyableStatic(self._header_text(self._kind), classes="msg-label")
         if self._image is not None:
             yield TerminalImage(self._image)
         if self._artifacts:
@@ -538,6 +669,13 @@ class StreamingMessage(AssistantMessage):
     updates the label and appends artifacts/metadata when the turn ends.
     """
 
+    # Re-layout cadence during streaming.  Updating text at ~16 FPS is cheap,
+    # but a height-changing layout pass reflows the whole transcript; throttle
+    # those reflows so large transcripts stay responsive while tokens arrive.
+    LAYOUT_INTERVAL_S = 0.12
+    LAYOUT_INTERVAL_LARGE_S = 0.25
+    LARGE_TRANSCRIPT_CHILDREN = 120
+
     def __init__(self, **kwargs: Any) -> None:
         kwargs.setdefault("classes", "assistant-stream")
         super().__init__("", kind="text", **kwargs)
@@ -546,25 +684,32 @@ class StreamingMessage(AssistantMessage):
         self._last_rendered: str | None = None
         self._last_rendered_streaming: bool | None = None
         self._last_line_count = 0
+        self._last_layout_at = 0.0
+        self._pending_layout: tuple[Text, str, str] | None = None
 
     def compose(self) -> ComposeResult:
-        label, color = self._LABELS.get(self._kind, self._LABELS["text"])
         yield CopyableStatic(
-            Text(f"⏺ {label}", style=f"bold {color}"), classes="msg-label"
-        )
-        yield CopyableStatic(
-            render_streaming_markdown(
+            self._combined_text(
                 self._stream_text,
+                kind=self._kind,
                 streaming=not self._finalized,
                 cursor="" if self._finalized else "▍",
-            )
-            if self._stream_text
-            else Text(""),
+            ),
             classes="msg-markdown streaming-body",
         )
 
     def on_mount(self) -> None:
         self.set_text(self._stream_text)
+
+    def _layout_interval(self) -> float:
+        try:
+            parent = self.parent
+            count = len(parent.children) if parent is not None else 0
+        except Exception:
+            count = 0
+        if count >= self.LARGE_TRANSCRIPT_CHILDREN:
+            return self.LAYOUT_INTERVAL_LARGE_S
+        return self.LAYOUT_INTERVAL_S
 
     def _paint(
         self,
@@ -585,15 +730,50 @@ class StreamingMessage(AssistantMessage):
             return
         try:
             body = self.query_one(".streaming-body", CopyableStatic)
-            renderable = render_streaming_markdown(
-                text, streaming=streaming, cursor=cursor
+            renderable = self._combined_text(
+                text, kind=self._kind, streaming=streaming, cursor=cursor
             )
             lines = renderable.plain.count("\n") + 1 if renderable.plain else 0
-            layout = lines != self._last_line_count
+            lines_changed = lines != self._last_line_count
             self._last_line_count = lines
-            # Avoid a full layout/reflow pass on every token tick when the
-            # number of visible lines did not change.
-            body.update(renderable, layout=layout)
+            now = time.monotonic()
+            if not streaming:
+                layout = True
+            elif lines_changed:
+                interval = self._layout_interval()
+                layout = (
+                    self._last_layout_at <= 0.0
+                    or now - self._last_layout_at >= interval
+                )
+            else:
+                layout = False
+            if layout:
+                self._last_layout_at = now
+                self._pending_layout = None
+                body.update(renderable, layout=True)
+            else:
+                # Text updates immediately without a screen-wide reflow; a
+                # pending layout pass expands the bubble when lines grow.
+                self._pending_layout = (
+                    (renderable, text, cursor) if lines_changed else None
+                )
+                body.update(renderable, layout=False)
+        except Exception:
+            pass
+
+    def flush_pending_layout(self) -> None:
+        """Apply a deferred height/layout pass once the throttle window passes."""
+        if self._pending_layout is None or not getattr(self, "is_mounted", False):
+            return
+        now = time.monotonic()
+        if now - self._last_layout_at < self._layout_interval():
+            return
+        renderable, text, cursor = self._pending_layout
+        self._pending_layout = None
+        self._last_layout_at = now
+        try:
+            body = self.query_one(".streaming-body", CopyableStatic)
+            body.update(renderable, layout=True)
         except Exception:
             pass
 
@@ -622,16 +802,12 @@ class StreamingMessage(AssistantMessage):
         self._finalized = True
         self._content = self._stream_text
         self._kind = kind
-        label, color = self._LABELS.get(self._kind, self._LABELS["text"])
-        try:
-            header = self.query_one(".msg-label", CopyableStatic)
-            header.update(Text(f"⏺ {label}", style=f"bold {color}"))
-        except Exception:
-            pass
         try:
             body = self.query_one(".streaming-body", CopyableStatic)
             self._last_rendered = None
             self._last_rendered_streaming = None
+            self._pending_layout = None
+            self._last_layout_at = 0.0
             self._paint(self._stream_text, streaming=True, cursor="")
             body.remove_class("streaming-body")
             body.add_class("stream-body")
@@ -654,21 +830,22 @@ class StreamingMessage(AssistantMessage):
         self._artifacts = artifacts or []
         self._meta = meta
         self._image = image if isinstance(image, dict) and image.get("path") else None
-        label, color = self._LABELS.get(self._kind, self._LABELS["text"])
-        try:
-            header = self.query_one(".msg-label", CopyableStatic)
-            header.update(Text(f"⏺ {label}", style=f"bold {color}"))
-        except Exception:
-            pass
         if not final_text.strip():
             try:
-                await self.query_one(".streaming-body", CopyableStatic).remove()
+                body = self.query_one(".streaming-body", CopyableStatic)
+                self._pending_layout = None
+                body.update(self._header_text(self._kind), layout=True)
+                body.remove_class("streaming-body")
+                body.add_class("stream-body")
             except Exception:
                 pass
         else:
             # Keep plain-text line breaks and wrapping identical to streaming.
             try:
                 body = self.query_one(".streaming-body", CopyableStatic)
+                self._last_rendered = None
+                self._last_rendered_streaming = None
+                self._pending_layout = None
                 self._paint(final_text, streaming=False, cursor="")
                 body.remove_class("streaming-body")
                 body.add_class("stream-body")
@@ -1248,7 +1425,9 @@ class InputArea(Vertical):
         hint.append("/", style=f"bold {R.TEXT}")
         hint.append(" 命令  ·  ", style=R.MUTED)
         hint.append("拖选", style=f"bold {R.TEXT}")
-        hint.append(" 自动复制  ·  ", style=R.MUTED)
+        hint.append(" 自动复制 · ", style=R.MUTED)
+        hint.append("Shift+拖动", style=f"bold {R.TEXT}")
+        hint.append(" 原生选择  ·  ", style=R.MUTED)
         hint.append("Ctrl+B", style=f"bold {R.TEXT}")
         hint.append(" 侧栏", style=R.MUTED)
         self.query_one("#input-hint", Static).update(hint)
@@ -1326,7 +1505,7 @@ class Conversation(VerticalScroll):
     async def _on_mouse_down(self, event: events.MouseDown) -> None:
         # Right-click over the transcript copies an active selection; other
         # buttons keep Textual's normal selection/scroll behavior.
-        if event.button == 3:
+        if event.button == 3 and not getattr(event, "shift", False):
             copier = getattr(self.app, "_copy_screen_selection", None)
             if callable(copier):
                 try:
@@ -1469,7 +1648,7 @@ class StatusBar(Horizontal):
         if queued:
             left.append(f" +{queued} 待处理", style=f"bold {R.INFO}")
         if native_selection:
-            left.append(" · 原生选择模式(F2恢复)", style=f"bold {R.WARNING}")
+            left.append(" · 原生选择模式(/select 恢复)", style=f"bold {R.WARNING}")
         if active:
             job = active[0]
             stage = (
@@ -1480,7 +1659,7 @@ class StatusBar(Horizontal):
             left.append(" ", style="")
             left.append(f"({len(active)}) ", style=f"bold {R.INFO}")
             left.append(str(stage)[:36], style=R.SUBTLE)
-        self.query_one("#status-left", Static).update(left)
+        self.query_one("#status-left", Static).update(left, layout=False)
 
         mid = Text()
         if project:
@@ -1492,7 +1671,7 @@ class StatusBar(Horizontal):
                 )
             else:
                 mid.append(str(project.get("name", "")), style=f"bold {R.TEXT}")
-        self.query_one("#status-project", Static).update(mid)
+        self.query_one("#status-project", Static).update(mid, layout=False)
 
         right = Text()
         if scrolled_up:
@@ -1515,4 +1694,4 @@ class StatusBar(Horizontal):
                 right.append("  ", style=R.MUTED)
                 right.append(f"tok {format_token_count(total)}", style=R.MUTED)
         right.append(" ")
-        self.query_one("#status-right", Static).update(right)
+        self.query_one("#status-right", Static).update(right, layout=False)

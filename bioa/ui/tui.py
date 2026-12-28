@@ -105,6 +105,7 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/tasks", "", "列出任务记录"),
     ("/jobs", "[cancel <id>|all]", "查看或取消后台分析任务"),
     ("/view", "[路径|文件名|halfblock|ascii]", "全屏查看分析图片（原图协议优先，支持半块/ASCII 回退）"),
+    ("/terminal", "", "显示终端能力诊断（图片协议、色彩模式、剪贴板与 tmux/SSH 状态）"),
     ("/attach", "<key>=<path>", "为下一条消息附加输入文件"),
     ("/clear-attach", "", "清空待发送附件"),
     ("/confirm", "", "确认并执行待确认方案"),
@@ -153,6 +154,7 @@ _BUSY_SAFE_COMMANDS = frozenset(
         "/artifacts",
         "/tasks",
         "/view",
+        "/terminal",
         "/output",
         "/sidebar",
         "/select",
@@ -354,6 +356,7 @@ class BioAApp(App):
         self._stream_last_paint = 0.0
         self._stream_painted_text: str | None = None
         self._last_auto_selection_sig: Any | None = None
+        self._pointer_shift = False
         self._active_cancel: threading.Event | None = None
         self._cancel_requested = False
         self._shell_proc: Any | None = None
@@ -395,6 +398,27 @@ class BioAApp(App):
             logger.debug("failed to restore background job tracking", exc_info=True)
         await self._refresh_chrome(refresh_data=False)
         await self._load_transcript()
+        try:
+            from bioa.ui.terminal_image import take_probe_pending_input
+
+            pending = take_probe_pending_input()
+        except Exception:
+            pending = ""
+        if pending:
+            cleaned = "".join(
+                ch
+                for ch in pending.replace("\r", "\n")
+                if ch.isprintable() or ch in "\n\t "
+            ).strip("\n")
+            if cleaned:
+                try:
+                    self.composer.load_text(cleaned)
+                    lines = cleaned.split("\n")
+                    self.composer.move_cursor(
+                        (len(lines) - 1, len(lines[-1])), select=False
+                    )
+                except Exception:
+                    pass
         self.call_after_refresh(self.composer.focus)
 
     @property
@@ -406,6 +430,14 @@ class BioAApp(App):
             )
         except Exception:
             return []
+
+    async def on_event(self, event: events.Event) -> None:
+        # Track Shift modifier on mouse events so Shift+drag selections are
+        # left to the terminal's native selection instead of triggering BioA's
+        # internal auto-copy on release.
+        if isinstance(event, events.MouseEvent):
+            self._pointer_shift = bool(getattr(event, "shift", False))
+        await super().on_event(event)
 
     def on_resize(self, event: events.Resize) -> None:
         if not self._mounted or self._sidebar_user_toggled:
@@ -698,7 +730,7 @@ class BioAApp(App):
         except Exception:
             pass
         left = self.query_one("#status-left", Static)
-        left.update(Text(f" ● {message}", style=f"bold {style}"))
+        left.update(Text(f" ● {message}", style=f"bold {style}"), layout=False)
 
         def restore() -> None:
             try:
@@ -1112,7 +1144,7 @@ class BioAApp(App):
         self.conversation.add_widget(thinking)
         if self._progress_timer is not None:
             self._progress_timer.stop()
-        self._progress_timer = self.set_interval(0.08, self._drain_progress)
+        self._progress_timer = self.set_interval(0.06, self._drain_progress)
         try:
             turn = await asyncio.to_thread(
                 _call_send_message,
@@ -1498,6 +1530,11 @@ class BioAApp(App):
                     self._stream_last_paint = now
                 except Exception:
                     logger.debug("failed to update streaming message", exc_info=True)
+        if self._stream_widget is not None:
+            try:
+                self._stream_widget.flush_pending_layout()
+            except Exception:
+                pass
         if (
             thinking is not None
             and thinking is self._thinking
@@ -1748,14 +1785,11 @@ class BioAApp(App):
     async def _resolve_view_image(self, target: str) -> tuple[dict[str, Any] | None, str | None]:
         from bioa.execution.image_view import (
             image_descriptor,
+            is_image_path,
             resolve_project_image,
         )
 
         raw = (target or "").strip().strip('"').strip("'")
-        if raw:
-            candidate = Path(raw).expanduser()
-            if candidate.is_file():
-                return image_descriptor(candidate), None
         try:
             from bioa.db import base as db_base
             from bioa.db.models import Project
@@ -1766,10 +1800,37 @@ class BioAApp(App):
 
             def _resolve() -> tuple[Any, str | None]:
                 try:
+                    from bioa.agent.memory import list_project_artifacts
+                    from bioa.execution.paths import path_is_allowed
+
                     with db_base.SessionLocal() as db:
                         project = db.get(Project, str(self.project["id"]))
                         if project is None:
                             return None, "未找到当前项目。"
+                        if raw:
+                            candidate = Path(raw).expanduser()
+                            if candidate.is_file():
+                                resolved = candidate.resolve()
+                                if not is_image_path(resolved):
+                                    return None, f"不是图片文件：{resolved}"
+                                try:
+                                    artifacts = list_project_artifacts(db, project.id)
+                                except Exception:
+                                    artifacts = []
+                                artifact_paths = {
+                                    Path(str(getattr(a, "path", "") or ""))
+                                    .expanduser()
+                                    .resolve()
+                                    for a in artifacts
+                                    if getattr(a, "path", None)
+                                }
+                                allowed_roots = [str(root), *[str(p) for p in extra if p]]
+                                if (
+                                    path_is_allowed(resolved, allowed_roots)
+                                    or resolved in artifact_paths
+                                ):
+                                    return resolved, None
+                                return None, f"图片路径不在已授权目录内：{resolved}"
                         return resolve_project_image(
                             raw or "查看最新图片",
                             db=db,
@@ -1829,6 +1890,29 @@ class BioAApp(App):
         await self._open_image_task(
             image, force_modal=force_modal, ascii_mode=ascii_mode
         )
+
+    async def _cmd_terminal(self) -> None:
+        try:
+            from bioa.ui.clipboard import clipboard_diagnostics
+            from bioa.ui.terminal_image import (
+                detect_image_color_mode,
+                detect_terminal_capabilities,
+            )
+
+            caps = detect_terminal_capabilities()
+            panel = R.terminal_capabilities_panel(
+                caps,
+                color_mode=detect_image_color_mode(),
+                clipboard_info=clipboard_diagnostics(),
+                image_protocol_override=(
+                    os.environ.get("BIOA_IMAGE_PROTOCOL")
+                    or os.environ.get("BIOA_TERMINAL_IMAGE_PROTOCOL")
+                    or ""
+                ),
+            )
+            self._show_system(panel)
+        except Exception as exc:
+            self._show_system(Text(f"无法获取终端诊断：{exc}", style=R.WARNING))
 
     async def _apply_turn(self, turn: TurnResult) -> None:
         self.busy = False
@@ -1904,6 +1988,8 @@ class BioAApp(App):
             self._cmd_jobs(arg)
         elif cmd == "/view":
             await self._cmd_view(arg)
+        elif cmd == "/terminal":
+            await self._cmd_terminal()
         elif cmd == "/attach":
             self._cmd_attach(arg)
         elif cmd == "/clear-attach":
@@ -1974,18 +2060,28 @@ class BioAApp(App):
                     style=R.SUCCESS,
                 )
             )
-        elif outcome.terminal or outcome.internal:
+        elif outcome.terminal:
             self._show_system(
                 Text(
-                    f"已复制{label}到剪贴板（{len(text)} 字符，已发送终端 OSC 52）。"
-                    "若在其他窗口无法粘贴，按 F2 切换终端原生选择模式后用鼠标拖选复制。",
-                    style=R.SUCCESS,
+                    f"已发送{label}到终端 OSC 52（未能确认终端是否接受，{len(text)} 字符）。"
+                    "如在其他窗口无法粘贴，请用 Ctrl+Shift+C / Ctrl+Insert，或输入 /select "
+                    "切换终端原生选择后拖选复制。",
+                    style=R.WARNING,
+                )
+            )
+        elif outcome.internal:
+            self._show_system(
+                Text(
+                    f"已写入 BioA 应用内剪贴板（{len(text)} 字符），未发送系统/终端剪贴板。"
+                    "外部粘贴请用 Ctrl+Shift+C / Ctrl+Insert 或 Shift+拖动，/terminal 查看剪贴板能力。",
+                    style=R.WARNING,
                 )
             )
         else:
             self._show_system(
                 Text(
-                    "未能写入剪贴板；按 F2 切换终端原生选择模式后用鼠标拖选复制。",
+                    "未能写入剪贴板；请用 Ctrl+Shift+C / Ctrl+Insert，或输入 /select "
+                    "切换终端原生选择后拖选复制。",
                     style=R.WARNING,
                 )
             )
@@ -2675,7 +2771,7 @@ class BioAApp(App):
                 "检测到当前终端可能不支持 OSC 52（如 MobaXterm / PuTTY / Xshell 等 SSH 客户端），"
                 "刚复制的内容只在 BioA 内有效。已自动切换为终端原生选择模式："
                 "请重新用鼠标拖选文本，再用终端复制快捷键（Ctrl+Shift+C / Ctrl+Insert / 右键“复制”）"
-                "即可粘贴到其他窗口。按 F2 或输入 /select 可恢复 TUI 鼠标操作（本会话不再自动切换）。",
+                "即可粘贴到其他窗口。输入 /select 可恢复 TUI 鼠标操作（兼容 F2；本会话不再自动切换）。",
                 style=R.WARNING,
             )
         )
@@ -2696,7 +2792,7 @@ class BioAApp(App):
                 Text(
                     "已开启终端原生选择模式：用鼠标拖选文本后，"
                     "使用终端自带的复制方式（自动复制 / 右键“复制” / Ctrl+Shift+C / Ctrl+Insert / Cmd+C）"
-                    "即可复制到任何其他窗口；按 F2 或输入 /select 可恢复 TUI 鼠标操作。",
+                    "即可复制到任何其他窗口；再次输入 /select（或按 F2 兼容键）可恢复 TUI 鼠标操作。",
                     style=R.SUCCESS,
                 )
             )
@@ -2731,6 +2827,11 @@ class BioAApp(App):
     def on_text_selected(self, event: events.TextSelected) -> None:
         """Auto-copy transcript selections as soon as the mouse is released."""
         if not self._selection_copy_enabled or self._terminal_selection_mode:
+            return
+        if self._pointer_shift:
+            # Shift+drag belongs to the terminal's native selection; never
+            # overwrite the clipboard from BioA's internal selection.
+            self._last_auto_selection_sig = None
             return
         signature = self._selection_signature()
         if signature is None:
@@ -2783,14 +2884,20 @@ class BioAApp(App):
                     f"已复制选中内容（{len(text)} 字符）",
                     R.SUCCESS,
                 )
-            elif copied:
+            elif outcome.terminal:
                 self._flash_status(
-                    f"已复制选中内容（{len(text)} 字符）· 外部粘贴失败按 F2",
-                    R.SUCCESS,
+                    f"已发送选中内容到终端 OSC 52（未确认支持，{len(text)} 字符）"
+                    " · 外部粘贴失败则按 Ctrl+Shift+C 或 Shift+拖动",
+                    R.WARNING,
+                )
+            elif outcome.internal:
+                self._flash_status(
+                    f"已写入 BioA 应用内剪贴板（{len(text)} 字符），未发送系统/终端剪贴板",
+                    R.WARNING,
                 )
             else:
                 self._flash_status(
-                    "未能写入系统剪贴板；按 F2 切换终端原生选择模式",
+                    "未能写入系统剪贴板；用 /select 或 Shift+拖动使用终端原生选择",
                     R.WARNING,
                 )
         return True
@@ -2831,14 +2938,20 @@ class BioAApp(App):
                     f"已复制选中内容（{len(selected)} 字符）",
                     R.SUCCESS,
                 )
-            elif outcome.terminal or outcome.internal:
+            elif outcome.terminal:
                 self._flash_status(
-                    f"已复制选中内容（{len(selected)} 字符）· 外部粘贴失败按 F2",
-                    R.SUCCESS,
+                    f"已发送选中内容到终端 OSC 52（未确认支持，{len(selected)} 字符）"
+                    " · 外部粘贴失败则按 Ctrl+Shift+C 或 Shift+拖动",
+                    R.WARNING,
+                )
+            elif outcome.internal:
+                self._flash_status(
+                    f"已写入 BioA 应用内剪贴板（{len(selected)} 字符），未发送系统/终端剪贴板",
+                    R.WARNING,
                 )
             else:
                 self._flash_status(
-                    "未能写入系统剪贴板；按 F2 切换终端原生选择模式",
+                    "未能写入系统剪贴板；用 /select 或 Shift+拖动使用终端原生选择",
                     R.WARNING,
                 )
             return True
@@ -2850,8 +2963,9 @@ class BioAApp(App):
             self._flash_status("当前没有选中的内容", R.MUTED)
 
     def action_interrupt(self) -> None:
-        if self._copy_active_selection():
-            return
+        # Ctrl+C keeps interrupt semantics; copying is handled by Ctrl+Shift+C /
+        # Ctrl+Insert so a running task can always be cancelled even when text
+        # is selected in the transcript or composer.
         if self._shell_proc is not None and getattr(self._shell_proc, "returncode", None) is None:
             proc = self._shell_proc
             try:

@@ -9,6 +9,7 @@ a display server is available.
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import shutil
 import subprocess
@@ -16,7 +17,14 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
+logger = logging.getLogger("bioa.clipboard")
+
 _TIMEOUT_SEC = 1.5
+_WRITE_TIMEOUT_SEC = 0.5
+# Clipboard owners that legitimately stay alive after consuming stdin while
+# they serve the X11/Wayland selection.  Other helpers (pbcopy, clip.exe,
+# tmux, custom commands) must exit; a timeout there is treated as failure.
+_STAY_ALIVE_COMMANDS = {"wl-copy", "xclip", "xsel"}
 
 
 def _system_clipboard_commands() -> list[list[str]]:
@@ -74,34 +82,63 @@ _DETACHED_COPY_PROCS: list[subprocess.Popen[Any]] = []
 def copy_to_system_clipboard(text: str) -> bool:
     """Try native clipboard tools; returns True if one accepted the text.
 
-    Tools such as ``xclip``/``xsel`` stay alive as the X selection owner after
-    reading stdin. We detach them with a short wait instead of blocking the UI
-    thread (and never kill the owner, which would drop the clipboard).
+    All helpers are launched with an argv list (never a shell), a bounded
+    timeout, and captured stderr/return code.  Tools such as ``xclip``/``xsel``
+    stay alive as the X selection owner after reading stdin; those are
+    detached after a short wait instead of blocking the UI thread (and never
+    killed, which would drop the clipboard).  Other helpers that hang are
+    killed and reported as failures.  The copied text is never logged.
     """
     if not text:
         return False
     for command in _system_clipboard_commands():
+        if not command:
+            continue
         try:
             proc = subprocess.Popen(
                 command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 start_new_session=True,
             )
-        except OSError:
+        except (OSError, ValueError) as exc:
+            logger.debug("clipboard helper failed to start: %s", exc)
             continue
         try:
-            proc.communicate(input=text, timeout=0.5)
+            _stdout, stderr = proc.communicate(
+                input=text, timeout=_WRITE_TIMEOUT_SEC
+            )
         except subprocess.TimeoutExpired:
-            # Still running as the clipboard owner: hand-off succeeded.
-            _DETACHED_COPY_PROCS[:] = [
-                p for p in _DETACHED_COPY_PROCS if p.poll() is None
-            ]
-            _DETACHED_COPY_PROCS.append(proc)
-            return True
-        except (OSError, ValueError):
+            name = os.path.basename(str(command[0]))
+            if name in _STAY_ALIVE_COMMANDS:
+                # Still running as the clipboard owner: hand-off succeeded.
+                for stream in (proc.stdin, proc.stderr):
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except Exception:
+                        pass
+                _DETACHED_COPY_PROCS[:] = [
+                    p for p in _DETACHED_COPY_PROCS if p.poll() is None
+                ]
+                _DETACHED_COPY_PROCS.append(proc)
+                return True
+            logger.debug(
+                "clipboard helper timed out (%s), killing", name or command[0]
+            )
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=0.2)
+            except Exception:
+                pass
+            continue
+        except (OSError, ValueError) as exc:
+            logger.debug("clipboard helper communicate failed: %s", exc)
             try:
                 proc.kill()
             except Exception:
@@ -109,7 +146,26 @@ def copy_to_system_clipboard(text: str) -> bool:
             continue
         if proc.returncode == 0:
             return True
+        logger.debug(
+            "clipboard helper %s exited with %s: %s",
+            os.path.basename(str(command[0])),
+            proc.returncode,
+            (stderr or "").strip()[:200],
+        )
     return False
+
+
+def clipboard_diagnostics() -> dict[str, Any]:
+    """Return user-facing clipboard capability details (for /terminal)."""
+    try:
+        commands = [" ".join(cmd) for cmd in _system_clipboard_commands() if cmd]
+    except Exception:
+        commands = []
+    return {
+        "osc52_likely": terminal_likely_supports_osc52(),
+        "osc52_disabled": osc52_disabled(),
+        "write_commands": commands,
+    }
 
 
 def _system_clipboard_read_commands() -> list[list[str]]:
@@ -212,22 +268,37 @@ class CopyOutcome:
     """Where a copy request was delivered.
 
     ``terminal`` means an OSC 52 escape sequence was handed to the terminal
-    driver or the in-app clipboard was updated; it is *not* proof that the
-    terminal accepted OSC 52.  ``system`` means a native clipboard helper
-    (xclip/wl-copy/pbcopy/...) reported success.  ``internal`` means BioA's own
-    in-app clipboard was updated.
+    driver (or internally synced); it is *not* proof that the terminal accepted
+    OSC 52.  ``system`` means a native clipboard helper (xclip/wl-copy/pbcopy/
+    ...) reported success.  ``internal`` means BioA's own in-app clipboard was
+    updated.  ``backend`` is the selected transport for diagnostics.
     """
 
     terminal: bool = False
     system: bool = False
     internal: bool = False
+    backend: str | None = None
+
+
+def osc52_disabled() -> bool:
+    """Whether OSC 52 clipboard writes are disabled by configuration."""
+    value = os.environ.get("BIOA_OSC52", "").strip().lower()
+    return value in ("0", "false", "no", "off", "disable", "disabled")
 
 
 # Environment markers of terminals known to implement OSC 52 themselves.  When
 # one of these is present we trust the terminal sequence; elsewhere (notably
 # SSH clients such as MobaXterm, PuTTY or Xshell which silently drop OSC 52)
 # the TUI switches to terminal-native selection so copy/paste keeps working.
-_OSC52_TERM_PROGRAMS = {"iterm.app", "wezterm", "ghostty", "kitty"}
+_OSC52_TERM_PROGRAMS = {
+    "iterm.app",
+    "wezterm",
+    "ghostty",
+    "kitty",
+    "vscode",
+    "windows_terminal",
+    "windows terminal",
+}
 _OSC52_TERM_SUBSTRINGS = (
     "kitty",
     "wezterm",
@@ -246,6 +317,7 @@ def terminal_likely_supports_osc52() -> bool:
         or env.get("WEZTERM_EXECUTABLE")
         or env.get("GHOSTTY_RESOURCES_DIR")
         or env.get("ITERM_SESSION_ID")
+        or env.get("WT_SESSION")
     ):
         return True
     if env.get("TERM_PROGRAM", "").strip().lower() in _OSC52_TERM_PROGRAMS:
@@ -336,27 +408,63 @@ def copy_to_terminal_osc52(app: Any, text: str) -> bool:
 
 
 def copy_text_detailed(app: Any, text: str) -> CopyOutcome:
-    """Copy text and report which delivery paths were used."""
+    """Copy text using the best available backend.
+
+    Priority: native system clipboard helper (xclip/wl-copy/pbcopy/clip.exe/
+    tmux/...) first, then OSC 52 when not disabled (``BIOA_OSC52=0``).  The
+    in-app clipboard is always synchronized so in-app paste keeps working.
+    """
     if not text:
         return CopyOutcome()
-    terminal = False
-    internal = False
-    try:
-        terminal = copy_to_terminal_osc52(app, text)
-        internal = bool(getattr(app, "_clipboard", None)) or bool(
-            getattr(app, "clipboard", None)
-        )
-    except Exception:
-        pass
     system = False
     try:
         system = copy_to_system_clipboard(text)
     except Exception:
+        logger.debug("system clipboard copy failed", exc_info=True)
+        system = False
+    if system:
+        internal = False
+        try:
+            internal = _sync_app_clipboard(app, text) or bool(
+                getattr(app, "_clipboard", None)
+            ) or bool(getattr(app, "clipboard", None))
+        except Exception:
+            pass
+        return CopyOutcome(
+            terminal=False, system=True, internal=internal, backend="system"
+        )
+    terminal = False
+    internal = False
+    if not osc52_disabled():
+        try:
+            terminal = copy_to_terminal_osc52(app, text)
+        except Exception:
+            logger.debug("OSC 52 copy failed", exc_info=True)
+            terminal = False
+    else:
+        try:
+            internal = _sync_app_clipboard(app, text)
+        except Exception:
+            internal = False
+    try:
+        internal = internal or bool(getattr(app, "_clipboard", None)) or bool(
+            getattr(app, "clipboard", None)
+        )
+    except Exception:
         pass
-    return CopyOutcome(terminal=terminal, system=system, internal=internal)
+    backend = (
+        "osc52"
+        if terminal and not osc52_disabled()
+        else "internal"
+        if internal or terminal
+        else None
+    )
+    return CopyOutcome(
+        terminal=terminal, system=False, internal=internal, backend=backend
+    )
 
 
 def copy_text(app: Any, text: str) -> bool:
-    """Copy text via Textual/OSC 52 and best-effort system clipboard tools."""
+    """Copy text via native helper, OSC 52 (if enabled) and in-app clipboard."""
     outcome = copy_text_detailed(app, text)
-    return outcome.terminal or outcome.system
+    return outcome.system or outcome.terminal or outcome.internal

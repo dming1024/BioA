@@ -106,7 +106,7 @@ AssistantMessage {
 
 .msg-markdown {
     height: auto;
-    margin: 0 0 0 1;
+    margin: 1 0 0 1;
     padding: 0;
     background: transparent;
 }
@@ -132,7 +132,7 @@ Markdown P {
 
 .msg-error {
     height: auto;
-    margin: 0 0 0 1;
+    margin: 1 0 0 1;
     padding: 0;
     color: #e06c75;
 }
@@ -322,21 +322,24 @@ StatusBar {
 }
 
 #status-left {
-    width: auto;
+    width: 40%;
     height: 1;
+    text-overflow: ellipsis;
 }
 
 #status-project {
-    width: 1fr;
+    width: 20%;
     height: 1;
     content-align: center middle;
     text-overflow: ellipsis;
 }
 
 #status-right {
-    width: auto;
+    width: 40%;
     height: 1;
     padding: 0 1;
+    content-align: right middle;
+    text-overflow: ellipsis;
 }
 
 #proposal-confirm {

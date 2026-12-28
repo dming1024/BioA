@@ -249,9 +249,11 @@ def test_terminal_image_widget_keeps_inline_preview_with_native_protocol(
 
     image = _make_png(tmp_path / "fig.png")
     widget = TerminalImage({"path": str(image), "name": "fig.png"})
-    plain = widget.content.plain
-    assert "kitty" in plain and "半块" in plain
-    assert "▀" in plain
+    # Preview rendering is deferred off the UI thread; the synchronous helper
+    # still produces the same half-block preview content.
+    preview = widget._preview_text(60, 24)
+    assert "kitty" in preview.plain and "半块" in preview.plain
+    assert "▀" in preview.plain
 
 
 def test_image_color_mode_adaptive_and_ascii_fallback(tmp_path, monkeypatch):

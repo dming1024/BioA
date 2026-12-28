@@ -221,7 +221,7 @@ async def test_tui_report_command_and_numbered_copy(tmp_path):
         assert "alpha-copy" in (app.clipboard or "")
         assert any(
             isinstance(c, SystemMessage)
-            and "已复制第 1 条消息到剪贴板" in str(c.content)
+            and "已发送第 1 条消息到终端 OSC 52" in str(c.content)
             for c in app.conversation.children
         )
 

@@ -335,7 +335,7 @@ async def test_tui_mouse_drag_autocopies_selection_without_writing_files(tmp_pat
         await pilot.pause(0.2)
         app._clipboard = ""
 
-        paragraph = app.query_one("MarkdownParagraph")
+        paragraph = app.query_one(".msg-markdown")
         screen = app.screen
 
         def _ev(cls, x, y, dx=0, dy=0):
@@ -343,7 +343,7 @@ async def test_tui_mouse_drag_autocopies_selection_without_writing_files(tmp_pat
             return cls(widget, x, y, dx, dy, 1, False, False, False)
 
         x0, y0 = paragraph.region.x, paragraph.region.y
-        x1, y1 = paragraph.region.x + paragraph.region.width - 1, paragraph.region.y + paragraph.region.height - 1
+        x1, y1 = paragraph.region.x + max(1, paragraph.region.width - 1), paragraph.region.y + paragraph.region.height - 1
         screen._forward_event(_ev(events.MouseDown, x0, y0))
         screen._forward_event(_ev(events.MouseMove, x1, y1, dx=x1 - x0, dy=y1 - y0))
         screen._forward_event(_ev(events.MouseUp, x1, y1))
@@ -352,7 +352,8 @@ async def test_tui_mouse_drag_autocopies_selection_without_writing_files(tmp_pat
         assert "assistant-copy-drag" in (app.clipboard or "")
         assert "第二行" in (app.clipboard or "")
         status_after = _plain(app.status_bar.query_one("#status-left").content)
-        assert "已复制选中内容" in status_after
+        assert "选中内容" in status_after
+        assert "OSC 52" in status_after or "已复制" in status_after
         fallback = Path(settings.data_dir) / "clipboard" / "last_copy.txt"
         assert not fallback.exists()
 
@@ -382,7 +383,7 @@ async def test_tui_right_click_copies_transcript_selection(tmp_path):
         app._clipboard = ""
         app.conversation.text_select_all()
         await pilot.pause(0.05)
-        paragraph = app.query_one("MarkdownParagraph")
+        paragraph = app.query_one(".msg-markdown")
         widget, _ = app.get_widget_at(paragraph.region.x, paragraph.region.y)
         app.screen._forward_event(
             events.MouseDown(

@@ -229,8 +229,9 @@ async def test_assistant_message_preserves_single_newlines(tmp_path):
         widget = AssistantMessage(text, kind="text")
         app.conversation.add_widget(widget)
         await pilot.pause(0.4)
-        paragraph = widget.query_one("MarkdownParagraph")
-        assert paragraph._content.plain.count("\n") == 19
+        body = widget.query_one(".msg-markdown")
+        # Combined header line + 20 preserved lines (19 inner newlines).
+        assert body.content.plain.count("\n") == 20
         assert widget.size.height >= 20
 
 

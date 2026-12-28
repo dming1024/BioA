@@ -129,7 +129,9 @@ async def test_tui_welcome_slash_autocomplete_help_and_sidebar(tmp_path):
         app.composer.load_text("/")
         await pilot.pause(0.1)
         assert app.slash_menu.display is True
-        assert len(app._slash_ids) == 25
+        from bioa.ui.tui import COMMAND_SPECS
+
+        assert len(app._slash_ids) == len(COMMAND_SPECS)
         await pilot.press("down", "down")
         await pilot.pause(0.05)
         assert app._slash_index == 2
@@ -381,10 +383,10 @@ async def test_tui_copy_selection_and_slash_copy(tmp_path):
         ):
             assert needle in transcript
 
-        # Mouse/select-all selection + Ctrl+C copies selected text.
+        # Mouse/select-all selection + Ctrl+Shift+C copies selected text.
         app.conversation.text_select_all()
         await pilot.pause(0.05)
-        await pilot.press("ctrl+c")
+        await pilot.press("ctrl+shift+c")
         await pilot.pause(0.05)
         assert "请复制我 hello-copy" in app.clipboard
         assert "assistant-copy" in app.clipboard
@@ -392,18 +394,23 @@ async def test_tui_copy_selection_and_slash_copy(tmp_path):
         assert "斜杠命令" in app.clipboard
         assert not app.screen.selections
 
-        # Composer selection + Ctrl+C copies instead of clearing the input.
+        # Composer selection + Ctrl+Shift+C copies instead of clearing input.
         app.composer.focus()
         app.composer.load_text("composer-copy")
         app.composer.select_all()
         await pilot.pause(0.05)
-        await pilot.press("ctrl+c")
+        await pilot.press("ctrl+shift+c")
         await pilot.pause(0.05)
         assert app.clipboard == "composer-copy"
         assert app.composer.text == "composer-copy"
 
-        # With no selection, Ctrl+C still clears the composer.
+        # Ctrl+C keeps interrupt/clear semantics: with no task running it
+        # clears the composer instead of copying.
+        app._clipboard = ""
         await pilot.press("ctrl+c")
+        await pilot.pause(0.05)
+        assert app.composer.text == ""
+        assert app.clipboard == ""
         await pilot.pause(0.05)
         assert app.composer.text == ""
 
@@ -414,7 +421,7 @@ async def test_tui_copy_selection_and_slash_copy(tmp_path):
         assert "待确认分析方案" in app.clipboard
         assert any(
             isinstance(child, SystemMessage)
-            and "已复制对话历史到剪贴板" in _plain(child.content)
+            and "已发送对话历史到终端 OSC 52" in _plain(child.content)
             for child in app.conversation.children
         )
 
