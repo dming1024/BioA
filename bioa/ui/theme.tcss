@@ -4,9 +4,10 @@ Screen {
     layers: base overlay;
 }
 
-/* Inline mode (default, Claude-style): stay embedded in the shell terminal
-   without the alternate screen, fill the terminal height, and keep the final
-   transcript in the terminal scrollback after exiting. */
+/* Inline mode (opt-in via BIOA_TUI_INLINE=1): stay embedded in the shell
+   terminal without the alternate screen, fill the terminal height, and keep
+   the final transcript in the terminal scrollback after exiting.
+   The default mode is the alternate-screen full-screen TUI (Claude-style). */
 Screen:inline {
     height: 100%;
     border: none;
@@ -153,6 +154,35 @@ Markdown P {
     padding: 0;
 }
 
+/* Full-screen in-TUI image viewer (works in both alt-screen and inline) */
+ImageViewerScreen {
+    background: #141413;
+    layout: vertical;
+}
+
+#image-viewer-caption {
+    height: 1;
+    width: 100%;
+    content-align: center middle;
+    background: #1c1b1a;
+    color: #f0b49e;
+}
+
+#image-viewer-body {
+    height: 1fr;
+    width: 100%;
+    content-align: center middle;
+    background: #141413;
+}
+
+#image-viewer-hint {
+    height: 1;
+    width: 100%;
+    content-align: center middle;
+    background: #1c1b1a;
+    color: #8f8d88;
+}
+
 .ThinkingIndicator {
     height: auto;
     min-height: 1;
@@ -250,6 +280,8 @@ InputArea {
 
 Composer {
     height: 3;
+    min-height: 3;
+    max-height: 10;
     border: round #2f2d2b;
     background: #1c1b1a;
     color: #e8e6e3;

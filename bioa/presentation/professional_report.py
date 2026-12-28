@@ -415,7 +415,10 @@ def _narrative(
     prov = result.provenance or {}
     style = s.get("style") if isinstance(s.get("style"), dict) else {}
     warnings = s.get("warnings") or []
-    infer = s.get("inference_type") or p.get("inference_type") or "confirmatory"
+    expr_for_infer = s.get("expression_type") or p.get("expression_type")
+    infer = s.get("inference_type") or p.get("inference_type")
+    if not infer:
+        infer = "exploratory" if expr_for_infer and expr_for_infer != "counts" else "unknown"
 
     if skill == "differential_expression":
         method = s.get("method") or p.get("method") or "未记录"
@@ -542,6 +545,26 @@ def _narrative(
             "应确保图注说明对比方向、阈值与排序依据；若需强调特定基因，可在不改变统计结果的前提下"
             "动态调整标注与样式，并对图中展示的代表性基因进行独立验证。"
         )
+        return description, conclusion, expert
+
+    if skill == "deg_heatmap":
+        description = (
+            "基于差异表达结果与表达矩阵绘制 top 差异基因热图："
+            f"输入基因 {s.get('n_genes_input', 'NA')} 个，匹配到差异结果 "
+            f"{s.get('n_de_genes_matched', 'NA')} 个，实际绘制 "
+            f"{s.get('n_plotted', 'NA')} 个基因（行 z-score 标准化）。"
+        )
+        conclusion = (
+            f"按阈值筛选得到显著基因 {s.get('n_significant', 'NA')} 个"
+            f"（上调 {s.get('n_up', 'NA')}，下调 {s.get('n_down', 'NA')}），"
+            f"热图展示 {s.get('n_plotted', 'NA')} 个基因。"
+        )
+        expert = (
+            "热图仅对上游差异结果做可视化展示，不重新估计统计量；解读时应结合上游差异分析的"
+            "表达尺度、推断类型（探索性/确证性）与阈值，并注意图中警告信息。"
+        )
+        if warnings:
+            expert += " 流程提示：" + "；".join(str(w) for w in warnings[:4]) + "。"
         return description, conclusion, expert
 
     # Generic structured fallback (still uses only present numbers)

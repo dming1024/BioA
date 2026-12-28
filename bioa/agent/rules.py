@@ -15,6 +15,7 @@ from typing import Any
 from bioa.agent.extract import FieldPatch
 from bioa.agent.interview import is_affirmative
 from bioa.agent.style import has_style_cue, parse_style_text
+from bioa.data.column_mapping import parse_column_mapping_text
 from bioa.execution.discovery import find_mentioned_file
 from bioa.execution.r_packages import detect_r_package_request
 from bioa.skills.contract import SkillContract, SkillContractError, check_param_value
@@ -143,6 +144,7 @@ class ProjectExtraction:
     note: str | None = None
     llm_intent: bool = False
     install_packages: list[str] = field(default_factory=list)
+    additional: list["ProjectExtraction"] = field(default_factory=list)
 
 
 def strip_fence(text: str) -> str:
@@ -202,6 +204,15 @@ def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
     # like "/data/rda_ora_test/de_result.csv" does not trigger "ora".
     raw = _SKILL_PATH_RE.sub(" ", (content or ""))
     text = raw.lower()
+    # An explicit skill name (e.g. "wgcna_coexpression") is authoritative even
+    # when no trigger keyword matches the identifier as a whole word.
+    for skill_name in sorted(registry.names(), key=len, reverse=True):
+        if re.search(
+            rf"(?<![A-Za-z0-9_]){re.escape(skill_name)}(?![A-Za-z0-9_])",
+            raw,
+            re.IGNORECASE,
+        ):
+            return skill_name
     trigger_text = _mask_contrast_spans(text)
     dl_match = _DOWNLOAD_REQUEST_RE.search(text)
     ex_match = _EXTRACT_INTENT_RE.search(text)
@@ -362,6 +373,13 @@ def classify_intent(
     if style_request and (pending or last_skill):
         skill = pending["skill"] if pending else last_skill
         if skill in registry and "style" in registry.get(skill).params:
+            return "modify_analysis", skill
+    if (
+        parse_column_mapping_text(text) is not None
+        and (pending or last_skill)
+    ):
+        skill = pending["skill"] if pending else last_skill
+        if skill in registry:
             return "modify_analysis", skill
     if modify and (pending or last_skill):
         skill = pending["skill"] if pending else last_skill
@@ -876,3 +894,58 @@ def rule_project_extraction(
         params=param_patches,
         note="; ".join(notes) if notes else None,
     )
+
+
+def detect_multi_skill_intents(
+    content: str | None,
+    *,
+    registry: SkillRegistry,
+    files: list[dict[str, Any]] | None = None,
+    last_skill: str | None = None,
+) -> list[ProjectExtraction]:
+    """Detect ordered multi-skill requests inside one user message.
+
+    Splits on sequential/parallel connectors and maps each clause through the
+    deterministic skill router.  Returns one extraction per detected skill in
+    user order (empty when fewer than two distinct skills are requested).
+    """
+    raw = (content or "").strip()
+    if not raw:
+        return []
+    text = re.sub(
+        r"(?:然后|接着|随后|再做|最后|并且|并|同时|以及|和|与|,|，|;|；|。|\+|、|\bthen\b|\band\b)",
+        "\n",
+        raw,
+        flags=re.IGNORECASE,
+    )
+    skills: list[str] = []
+    for clause in text.splitlines():
+        clause = clause.strip()
+        if not clause:
+            continue
+        skill = detect_skill(clause, registry)
+        if skill and skill not in skills:
+            skills.append(skill)
+    if len(skills) < 2:
+        return []
+    # Data acquisition/preparation multi-step requests already have dedicated
+    # handoff flows (download -> extract -> analysis); keep those on the
+    # existing path instead of creating a generic multi-analysis plan.
+    if any(
+        s in {"geo_download", "tcga_download", "geo_series_matrix_extract", "expression_import"}
+        for s in skills
+    ):
+        return []
+    out: list[ProjectExtraction] = []
+    for skill in skills:
+        extraction = rule_project_extraction(
+            raw,
+            registry=registry,
+            pending=None,
+            last_skill=last_skill,
+            files=files,
+            explicit_skill=skill,
+        )
+        extraction.intent = "run_analysis"
+        out.append(extraction)
+    return out

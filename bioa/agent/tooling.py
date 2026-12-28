@@ -8,7 +8,7 @@ regex keyword matching. Two orchestration tools cover Q&A and cancellation.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterable
 
 from bioa.agent.retrieval import select_skills
 from bioa.skills.contract import SkillContract
@@ -52,7 +52,7 @@ def _param_schema(spec) -> dict[str, Any]:
         prop["additionalProperties"] = False
     return prop
 
-MAX_TOOL_INSTRUCTIONS_CHARS = 4000
+MAX_TOOL_INSTRUCTIONS_CHARS = 1200
 
 
 def skill_tool_schema(contract: SkillContract) -> dict[str, Any]:
@@ -172,12 +172,16 @@ def build_tool_definitions(
     *,
     query: str | None = None,
     top_k: int | None = None,
+    include_skills: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     names = registry.names()
     if query and top_k is not None and len(names) > top_k:
         shortlisted = set(select_skills(query, registry, top_k))
         if explicit_skill:
             shortlisted.add(explicit_skill)
+        for extra in include_skills or ():
+            if extra in registry:
+                shortlisted.add(extra)
         names = [name for name in names if name in shortlisted]
     tools: list[dict[str, Any]] = []
     for name in names:

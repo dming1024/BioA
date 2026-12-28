@@ -534,3 +534,147 @@
     显示 `原生选择模式(F2恢复)` 徽标；复制提示区分“系统剪贴板 / 终端 OSC 52 / 需要 F2”。
 - 文档：README TUI 复制章节与快捷键表、`/help` 面板同步；测试：新增 OSC 52 终端识别、
   复制路径细分、F2 切换与状态栏徽标、自动回退一次性行为、已知支持终端不误切换等用例。
+
+### 11.17 流式 Markdown 渲染、分析前列确认与 TUI 原图显示（2026-12-28）
+
+- **流式 Markdown 实时格式化（`bioa/ui/markdown_stream.py`）**：
+  - TUI 逐字输出不再显示 `**`、`#`、反引号等原始 Markdown 标记：新增增量 Markdown→Rich Text
+    渲染器，支持标题、加粗/斜体/删除线、行内代码、代码块、有序/无序/任务列表、引用、分隔线、
+    链接/图片与管道表格；流式中未闭合的末尾标记会被隐藏而不闪烁原始语法；
+  - `StreamingMessage` 的流式与收尾（原地 finalize/seal）均使用格式化内容；
+  - Classic/Shell 模式流式输出改用 `rich.live.Live` 实时预览格式化 Markdown，结束后输出
+    渲染后的 Markdown，不再把原始标记留在终端回滚缓冲区。
+- **分析前输入列名要求确认与多轮列映射（`bioa/data/column_requirements.py`）**：
+  - 在生成方案前按技能输入要求检查实际表头（profile schema 或通用表技能声明：survival
+    `time/status/group`、ROC `outcome`、药敏、PPI、CNV、MAF/突变、CRISPR/MSI/DMR、
+    batch metadata 等）；profile 输入先让确定性 profiler 判断能否自动适配，避免误报；
+  - 缺列时列出实际列名、所需列/常见别名、各列取值示例，并基于列名与取值类型
+    （数值/二分类/类别/染色体等）给出确定性建议映射，转为多轮确认：
+    `确认映射`/`按建议映射`、`a1就是time`、`第一列是 time`/`column 1 is time`、`a1 -> time`
+    等；支持部分映射后继续追问剩余列、错误源列重新追问、修正后完整应用；
+  - 映射仍由 `apply_column_mapping` 仅写入 `normalized/.../column_mapping/` 规范化副本，
+    原文件只读，proposal/provenance 可审计。
+- **TUI 图片显示修复与原图优先（`bioa/ui/terminal_image.py` / `widgets.py`）**：
+  - 根因：默认 inline TUI 使用 `LinuxInlineDriver`，`App.suspend()` 不支持（`can_suspend=False`），
+    旧实现捕获异常后直接在仍在运行的 TUI 上绘制全屏查看器导致图片被覆盖/无法显示；
+    `external_terminal_session()` 现在对 inline 驱动先 `stop_application_mode()`（停止输入线程、
+    释放鼠标、恢复终端），显示原图后 `start_application_mode()` 并完整刷新 TUI；
+  - 无法安全暂停的驱动不再在 TUI 占屏时直接绘制（避免破坏界面）；
+  - 原生协议（Kitty/iTerm2）直接发送原始 PNG/JPEG 字节，不做重采样/裁剪/转换；Sixel 完整
+    编码显示；对话区在原生协议终端显示原图信息卡片而非半块转换图；传统经典模式在原生
+    协议下也不再输出半块字符画；启动/按需补齐协议探测（DA1 + Kitty graphics 查询）；
+  - `/copy last` 复制格式化后的纯文本（不含 Markdown 标记），新增 `/copy raw` 复制原始
+    Markdown，新增 `Ctrl+Insert` 复制快捷键。
+- 测试：`tests/test_column_mapping.py`、新增 `tests/test_streaming_and_image_fixes.py`；
+  流式/TUI/图片/复制回归用例通过。
+
+### 11.18 终端体验重塑（Textual 差分/备用屏）+ 图片显示彻底修复（2026-12-28）
+
+- **终端渲染架构（对标 Claude Code 的 React+Ink / Yoga / 差分引擎 / 备用屏）**：
+  - 采用 Python 原生技术栈 Textual（组件化 widget 树 + CSS/Flexbox 布局引擎 + 异步事件循环 +
+    合成器差分渲染），不引入 Node.js 运行时；
+  - **默认改为 alternate-screen 全屏模式**：`_tui_inline_enabled()` 默认返回 False（设置
+    `BIOA_TUI_INLINE=1` 可回退 inline 嵌入模式）；全屏模式由 Textual 的 `ChopsUpdate` 仅输出
+    变化单元格，隐藏光标、启用鼠标、退出恢复原屏幕与 shell 历史，避免 inline 模式整屏重绘造成
+    的闪烁/卡顿；
+  - 流式输出进一步降载：`StreamingMessage` 按文本去重、行数未变化时 `layout=False` 跳过重排；
+    `_drain_progress` 仅在缓冲区变化时刷新；
+  - 输入框自动随多行内容增高（3–10 行，Claude 风格）；对话上滚时状态栏显示
+    `↑ 已上滚 · Ctrl+End 回到底部`；
+  - `!<shell 命令>` 改为异步子进程实时流式输出（`Text.from_ansi` 保留 ANSI 颜色），
+    `Ctrl+C` 可中断当前 shell 命令；前台任务接入 `cancel_event`，`Ctrl+C` 可请求取消当前
+    LLM/分析步骤（兼容旧测试替身的窄签名）。
+- **图片显示修复（`terminal_image.py` / `widgets.py` / `tui.py` / `classic.py`）**：
+  - 新增 TUI 内全屏 `ImageViewerScreen`（ModalScreen，半块真彩色渲染 + `a` 切换 ASCII 字符预览，
+    支持窗口自适应、点击/Esc/q/Enter 关闭），完全不依赖终端图形协议与驱动 suspend；
+  - 半块终端不再走“外部全屏查看器”（旧流程可能因终端不支持备用屏/等待按键/驱动状态而看不到
+    图片），而是直接显示对话内半块缩略图并在 TUI 内打开全屏查看器；原生协议终端先显示原图卡片，
+    若外部全屏查看返回失败则自动升级为半块预览并打开 TUI 查看器；
+  - 经典模式始终在回滚缓冲区输出半块预览，再按需叠加原生协议全屏原图；
+  - 原生协议保留原图直出（Kitty/iTerm2 原始字节、Sixel 完整编码），Kitty 分片调整到 4000
+    字符并新增 tmux `DCS tmux;` 透传包装；探针超时缩短至 0.35s 并保证只探测一次；输入等待忽略
+    终端查询响应（CPR/DA1/OSC 等）；
+  - 新增 `/view [路径|文件名|halfblock|ascii]` 命令与图片预览点击重开，更新投影消息文本不再
+    误报“已打开全屏预览”。
+- 文档：README §3.1/§3.4/§3.5 同步；测试：新增 `tests/test_tui_experience_upgrades.py`
+  （取消任务、输入框自适应、TUI 图片查看器半块/ASCII、原生失败回退、上滚指示、tmux 透传、
+  ASCII 渲染）；既有图片/流式/TUI 回归同步通过。
+
+### 11.19 GSE319331 用户流程回归修复（2026-12-28）
+
+- **语义解析护栏**：分组选择解析改为边界感知标签匹配（`cancer_status` 不再命中
+  `Cancer`），并在解析前遮蔽 `contrast=A_vs_B`、`A_vs_B`、`A 相对 B` 等对比表达；
+  清除筛选识别扩展支持“不做任何样本筛选/全部N个样本”。列映射解析将“X 作为 Y”
+  限定为真实目标列（`available_columns`）才视为重命名，避免把“cancer_status 列作为
+  分组字段生成分组表”解析成垃圾重命名；方向性映射要求源列存在。
+- **状态与路径隔离**：`_cancel_pending` 原子清理任务的样本筛选、列映射、列澄清及
+  待执行计划记录并作废旧计划；数据文件路径不再把已绑定项目的 `data_root` 重绑到
+  `BioA_results/`；`de_result=...` 等输入赋值不再被误判为输出目录（ASCII 关键字按
+  词边界匹配）；`--attach` 附件在确认后正常执行。
+- **设计与工具路由**：`parse_group_table` 仅在受试者跨分组重复时识别配对列，
+  唯一 `subject_id` 不再被继承为 `subject_column`；native tool 候选集自动纳入
+  pending skill、上游 handoff 后继技能与消息中点名的技能；`DE_result.csv` 等结果表
+  按 schema 拒绝绑定到 `counts` 输入。
+- **GSEA/报告**：`gsea_prerank` 优先使用 `genesymbol`/`gene_symbol` 并去除 Ensembl
+  版本号、必要时映射为 Symbol，区分缺包与基因 ID 不匹配错误；报告解释器不再把含
+  `n_significant` 的 `deg_heatmap` 误判为 DE，缺失推断类型不再默认为 `confirmatory`，
+  新增 `deg_heatmap` 专用叙述。
+- 测试：新增 `tests/test_user_flow_regressions.py`（10 项）；相关既有回归（解析/
+  筛选/列映射/状态快照/工作流/报告/路径/设计/下载/高级技能等共 190 项）通过。
+
+### 11.20 多意图编排、LLM 上下文压缩与 GO 基因集缓存（2026-12-28）
+
+- **多意图分析编排**：
+  - `rules.detect_multi_skill_intents` 按连接词拆分并确定性检测多技能请求；native tool
+    calling 多工具调用保存为 `ProjectExtraction.additional`；二者合并去重（GEO/TCGA
+    下载/解析等已有 handoff 流程保持原路径）。
+  - `project_chat` 构建技能依赖图（显式 `handoff` + 输出 artifact/输入 profile 匹配）：
+    - **无依赖**：生成 Subagent 并行计划，确认后通过 `bioa.jobs.start_background_turn`
+      为每个技能启动独立子代理并发执行（各自任务/快照/子会话），汇总结果与产物；
+    - **有依赖**：按拓扑顺序生成多步骤计划，首步沿用常规确认执行；完成后
+      `_maybe_advance_multi_plan` 自动准备下一步方案并再次要求用户确认，直到全部完成；
+    - 取消时清理多计划状态；多步骤任务跳过单技能 handoff 自动追问避免冲突；
+    - proposal 卡片渲染计划模式、步骤顺序、当前进度与并行子代理明细。
+- **LLM 上下文压缩**：新增 `bioa/agent/context_compression.py`：
+  - `compact_memory` 剔除远端状态/请求等运行期字段，压缩 `summary:*` 中超大派生数组
+    （如 9000 条 zero-overlap 通路名）并保留关键计数与 top 字段，限制 artifact 元数据；
+  - 会话历史保留最近 8 条（每条≤400 字）+ 更早消息摘要（≤1200 字），payload 从原始
+    约 57 万字符降至约 4.2 万字符（native tool 模式省略重复的完整技能目录；
+    `skill_tool_schema` instructions 截断 4000→1200 字符；JSON fallback 使用精简技能目录）。
+- **GO 基因集缓存与稀疏集合加速**：
+  - `enrichment_analysis` / `gsea_prerank` 将全量 GO ontology→SYMBOL 映射缓存为
+    `BIOA_CACHE_DIR`（默认 `~/.cache/BioA`）下按 R/org.Hs.eg.db/GO.db/AnnotationDbi
+    版本命名的 RDS；每次运行仅按背景基因/大小阈值过滤；使用 hash 环境替代重复慢速
+    `intersect`；ORA 热缓存约 19s（原 103s），GSEA 约 27s（原 64s），冷缓存首次约 30s；
+  - enrichment 在非显式 GMT 时自动把 Ensembl ID 映射为 Symbol 后与内置 GO 集合对齐。
+- 测试：新增 `tests/test_multi_intent_and_context.py`（5 项：并行 Subagent、顺序逐步确认、
+  上下文压缩、多工具调用保留、GO 缓存读取）；相关回归套件全部通过。
+
+### 11.21 终端图片渲染自适应色彩与始终可见预览（2026-12-28）
+
+- **自适应色彩深度**：`terminal_image.py` 新增 `detect_image_color_mode` 与
+  `render_terminal_image`（纯 Pillow/零系统依赖）：按 `BIOA_IMAGE_COLOR` /
+  `TEXTUAL_COLOR_SYSTEM` / `COLORTERM` / `TERM` / `Console.color_system` 自动选择
+  24-bit truecolor、xterm-256（最近色量化）、16 色半块；`TERM=dumb`、`NO_COLOR`
+  或控制台无颜色时自动切换为 ASCII 亮度字符画，避免无色终端显示为全白 `▀` 色块。
+- **始终可见预览**：TUI `TerminalImage` 在所有终端都内联渲染半块预览（原生协议仅作为点击/
+  `/view` 的全屏增强，不再以信息卡片替代预览）；经典模式按控制台实际色彩能力选择渲染模式，
+  `print_turn` / `/view` 同步使用自适应渲染；全屏半块查看器也使用同一色彩模式。
+- 测试：更新原生协议预览断言；新增色彩模式检测、256/16 色量化、ASCII 回退与经典无颜色
+  终端回退用例；图片相关 33 项测试全部通过。
+
+### 11.22 技能库使用指南与数据准备指引（2026-12-28）
+
+- **技能使用/数据准备问答**：新增 `bioa/agent/skill_guide.py`，在对话入口确定性识别
+  “某技能怎么用/如何启动/需要准备什么数据/输入格式/参数”等提问（中英文与技能触发词/显式技能名），
+  直接根据 `skill.md` 契约生成指南：必需/可选输入、profile 格式要求、必需列与常见别名
+  （复用 `column_requirements` 声明，新增 `input_column_requirements` 公共访问器）、最小示例表、
+  主要参数与默认值、产出产物、对话与 `BioA -m` 启动示例；技能目录类提问返回技能列表
+  （名称、描述、触发词、下一步引导）。该路径不创建任务、不绑定数据目录、不打断 pending 方案，
+  并记住最近查看的技能以支持“那需要准备什么格式？”等指代式追问。
+- **技能名显式路由**：`rules.detect_skill` 优先匹配 `skill.md` 中声明的技能名（按标识符边界，
+  如 `wgcna_coexpression`），避免技能名因下划线无法命中短触发词。
+- **`/skills [名称]` 命令**：TUI、Classic/Shell 模式与 `/help` 均新增技能库浏览/指南命令，
+  支持名称模糊匹配；业务逻辑复用同一套格式化函数。
+- 测试：新增 `tests/test_skill_guide.py`（指南内容/列要求/示例/启动方式、skill 目录、
+  指代式追问、不劫持分析或结果问题、显式技能名规则路由）；TUI 命令数量断言同步更新。

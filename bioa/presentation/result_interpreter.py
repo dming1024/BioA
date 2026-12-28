@@ -71,11 +71,15 @@ class ResultInterpreter:
         limitations: list[str] = []
         suggestions: list[str] = []
 
-        if skill == "differential_expression" or "n_significant" in summary:
+        if skill == "differential_expression" or (
+            not skill and "n_significant" in summary
+        ):
             method = summary.get("method") or params.get("method") or "unknown"
             contrast = summary.get("contrast") or params.get("contrast") or "unknown"
             expr_type = summary.get("expression_type") or params.get("expression_type") or "unknown"
-            inference = summary.get("inference_type") or params.get("inference_type") or "confirmatory"
+            inference = summary.get("inference_type") or params.get("inference_type")
+            if not inference:
+                inference = "exploratory" if expr_type not in ("counts", "unknown") else "unknown"
             findings.append(f"统计方法：{method}；对比方向：{contrast}（logFC>0 表示前者相对后者上调）。")
             if "n_tested" in summary:
                 findings.append(f"共检验 {summary.get('n_tested')} 个基因。")

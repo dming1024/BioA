@@ -191,6 +191,63 @@ out = adapter.materialize(transformed, out_dir)      # CSV + *.adaptation.json
   静默回退全量数据或静默修改数据语义。`subset_requirement_blockers` 与
   `format_subset_requirement_message` 实现该门禁，preflight 的 proposal 前路径统一调用。
 
+## 8.1 用户声明的列映射（Column Mapping）
+
+认证技能脚本不可修改、对输入列名有固定要求。当用户数据列名与技能所需列名不一致
+（如数据列为 `a1,a2,a3`，技能要求 `sab,abc,scd`），且用户在自然语言中**明确指出**
+对应关系时，BioA 自身在预处理阶段确定性完成列重命名：
+
+```text
+a1就是sab, a2就是abc, a3就是scd
+将 a1 重命名为 sab，a2 映射为 abc
+a1 -> sab; a2 -> abc
+rename a1 to sab, map a2 to abc
+sab就是a1            # 对称表述：按真实表头解析为 a1 -> sab
+```
+
+- 实现：`bioa/data/column_mapping.py`（解析 `parse_column_mapping_text`、
+  应用 `apply_column_mapping`），由 `bioa/execution/preflight.py` 的
+  `prepare_input_adaptation(column_mapping=...)` 在样本筛选、格式 profile
+  校验与 QC 之前执行，并由 `bioa/agent/project_chat.py` 从最新用户消息解析、
+  持久化并在失败后仅补发映射时路由回上一技能。
+- 仅使用固定 op 目录中的 `rename_columns` 操作，在 `normalized/<skill>/<task>/column_mapping/`
+  生成新的规范化 CSV 副本；原始文件保持只读不被修改。
+- 映射记录写入 adaptation record（`preprocessing_stage=column_mapping`、
+  `column_mapping`）、`Artifact.meta_json`、`ProvenanceRecord` 与 proposal
+  （`proposal.column_mapping`），可在计划卡片/上下文中审计。
+- 校验：源列不存在、多个源列映射到同一目标列时阻断并给出处理建议；
+  映射仅作用于包含对应源列的表，不在 skill 代码或 skill 文档中做任何改动。
+- 目标列冲突（用户数据已有 `A` 列，却要把 `C` 列作为技能要求的 `A` 列）不再阻断：
+  - 若映射同时给出链式改名（如 `converted_id就是gene，之前的gene列改为ensembl`），
+    所有改名同时生效（`converted_id->gene, gene->ensembl`）；
+  - 若目标列仍与未改名的现有列重名，BioA 自动把现有列改名为唯一的
+    `<列名>__original` 并继续分析，同时在 `column_mapping.mapping`、
+    `column_mapping.conflicts` 与 adaptation record 中透明记录。
+- 自然语言解析支持“X作为<分析>的Y列”（如“converted_id作为go分析的gene列”→
+  `converted_id -> gene`），不会把“go分析”误当目标列。
+- 支持多轮续接：若首轮因缺列失败，用户仅回复列映射关系，BioA 会沿用上一技能的
+  输入/参数重新生成方案；被阻断的映射在后续确认轮次仍可复用。
+
+### 8.2 分析前输入列要求检查与多轮确认
+
+在生成方案/执行分析**之前**，`bioa/data/column_requirements.py::analyze_input_columns`
+会按技能契约（profile schema + 通用表技能声明）检查每个输入表是否包含必需列：
+
+- 对声明了 `profile:*` 的输入，先让确定性 profiler 判断是否可直接适配（如两列分组表、
+  宽表展开、别名重命名）；只有 profiler 因缺列阻断时才追问，避免误报；
+- 对 `generic_table` 技能（生存分析 `time/status/group`、药敏 `cell_line/drug/response`、
+  PPI `geneA/geneB/combined_score`、ROC `outcome`、CNV `chromosome/start/end/...`、
+  MAF/突变/CRISPR/MSI/DMR 等）使用声明的必需列与别名；
+- 缺失时 BioA **不直接报错终止**，而是构造结构化澄清状态
+  （`column_mapping_clarification:<task_id>`），向用户展示：实际列名、所需列及常见别名、
+  各列取值示例、基于列名/取值类型（数值/二分类/类别/染色体等）推断的建议映射；
+- 用户可多轮回复：`确认映射` / `按建议映射`、`a1就是time，a2就是status`、
+  `第一列是 time，第二列是 status`、`a1 -> time`、`column 1 is time` 等；
+  未映射完整时继续追问剩余列，未找到源列时重新给出可选列；
+- 确认后的映射仍由 `apply_column_mapping` 在 `normalized/.../column_mapping/` 生成规范化
+  副本，原文件保持只读；映射记录写入 proposal / Artifact / ProvenanceRecord；
+- 相关测试：`tests/test_column_mapping.py`、`tests/test_streaming_and_image_fixes.py`。
+
 ## 9. 验收对应
 
 - CSV/TSV/XLSX 同一数据 → 相同标准输入（`test_data_layer.py::test_adapter_csv_tsv_xlsx_materialize_same_standard_input`）。

@@ -190,6 +190,21 @@ def parse_group_table(path: str | Path) -> dict[str, Any] | None:
         return None
     batch_col = _find_named_column(header, _BATCH_ALIASES)
     pairing_col = _find_named_column(header, _PAIRING_ALIASES)
+    if pairing_col is not None and pairing_col in header:
+        pi = header.index(pairing_col)
+        subject_groups: dict[str, set[str]] = {}
+        for row in rows:
+            if pi >= len(row) or si >= len(row) or gi >= len(row):
+                continue
+            subject = row[pi].strip()
+            group = row[gi].strip()
+            if subject and group:
+                subject_groups.setdefault(subject, set()).add(group)
+        # A pairing column is only a pairing design when at least one subject
+        # appears in more than one group (e.g. paired treated/control).  A
+        # unique-per-sample subject_id is sample metadata, not a paired design.
+        if not any(len(g) > 1 for g in subject_groups.values()):
+            pairing_col = None
     technical_col = _find_named_column(header, _TECHNICAL_REPLICATE_ALIASES)
     biological_col = _find_named_column(header, _BIOLOGICAL_UNIT_ALIASES)
     replicate_type_col = _find_named_column(header, _REPLICATE_TYPE_ALIASES)

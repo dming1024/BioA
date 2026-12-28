@@ -259,7 +259,12 @@ class DataProfiler:
         # column headers with fewer rows than columns as genes-as-rows.
         header_gene_like = gene_like_header >= max(2, int(0.6 * len(header_rest))) if header_rest else False
         shape_is_transposed = bool(header_rest) and len(rows) < len(header_rest)
-        likely_transposed = header_gene_like and shape_is_transposed
+        # An explicit feature header (gene/feature/id) means columns are
+        # samples by declaration; short broad sample-panel matrices (e.g. 2
+        # genes × 6 samples T1..C3) must not be mistaken for transposed data.
+        likely_transposed = (
+            header_gene_like and shape_is_transposed and not feature_header
+        )
         if (
             (not first_numeric or feature_header)
             and rest_numeric_cols

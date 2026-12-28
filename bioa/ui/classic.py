@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.live import Live
 from rich.markdown import Markdown
 from rich.markup import escape
 from rich.panel import Panel
@@ -33,6 +34,7 @@ from bioa.services import (
     start_session,
 )
 from bioa.ui import render as R
+from bioa.ui.markdown_stream import render_streaming_markdown
 
 CLASSIC_HELP = """可用命令：
   /help                         显示帮助
@@ -46,11 +48,13 @@ CLASSIC_HELP = """可用命令：
   /reset [名称|ID] [--yes] [--purge-results]
                                 清空项目历史/任务/产物记录（保留项目）
   /files                        列出项目数据文件
+  /skills [名称]                查看技能库列表或某个技能的数据准备与使用指南
   /context                      显示项目上下文记忆
   /artifacts                    列出项目产物
   /tasks                        列出项目任务
   /attach <key>=<path>          为下一条消息附加输入文件
   /clear-attach                 清空待发送附件
+  /view [路径|文件名|ascii]     查看图片（原图协议优先；ascii 字符预览）
   /confirm                      确认待确认方案
   /cancel                       取消待确认方案
   /status                       显示运行状态
@@ -90,6 +94,44 @@ def turn_json_payload(turn: TurnResult) -> dict[str, Any]:
     }
 
 
+def _console_image_renderable(
+    image: dict[str, Any],
+    console: Console,
+    *,
+    width: int | None = None,
+    max_height: int | None = None,
+    ascii_mode: bool = False,
+):
+    """Render an image according to the actual console color capability."""
+    from bioa.ui.terminal_image import (
+        detect_image_color_mode,
+        render_terminal_image,
+    )
+
+    path = str(image.get("path") or "")
+    img_width = int(width or image.get("width") or 60)
+    img_height = int(max_height or image.get("max_height") or 24)
+    mode: str | None = None
+    if ascii_mode:
+        mode = "ascii"
+    elif getattr(console, "is_terminal", False):
+        color_system = getattr(console, "color_system", None)
+        mode = (
+            detect_image_color_mode(console_color_system=color_system)
+            if color_system
+            else "ascii"
+        )
+    return render_terminal_image(
+        path,
+        width=img_width,
+        max_height=img_height,
+        color_mode=mode,
+        console_color_system=getattr(console, "color_system", None)
+        if getattr(console, "is_terminal", False)
+        else None,
+    )
+
+
 def print_turn(
     turn: TurnResult,
     console: Console,
@@ -97,6 +139,7 @@ def print_turn(
     json_mode: bool = False,
     show_meta: bool = True,
     skip_answer: bool = False,
+    render_image: bool = True,
 ) -> None:
     if json_mode:
         console.print_json(json.dumps(turn_json_payload(turn), ensure_ascii=False, default=str))
@@ -133,7 +176,46 @@ def print_turn(
                 else:
                     console.print(Markdown(turn.assistant))
         if turn.image:
-            console.print(R.image_renderable(turn.image))
+            image = turn.image
+            name = image.get("name") or Path(str(image.get("path") or "")).name
+            path = image.get("path") or ""
+            native_protocol = None
+            if render_image:
+                try:
+                    from bioa.ui.terminal_image import detect_image_protocol
+
+                    detected = detect_image_protocol()
+                    if detected in ("kitty", "iterm2", "sixel"):
+                        native_protocol = detected
+                except Exception:
+                    native_protocol = None
+            if render_image:
+                # Always leave a visible inline preview in the scrollback;
+                # native-protocol terminals additionally open the original
+                # image full-screen.
+                if native_protocol:
+                    console.print(
+                        Text(
+                            f"🖼 {name}  ·  {native_protocol} 原生协议可用；"
+                            "以下为半块预览（交互模式可全屏查看原图）"
+                            + (f"\n{path}" if path else ""),
+                            style=R.MUTED,
+                        )
+                    )
+                console.print(_console_image_renderable(turn.image, console))
+            else:
+                mode = (
+                    f"{native_protocol} 原图模式（未做字符转换）"
+                    if native_protocol
+                    else "原图将在终端全屏显示（未做字符转换）"
+                )
+                console.print(
+                    Text(
+                        f"🖼 {name}  ·  {mode}"
+                        + (f"\n{path}" if path else ""),
+                        style=R.MUTED,
+                    )
+                )
         if turn.message_type == "result" and turn.artifacts:
             console.print(R.artifact_table(turn.artifacts))
     if show_meta:
@@ -184,6 +266,8 @@ class ClassicCLI:
         self._blank_session = bool(blank_session)
         self._stream_live = False
         self._streamed_text: list[str] = []
+        self._stream_live_obj: Live | None = None
+        self._stream_committed = False
         self._history_entries: list[str] = []
         self._readline: Any | None = None
         self.view = project_view(project.id, settings)
@@ -200,7 +284,7 @@ class ClassicCLI:
         "/help", "/cd", "/pwd", "/output", "/new", "/use", "/projects",
         "/delete", "/reset", "/files", "/context", "/artifacts", "/tasks",
         "/attach", "/clear-attach", "/confirm", "/cancel", "/status",
-        "/clear", "/exit", "/quit",
+        "/view", "/clear", "/exit", "/quit",
     )
 
     def _history_path(self) -> Path | None:
@@ -327,10 +411,40 @@ class ClassicCLI:
             body = body[:20000] + "\n…（输出过长，已截断）"
         self.console.print(Text(f"{header}\n{body}", style=R.TEXT))
 
+    def _stop_stream_live(self) -> None:
+        live = self._stream_live_obj
+        self._stream_live_obj = None
+        if live is not None:
+            try:
+                live.stop()
+            except Exception:
+                pass
+
+    def _update_stream_live(self) -> None:
+        if not self.console.is_terminal:
+            return
+        buffer = "".join(self._streamed_text)
+        renderable = render_streaming_markdown(
+            buffer, streaming=True, cursor="▍"
+        )
+        if self._stream_live_obj is None:
+            self._stream_live_obj = Live(
+                renderable,
+                console=self.console,
+                refresh_per_second=12,
+                transient=True,
+                vertical_overflow="visible",
+            )
+            self._stream_live_obj.start()
+        else:
+            self._stream_live_obj.update(renderable, refresh=True)
+
     def _on_progress(self, event: dict[str, Any]) -> None:
         etype = event.get("type")
         if etype == "stream_start":
+            self._stop_stream_live()
             self._stream_live = True
+            self._stream_committed = False
             self._streamed_text = []
             self.console.print(Text("⏺ ✻ BioA", style=f"bold {R.ACCENT}"))
             return
@@ -338,14 +452,14 @@ class ClassicCLI:
             text = str(event.get("text") or "")
             if text:
                 self._streamed_text.append(text)
-                self.console.print(Text(text, style=R.TEXT), end="", highlight=False)
-                try:
-                    self.console.file.flush()
-                except Exception:
-                    pass
+                self._update_stream_live()
             return
         if etype == "stream_end":
-            self.console.print()
+            self._stop_stream_live()
+            streamed = "".join(self._streamed_text)
+            if self.console.is_terminal and streamed.strip():
+                self.console.print(Markdown(streamed))
+                self._stream_committed = True
             return
         if etype == "usage":
             return
@@ -444,6 +558,72 @@ class ClassicCLI:
                 )
             )
 
+    def _cmd_view(self, arg: str) -> None:
+        from bioa.execution.image_view import image_descriptor, resolve_project_image
+        from bioa.ui.terminal_image import (
+            show_image_viewer_terminal,
+        )
+
+        tokens = arg.split()
+        ascii_mode = False
+        target_parts: list[str] = []
+        for token in tokens:
+            lowered = token.lower()
+            if lowered in ("ascii", "字符", "text"):
+                ascii_mode = True
+            elif lowered in ("halfblock", "block", "blocks", "半块"):
+                continue
+            else:
+                target_parts.append(token)
+        target = " ".join(target_parts).strip().strip('"').strip("'")
+        path: Path | None = None
+        if target:
+            candidate = Path(target).expanduser()
+            if candidate.is_file():
+                path = candidate.resolve()
+        if path is None:
+            try:
+                from bioa.db import base as db_base
+                from bioa.db.models import Project
+
+                root = self.project.data_root or os.getcwd()
+                with db_base.SessionLocal() as db:
+                    project = db.get(Project, self.project.id)
+                    if project is not None:
+                        resolved, error = resolve_project_image(
+                            target or "查看最新图片",
+                            db=db,
+                            project=project,
+                            roots=[str(root)],
+                        )
+                        if resolved is None and error:
+                            self.console.print(error)
+                            return
+                        path = resolved
+            except Exception as exc:
+                self.console.print(f"查找图片失败：{exc}")
+                return
+        if path is None:
+            self.console.print("当前没有可查看的图片。用法: /view [路径|ascii]")
+            return
+        image = image_descriptor(path)
+        width = max(20, min(100, int(self.console.width or 80) - 2))
+        self.console.print(
+            _console_image_renderable(
+                image,
+                self.console,
+                width=width,
+                max_height=40,
+                ascii_mode=ascii_mode,
+            )
+        )
+        if ascii_mode:
+            return
+        try:
+            show_image_viewer_terminal(image)
+        except Exception:
+            pass
+
     def _prompt(self) -> str:
         root = self.project.data_root or str(Path.cwd())
         label = Path(root).name or root
@@ -495,6 +675,9 @@ class ClassicCLI:
             if line == "/cd" or line.startswith("/cd "):
                 self._cmd_cd(line[3:].strip())
                 continue
+            if line == "/view" or line.startswith("/view "):
+                self._cmd_view(line[5:].strip())
+                continue
             if line.startswith("!"):
                 self._run_shell_command(line[1:].strip())
                 continue
@@ -519,6 +702,7 @@ class ClassicCLI:
                     progress=self._on_progress,
                 )
             except Exception as exc:
+                self._stop_stream_live()
                 if self._stream_live:
                     self.console.print()
                     self._stream_live = False
@@ -526,25 +710,34 @@ class ClassicCLI:
                 continue
             streamed = "".join(self._streamed_text)
             live = self._stream_live
+            committed = self._stream_committed
             self._stream_live = False
+            self._stream_committed = False
             self._streamed_text = []
-            if (
-                live
-                and streamed.strip()
-                and streamed.strip() == (turn.assistant or "").strip()
-            ):
-                print_turn(turn, self.console, skip_answer=True)
-            else:
-                if live:
-                    self.console.print()
-                print_turn(turn, self.console)
-            if (
+            fullscreen_image = bool(
                 turn.image
                 and turn.intent == "display_image"
                 and self.settings.env != "test"
                 and os.environ.get("BIOA_IMAGE_FULLSCREEN", "1").strip().lower()
                 not in ("0", "false", "no", "off")
+            )
+            if (
+                live
+                and committed
+                and streamed.strip()
+                and streamed.strip() == (turn.assistant or "").strip()
             ):
+                print_turn(
+                    turn,
+                    self.console,
+                    skip_answer=True,
+                    render_image=True,
+                )
+            else:
+                if live and not committed:
+                    self.console.print()
+                print_turn(turn, self.console, render_image=True)
+            if fullscreen_image:
                 try:
                     from bioa.ui.terminal_image import show_image_viewer_terminal
 
@@ -561,6 +754,7 @@ class ClassicCLI:
             "/info": "/status",
             "/cwd": "/cd",
             "/pwd": "/cd",
+            "/skill": "/skills",
         }.get(cmd, cmd)
         arg = parts[1].strip() if len(parts) > 1 else ""
         try:
@@ -609,6 +803,8 @@ class ClassicCLI:
             elif cmd == "/files":
                 self._refresh()
                 self.console.print(R.files_renderable(self.view))
+            elif cmd == "/skills":
+                self._cmd_skills(arg)
             elif cmd == "/context":
                 self._refresh()
                 self.console.print(R.context_renderable(self.view))
@@ -650,6 +846,46 @@ class ClassicCLI:
             raise
         except Exception as exc:
             self.console.print(Text(f"命令失败：{exc}", style=R.ERROR))
+
+    def _cmd_skills(self, arg: str) -> None:
+        """List skills or show the data-prep/usage guide for one skill."""
+        from bioa.agent.skill_guide import format_skill_catalog, format_skill_guide
+        from bioa.skills.registry import discover
+
+        try:
+            registry = discover(
+                self.settings.skills_dir,
+                extra_dirs=[getattr(self.settings, "community_skills_dir", "")],
+            )
+        except Exception as exc:
+            self.console.print(Text(f"无法加载技能库：{exc}", style=R.ERROR))
+            return
+        name = arg.strip()
+        if not name:
+            self.console.print(Markdown(format_skill_catalog(registry)))
+            return
+        if name not in registry:
+            lowered = name.lower()
+            matches = [n for n in registry.names() if lowered in n.lower()]
+            if len(matches) == 1:
+                name = matches[0]
+            else:
+                hint = f"；名称相近的技能：{', '.join(matches)}" if matches else ""
+                self.console.print(
+                    Text(
+                        f"未知技能：{name!r}。输入 /skills 查看可用技能列表{hint}",
+                        style=R.WARNING,
+                    )
+                )
+                return
+        self.console.print(
+            Markdown(
+                format_skill_guide(
+                    registry.get(name),
+                    data_root=self.project.data_root,
+                )
+            )
+        )
 
     def _cmd_cleanup(self, cmd: str, arg: str) -> None:
         flags = {"--yes", "-y", "--purge-results"}

@@ -28,6 +28,7 @@ from bioa.execution.adapters import (
     read_table,
     read_table_sample,
 )
+from bioa.data.column_mapping import apply_column_mapping
 from bioa.data.group_table import (
     choose_group_column,
     detect_sample_group_columns,
@@ -2456,6 +2457,7 @@ def prepare_input_adaptation(
     enforce_method_safety: bool = True,
     sample_selection: dict[str, Any] | None = None,
     group_selection: dict[str, Any] | None = None,
+    column_mapping: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run pre-flight; if needed apply plans and re-validate normalized copies.
 
@@ -2466,6 +2468,9 @@ def prepare_input_adaptation(
     a deterministic pre-analysis QC gate runs on the resulting inputs; any
     BLOCKER aborts before proposal/execution.
 
+    ``column_mapping`` (user-declared ``{source_column: target_column}``) is
+    applied first as a deterministic ``rename_columns`` stage on normalized
+    copies, so fixed skill scripts receive the column names they require.
     ``sample_selection`` (from natural-language parsing; ``group_selection``
     is a backward-compatible alias) deterministically subsets the group table
     and expression matrix to the requested groups/samples before any format
@@ -2480,14 +2485,45 @@ def prepare_input_adaptation(
         qc_params.pop("inference_type", None)
 
     working_inputs: dict[str, str | Path] = dict(inputs)
-    selection_records: list[dict[str, Any]] = []
+    mapping_records: list[dict[str, Any]] = []
+    column_mapping_info: dict[str, Any] | None = None
+    if column_mapping:
+        try:
+            (
+                working_inputs,
+                mapping_records,
+                column_mapping_info,
+            ) = apply_column_mapping(working_inputs, out_dir, column_mapping)
+        except (AdapterError, OSError, ValueError) as exc:
+            advice = [
+                "确认用户声明的源列名与数据表头一致（区分大小写/空白；可用 "
+                "`BioA --inspect-data <文件>` 查看列名与取值）。",
+                "列映射写法示例：“a1就是sab, a2就是abc” 或 "
+                "“rename a1 to sab, map a2 to abc”。",
+                "目标列名应为分析技能脚本要求的列名；原始文件保持只读，"
+                "映射结果写入规范化副本并记录在 provenance 中。",
+            ]
+            msg = (
+                f"列映射应用失败：{exc}\n处理建议：\n"
+                + "\n".join(f"{i}. {line}" for i, line in enumerate(advice, 1))
+            )
+            return {
+                "status": "blocked",
+                "report": {"status": "blocked", "inputs": {}, "question": msg},
+                "records": [],
+                "paths": {},
+                "question": msg,
+                "advice": advice,
+            }
+    selection_records: list[dict[str, Any]] = list(mapping_records)
     selection_info: dict[str, Any] | None = None
     if selection:
         selection_error: Exception | None = None
         try:
-            working_inputs, selection_records, selection_info = _apply_sample_selection(
+            working_inputs, sel_records, selection_info = _apply_sample_selection(
                 contract, working_inputs, out_dir, selection
             )
+            selection_records = list(mapping_records) + list(sel_records)
         except (AdapterError, OSError, ValueError) as exc:
             selection_error = exc
             # Some non-conforming inputs (e.g. wide group indicator tables,
@@ -2519,7 +2555,11 @@ def prepare_input_adaptation(
                         )
                     )
                     working_inputs = retry_inputs
-                    selection_records = list(pre_records) + list(retry_records)
+                    selection_records = (
+                        list(mapping_records)
+                        + list(pre_records)
+                        + list(retry_records)
+                    )
                     selection_info = retry_info
                     selection_error = None
             except (AdapterError, OSError, ValueError) as pre_exc:
@@ -2541,10 +2581,14 @@ def prepare_input_adaptation(
             return {
                 "status": "blocked",
                 "report": {"status": "blocked", "inputs": {}, "question": msg},
-                "records": [],
+                "records": list(mapping_records),
                 "paths": {},
                 "question": msg,
                 "advice": advice,
+                **(
+                    {"column_mapping": column_mapping_info}
+                    if column_mapping_info else {}
+                ),
             }
 
     selection_context = ""
@@ -2624,6 +2668,10 @@ def prepare_input_adaptation(
             "paths": {},
             "question": msg,
             **({"selection": selection_info or selection} if selection else {}),
+            **(
+                {"column_mapping": column_mapping_info}
+                if column_mapping_info else {}
+            ),
         }
     report = profile_contract_inputs(contract, working_inputs, params=qc_params)
     apply_duplicate_gene_policy(
@@ -2654,6 +2702,10 @@ def prepare_input_adaptation(
                 "question": question,
                 "pre_qc": qc.to_dict(),
                 **({"selection": selection_info or selection} if selection else {}),
+                **(
+                    {"column_mapping": column_mapping_info}
+                    if column_mapping_info else {}
+                ),
             }
         result = {
             "status": "adapted" if selection_records else "ok",
@@ -2669,6 +2721,8 @@ def prepare_input_adaptation(
         }
         if selection_info is not None:
             result["selection"] = selection_info
+        if column_mapping_info is not None:
+            result["column_mapping"] = column_mapping_info
         return result
     if report["status"] == "blocked":
         original_report = report
@@ -2715,6 +2769,8 @@ def prepare_input_adaptation(
                                 or "执行前科学 QC 阻断。"
                             )
                             qc_result["selection"] = selection_info or selection
+                        if column_mapping_info is not None:
+                            qc_result["column_mapping"] = column_mapping_info
                         return qc_result
                     result = {
                         "status": "adapted",
@@ -2731,6 +2787,8 @@ def prepare_input_adaptation(
                     }
                     if selection_info is not None:
                         result["selection"] = selection_info
+                    if column_mapping_info is not None:
+                        result["column_mapping"] = column_mapping_info
                     return result
             except (AdapterError, OSError, ValueError):
                 pass
@@ -2746,6 +2804,10 @@ def prepare_input_adaptation(
             ),
             "advice": original_report.get("advice") or [],
             **({"selection": selection_info or selection} if selection else {}),
+            **(
+                {"column_mapping": column_mapping_info}
+                if column_mapping_info else {}
+            ),
         }
     plans = {
         key: item.get("plan") or []
@@ -2757,9 +2819,13 @@ def prepare_input_adaptation(
         return {
             "status": "blocked",
             "report": report,
-            "records": [],
+            "records": list(selection_records),
             "paths": {},
             "question": f"输入自动适配失败：{exc}",
+            **(
+                {"column_mapping": column_mapping_info}
+                if column_mapping_info else {}
+            ),
         }
     for record in records:
         entry = (report.get("inputs") or {}).get(record["input"]) or {}
@@ -2785,6 +2851,10 @@ def prepare_input_adaptation(
             "records": combined_records,
             "paths": {},
             "question": question,
+            **(
+                {"column_mapping": column_mapping_info}
+                if column_mapping_info else {}
+            ),
         }
     req_blocked = _check_subset_requirements(mapping, records=combined_records)
     if req_blocked is not None:
@@ -2798,6 +2868,8 @@ def prepare_input_adaptation(
                 qc_result.get("question") or "执行前科学 QC 阻断。"
             )
             qc_result["selection"] = selection_info or selection
+        if column_mapping_info is not None:
+            qc_result["column_mapping"] = column_mapping_info
         return qc_result
     result = {
         "status": "adapted",
@@ -2813,6 +2885,8 @@ def prepare_input_adaptation(
     }
     if selection_info is not None:
         result["selection"] = selection_info
+    if column_mapping_info is not None:
+        result["column_mapping"] = column_mapping_info
     return result
 
 

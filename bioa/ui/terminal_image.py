@@ -1,14 +1,19 @@
-"""Render raster images as truecolor half-block art inside the terminal.
+"""Render raster images as half-block art inside the terminal.
 
-The rendered glyph grid is bounded by a fixed display box (60×24 character
-cells by default) so figures always occupy a predictable amount of screen space
-in both the Textual TUI and classic CLI, regardless of source resolution.
+Pure-Python, zero system dependencies: Pillow decodes/resizes images and the
+renderer emits Unicode upper-half-block cells (``▀``) with adaptive color depth
+(24-bit truecolor, xterm-256, 16-color ANSI, or ASCII luminance fallback).  The
+rendered glyph grid is bounded by a fixed display box (60×24 character cells
+by default) so figures always occupy a predictable amount of screen space in
+both the Textual TUI and classic CLI, regardless of source resolution.
 """
 
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
+import logging
 import os
 import re
 import select
@@ -18,7 +23,9 @@ import termios
 import time
 import tty
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+logger = logging.getLogger("bioa.terminal_image")
 
 from rich.text import Text
 
@@ -50,12 +57,127 @@ def _hex(color: tuple[int, int, int]) -> str:
     return f"#{color[0]:02x}{color[1]:02x}{color[2]:02x}"
 
 
+_XTERM_16: tuple[tuple[int, int, int], ...] = (
+    (0, 0, 0), (205, 0, 0), (0, 205, 0), (205, 205, 0),
+    (0, 0, 238), (205, 0, 205), (0, 205, 205), (229, 229, 229),
+    (127, 127, 127), (255, 0, 0), (0, 255, 0), (255, 255, 0),
+    (92, 92, 255), (255, 0, 255), (0, 255, 255), (255, 255, 255),
+)
+
+
+def _xterm_256_palette() -> tuple[tuple[int, int, int], ...]:
+    palette: list[tuple[int, int, int]] = list(_XTERM_16)
+    levels = (0, 95, 135, 175, 215, 255)
+    for r in levels:
+        for g in levels:
+            for b in levels:
+                palette.append((r, g, b))
+    for i in range(24):
+        v = 8 + i * 10
+        palette.append((v, v, v))
+    return tuple(palette)
+
+
+_XTERM_256 = _xterm_256_palette()
+
+
+def detect_image_color_mode(
+    *,
+    env: dict[str, str] | None = None,
+    console_color_system: str | None = None,
+    force_ascii: bool = False,
+) -> str:
+    """Choose an image rendering color mode for the active terminal.
+
+    Returns ``truecolor``, ``256``, ``16`` or ``ascii``.  Images always remain
+    visible even on terminals that ignore 24-bit SGR sequences or have colors
+    disabled entirely.
+    """
+    if force_ascii:
+        return "ascii"
+    environ = os.environ if env is None else env
+    explicit = (
+        environ.get("BIOA_IMAGE_COLOR")
+        or environ.get("BIOA_IMAGE_COLOR_MODE")
+        or ""
+    ).strip().lower()
+    aliases = {
+        "truecolor": "truecolor", "true": "truecolor", "24bit": "truecolor",
+        "24-bit": "truecolor", "rgb": "truecolor",
+        "256": "256", "256color": "256", "eight_bit": "256", "8bit": "256",
+        "16": "16", "16color": "16", "standard": "16", "ansi": "16",
+        "ascii": "ascii", "mono": "ascii", "text": "ascii", "none": "ascii",
+        "off": "ascii", "0": "ascii",
+    }
+    if explicit in aliases:
+        return aliases[explicit]
+    if console_color_system is not None:
+        cs = str(console_color_system).strip().lower()
+        if cs in ("truecolor", "24bit", "24-bit", "auto"):
+            return "truecolor"
+        if "256" in cs or "eight" in cs:
+            return "256"
+        if cs in ("standard", "16", "16color"):
+            return "16"
+        if cs in ("none", ""):
+            return "ascii"
+    if str(environ.get("NO_COLOR") or "").strip():
+        return "ascii"
+    term = str(environ.get("TERM") or "").strip().lower()
+    if term in ("dumb", "unknown"):
+        return "ascii"
+    textual = str(environ.get("TEXTUAL_COLOR_SYSTEM") or "").strip().lower()
+    if textual:
+        return aliases.get(textual, "truecolor")
+    colorterm = str(environ.get("COLORTERM") or "").strip().lower()
+    if colorterm in ("truecolor", "24bit", "24-bit"):
+        return "truecolor"
+    term_program = str(environ.get("TERM_PROGRAM") or "").strip().lower()
+    if term_program in (
+        "iterm.app", "wezterm", "vscode", "ghostty", "kitty", "hyper", "tabby",
+    ):
+        return "truecolor"
+    if any(
+        marker in term
+        for marker in ("kitty", "alacritty", "wezterm", "foot", "direct", "contour")
+    ):
+        return "truecolor"
+    if "256color" in term or term.startswith(("screen", "tmux")) or environ.get("TMUX"):
+        return "256"
+    if term in ("", "xterm"):
+        # Modern SSH terminals usually support at least 256 colors; never drop
+        # to a blank no-color image just because TERM is minimal.
+        return "256"
+    return "16"
+
+
+def _nearest_color(
+    color: tuple[int, int, int],
+    palette: tuple[tuple[int, int, int], ...],
+    cache: dict[tuple[int, int, int], int],
+) -> int:
+    cached = cache.get(color)
+    if cached is not None:
+        return cached
+    r, g, b = color
+    best_idx = 0
+    best_dist = None
+    for idx, (pr, pg, pb) in enumerate(palette):
+        dist = (r - pr) * (r - pr) + (g - pg) * (g - pg) + (b - pb) * (b - pb)
+        if best_dist is None or dist < best_dist:
+            best_dist = dist
+            best_idx = idx
+    cache[color] = best_idx
+    return best_idx
+
+
 def render_image_text(
     path: str | Path,
     *,
     width: int = DEFAULT_WIDTH,
     max_height: int = DEFAULT_MAX_HEIGHT,
     background: str = DEFAULT_BACKGROUND,
+    color_mode: str = "truecolor",
 ) -> Text:
     """Render an image file into a Rich :class:`Text` of half-block cells."""
     p = Path(path).expanduser()
@@ -95,6 +217,23 @@ def render_image_text(
     pixels = rgb.load()
 
     text = Text(no_wrap=True, overflow="crop")
+    mode = str(color_mode or "truecolor").strip().lower()
+    palette = None
+    cache: dict[tuple[int, int, int], int] = {}
+    if mode in ("256", "256color"):
+        palette = _XTERM_256
+        mode = "256"
+    elif mode in ("16", "standard", "ansi", "16color"):
+        palette = _XTERM_16
+        mode = "16"
+    else:
+        mode = "truecolor"
+
+    def _style(color: tuple[int, int, int]) -> str:
+        if palette is None:
+            return _hex(color)
+        return f"color({_nearest_color(color, palette, cache)})"
+
     for row in range(rows):
         if row:
             text.append("\n")
@@ -103,11 +242,108 @@ def render_image_text(
         for col in range(cols):
             top = pixels[col, top_y]
             bottom = pixels[col, bottom_y]
+            if mode == "truecolor":
+                style = f"{_hex(top)} on {_hex(bottom)}"
+            else:
+                style = f"{_style(top)} on {_style(bottom)}"
             text.append(
                 "▀",
-                style=f"{_hex(top)} on {_hex(bottom)}",
+                style=style,
             )
     return text
+
+
+def render_ascii_image(
+    path: str | Path,
+    *,
+    width: int = DEFAULT_WIDTH,
+    max_height: int = DEFAULT_MAX_HEIGHT,
+    background: str = DEFAULT_BACKGROUND,
+) -> Text:
+    """Render an image as monochrome ASCII art.
+
+    A last-resort fallback for terminals that cannot display 24-bit colour
+    half-block cells: every character cell is still clearly visible.
+    """
+    p = Path(path).expanduser()
+    try:
+        from PIL import Image, ImageOps
+    except Exception as exc:  # pragma: no cover - dependency is declared
+        return Text(f"无法渲染图片（缺少 Pillow）：{exc}", style=_ERROR)
+    if not p.is_file():
+        return Text(f"图片文件不存在：{p}", style=_ERROR)
+    try:
+        with Image.open(p) as opened:
+            opened.load()
+            rgba = opened.convert("RGBA")
+    except Exception as exc:
+        return Text(f"无法读取图片 {p.name}：{exc}", style=_ERROR)
+    bg = background.lstrip("#")
+    try:
+        bg_rgb = (int(bg[0:2], 16), int(bg[2:4], 16), int(bg[4:6], 16))
+    except Exception:
+        bg_rgb = (20, 20, 19)
+    canvas = Image.new("RGBA", rgba.size, (*bg_rgb, 255))
+    canvas.alpha_composite(rgba)
+    src_w, src_h = canvas.size
+    cols, rows = _fit_cells(src_w, src_h, width, max_height)
+    # Character cells are taller than wide; sample 2 vertical pixels per cell
+    # then average down to one luminance per character.
+    try:
+        resample = getattr(Image, "Resampling", Image).BILINEAR
+    except Exception:  # pragma: no cover - very old Pillow
+        resample = getattr(Image, "BILINEAR", 2)
+    gray = ImageOps.grayscale(
+        canvas.convert("RGB").resize((cols, rows), resample)
+    )
+    ramp = " .:-=+*#%@"
+    pixels = gray.load()
+    text = Text(no_wrap=True, overflow="crop")
+    for row in range(rows):
+        if row:
+            text.append("\n")
+        for col in range(cols):
+            value = pixels[col, row]
+            idx = min(len(ramp) - 1, max(0, int(value * len(ramp) / 256)))
+            text.append(ramp[idx], style="#E8E6E3")
+    return text
+
+
+def render_terminal_image(
+    path: str | Path,
+    *,
+    width: int = DEFAULT_WIDTH,
+    max_height: int = DEFAULT_MAX_HEIGHT,
+    background: str = DEFAULT_BACKGROUND,
+    color_mode: str | None = None,
+    console_color_system: str | None = None,
+    force_ascii: bool = False,
+) -> Text:
+    """Render an image with automatic color-depth fallback.
+
+    On color-capable terminals this is a truecolor/256/16-color half-block
+    preview; on color-less terminals (TERM=dumb, NO_COLOR, explicit ascii
+    override) it automatically switches to visible luminance ASCII art.
+    """
+    mode = (
+        str(color_mode).strip().lower()
+        if color_mode is not None
+        else detect_image_color_mode(
+            console_color_system=console_color_system,
+            force_ascii=force_ascii,
+        )
+    )
+    if mode in ("ascii", "mono", "text", "none"):
+        return render_ascii_image(
+            path, width=width, max_height=max_height, background=background
+        )
+    return render_image_text(
+        path,
+        width=width,
+        max_height=max_height,
+        background=background,
+        color_mode=mode,
+    )
 
 
 def image_renderable(
@@ -115,6 +351,7 @@ def image_renderable(
     *,
     width: int | None = None,
     max_height: int | None = None,
+    color_mode: str | None = None,
 ) -> Text:
     """Render a backend image descriptor into a Rich renderable."""
     if not isinstance(image, dict):
@@ -122,10 +359,11 @@ def image_renderable(
     raw_path = image.get("path")
     if not raw_path:
         return Text("（图片路径缺失）", style=_ERROR)
-    return render_image_text(
+    return render_terminal_image(
         str(raw_path),
         width=int(width or image.get("width") or DEFAULT_WIDTH),
         max_height=int(max_height or image.get("max_height") or DEFAULT_MAX_HEIGHT),
+        color_mode=color_mode,
     )
 
 
@@ -159,6 +397,12 @@ def detect_image_protocol(env: dict[str, str] | None = None) -> str:
     )
     if detected in aliases:
         return aliases[detected]
+    # Inside tmux/screen the outer terminal's env markers are forwarded but
+    # raw graphics escapes are usually swallowed unless passthrough is enabled.
+    # Fail safe to the always-visible inline half-block viewer unless the user
+    # explicitly forces a protocol (which is then wrapped for tmux passthrough).
+    if environ.get("TMUX") or environ.get("STY"):
+        return "halfblock"
     term = environ.get("TERM", "").lower()
     term_program = environ.get("TERM_PROGRAM", "").lower()
     lc_terminal = environ.get("LC_TERMINAL", "").lower()
@@ -170,36 +414,84 @@ def detect_image_protocol(env: dict[str, str] | None = None) -> str:
     ):
         return "kitty"
     if (
-        term_program in ("iterm.app", "wezterm")
+        term_program in ("iterm.app", "wezterm", "warpterminal")
         or lc_terminal in ("iterm2", "wezterm")
         or environ.get("ITERM_SESSION_ID")
+        or environ.get("WEZTERM_EXECUTABLE")
     ):
         return "iterm2"
-    if "sixel" in term or term_program in ("mlterm",):
+    if (
+        "sixel" in term
+        or term_program in ("mlterm",)
+        or any(marker in term for marker in ("foot", "contour", "mlterm"))
+    ):
         return "sixel"
     return "halfblock"
 
 
+def _tmux_enabled() -> bool:
+    return bool(os.environ.get("TMUX"))
+
+
+def _graphics_write(fd: int, data: bytes) -> None:
+    """Write a native graphics payload, wrapping it for tmux passthrough.
+
+    Inside tmux, escape sequences sent straight to the pty are consumed by
+    tmux itself.  ``DCS tmux; ... ST`` with doubled ESC bytes passes the
+    payload through to the outer terminal when ``allow-passthrough`` is on
+    (the default in recent tmux).  Even when passthrough is disabled the
+    wrapper is simply an unknown DCS sequence and the inline half-block
+    fallback in the transcript remains visible.
+    """
+    if _tmux_enabled():
+        data = b"\x1bPtmux;" + data.replace(b"\x1b", b"\x1b\x1b") + b"\x1b\\"
+    os.write(fd, data)
+
+
+def _termios_inputs() -> tuple[int, int, Any, Any] | None:
+    """Return usable (fd_in, fd_out, in_stream, out_stream) for a terminal."""
+    try:
+        in_stream = sys.__stdin__
+        fd_in = in_stream.fileno()
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not os.isatty(fd_in):
+        return None
+    for stream in (sys.__stdout__, sys.__stderr__):
+        try:
+            fd_out = stream.fileno()
+        except (OSError, ValueError, AttributeError):
+            continue
+        if os.isatty(fd_out):
+            return fd_in, fd_out, in_stream, stream
+    return None
+
+
+_PROBE_DONE = False
+
+
 def probe_image_protocol(timeout: float = 0.35) -> str | None:
     """Ask the terminal for DA1 / Kitty-graphics support before starting TUI."""
+    global _PROBE_DONE
     if os.environ.get("BIOA_IMAGE_PROTOCOL") or os.environ.get(
         "BIOA_TERMINAL_IMAGE_PROTOCOL"
     ):
         return None
+    _PROBE_DONE = True
     try:
-        fd_in = sys.__stdin__.fileno()
-        fd_out = sys.__stdout__.fileno()
-        if not (os.isatty(fd_in) and os.isatty(fd_out)):
+        fds = _termios_inputs()
+        if fds is None:
             return None
+        fd_in, fd_out, _in_stream, _out_stream = fds
         old = termios.tcgetattr(fd_in)
         tty.setcbreak(fd_in)
+        data = b""
         try:
             # DA1 (sixel terminals report parameter 4) + Kitty graphics query.
             os.write(
                 fd_out,
                 b"\x1b[c\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
             )
-            data = b""
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 remaining = max(0.0, deadline - time.monotonic())
@@ -231,6 +523,24 @@ def probe_image_protocol(timeout: float = 0.35) -> str | None:
     return None
 
 
+def ensure_image_protocol_probed() -> str | None:
+    """Probe once on demand (e.g. classic mode or when launch probe failed)."""
+    global _PROBE_DONE
+    if (
+        os.environ.get("BIOA_IMAGE_PROTOCOL")
+        or os.environ.get("BIOA_TERMINAL_IMAGE_PROTOCOL")
+        or os.environ.get("BIOA_DETECTED_IMAGE_PROTOCOL")
+    ):
+        return os.environ.get("BIOA_DETECTED_IMAGE_PROTOCOL") or None
+    if _PROBE_DONE:
+        return None
+    detected = probe_image_protocol()
+    _PROBE_DONE = True
+    if detected:
+        os.environ["BIOA_DETECTED_IMAGE_PROTOCOL"] = detected
+    return detected
+
+
 def _load_rgb(path: Path):
     from PIL import Image
 
@@ -242,19 +552,41 @@ def _load_rgb(path: Path):
         return bg.convert("RGB")
 
 
+def _original_image_bytes(path: Path) -> bytes:
+    """Return the original file bytes unchanged (for native image protocols)."""
+    return path.read_bytes()
+
+
 def _encode_png_bytes(path: Path) -> bytes:
+    """Return PNG bytes for protocols that require PNG format.
+
+    PNG files are sent byte-for-byte unchanged (no resize, crop, color or
+    metadata modification).  Other formats are converted to PNG only because
+    the Kitty protocol's ``f=100`` payload is defined as PNG.
+    """
     from PIL import Image
 
-    suffix = path.suffix.lower()
-    if suffix in (".png", ".jpg", ".jpeg", ".webp") and path.is_file():
+    if path.suffix.lower() == ".png" and path.is_file():
         try:
-            return path.read_bytes()
+            return _original_image_bytes(path)
         except OSError:
             pass
-    rgb = _load_rgb(path)
-    buf = io.BytesIO()
-    rgb.save(buf, format="PNG")
-    return buf.getvalue()
+    with Image.open(path) as opened:
+        opened.load()
+        rgb = opened.convert("RGBA")
+        buf = io.BytesIO()
+        rgb.save(buf, format="PNG")
+        return buf.getvalue()
+
+
+def _iterm_image_bytes(path: Path) -> bytes:
+    """Send original bytes for formats iTerm2 inline images support natively."""
+    if path.suffix.lower() in (".png", ".jpg", ".jpeg", ".gif") and path.is_file():
+        try:
+            return _original_image_bytes(path)
+        except OSError:
+            pass
+    return _encode_png_bytes(path)
 
 
 def _encode_sixel(rgb: Any, *, max_colors: int = 256) -> bytes:
@@ -320,19 +652,36 @@ def _write_halfblock_fullscreen(fd: int, path: Path, cols: int, rows: int) -> No
     color_system = os.environ.get("TEXTUAL_COLOR_SYSTEM", "").strip().lower()
     if color_system not in ("truecolor", "256", "standard"):
         color_system = "truecolor"
-    renderable = render_image_text(
-        path, width=max(8, cols), max_height=max(4, rows)
+    mode = detect_image_color_mode(console_color_system=color_system)
+    if mode == "ascii":
+        color_system = None
+    renderable = render_terminal_image(
+        path,
+        width=max(8, cols),
+        max_height=max(4, rows),
+        color_mode=mode,
     )
     stream = sys.__stdout__
+    for candidate in (sys.__stdout__, sys.__stderr__):
+        try:
+            if candidate.fileno() == fd:
+                stream = candidate
+                break
+        except (OSError, ValueError, AttributeError):
+            continue
+    force_terminal = bool(getattr(stream, "isatty", lambda: False)())
     console = Console(
         file=stream,
-        force_terminal=True,
-        color_system=color_system,
+        force_terminal=force_terminal,
+        color_system=color_system if force_terminal else None,
         width=cols,
         highlight=False,
     )
     console.print(renderable, end="")
-    stream.flush()
+    try:
+        stream.flush()
+    except Exception:
+        pass
 
 
 def _write_kitty_fullscreen(
@@ -343,7 +692,7 @@ def _write_kitty_fullscreen(
     top = max(1, (rows - box_rows) // 2 + 1)
     os.write(fd, f"\x1b[{top};{left}H".encode("ascii"))
     encoded = base64.b64encode(_encode_png_bytes(path)).decode("ascii")
-    chunks = [encoded[i : i + 4096] for i in range(0, len(encoded), 4096)]
+    chunks = [encoded[i : i + 4000] for i in range(0, len(encoded), 4000)]
     for idx, chunk in enumerate(chunks):
         more = 1 if idx < len(chunks) - 1 else 0
         if idx == 0:
@@ -352,20 +701,20 @@ def _write_kitty_fullscreen(
             )
         else:
             header = f"\x1b_Gm={more};"
-        os.write(fd, (header + chunk + "\x1b\\").encode("ascii"))
+        _graphics_write(fd, (header + chunk + "\x1b\\").encode("ascii"))
 
 
 def _write_iterm_fullscreen(
     fd: int, path: Path, cols: int, rows: int, box: tuple[int, int]
 ) -> None:
     box_cols, box_rows = box
-    data = _encode_png_bytes(path)
+    data = _iterm_image_bytes(path)
     payload = base64.b64encode(data).decode("ascii")
     line = (
         f"\x1b]1337;File=inline=1;preserveAspectRatio=1;size={len(data)};"
         f"width={box_cols};height={box_rows}:{payload}\x07"
     )
-    os.write(fd, line.encode("ascii"))
+    _graphics_write(fd, line.encode("ascii"))
 
 
 def _write_sixel_fullscreen(
@@ -383,41 +732,91 @@ def _write_sixel_fullscreen(
     left = max(0, (cols - box[0]) // 2)
     top = max(0, (rows - box[1]) // 2)
     os.write(fd, f"\x1b[{top + 1};{left + 1}H".encode("ascii"))
-    os.write(fd, seq)
+    _graphics_write(fd, seq)
 
 
-def _run_image_viewer(image: dict[str, Any]) -> None:
+def _wait_for_viewer_key(fd_in: int) -> None:
+    """Block until the user presses a key, ignoring terminal query replies."""
+    while True:
+        ready, _, _ = select.select([fd_in], [], [], None)
+        if not ready:
+            continue
+        try:
+            first = os.read(fd_in, 1)
+        except (OSError, BlockingIOError):
+            return
+        if not first:
+            return
+        if first != b"\x1b":
+            return
+        # ESC: either a key press or the start of an escape reply/sequence.
+        extra_ready, _, _ = select.select([fd_in], [], [], 0.03)
+        if not extra_ready:
+            return
+        try:
+            rest = os.read(fd_in, 64)
+        except (OSError, BlockingIOError):
+            return
+        if not rest:
+            return
+        # Terminal-generated replies (CPR, DA1, kitty graphics, OSC, XTVERSION)
+        # are not user key presses; keep waiting.  An arrow key (ESC [ A...)
+        # still closes the viewer.
+        if (
+            rest[:1] in (b"?", b"G", b"]", b"P", b">")
+            or rest[:1].isdigit()
+            or re.match(rb"\[[0-9;]*[Rc$y]", rest)
+        ):
+            continue
+        return
+
+
+def _run_image_viewer(
+    image: dict[str, Any],
+    *,
+    fd_in: int | None = None,
+    fd_out: int | None = None,
+    protocol: str | None = None,
+) -> str | None:
+    """Display one image full-screen using the best terminal graphics protocol."""
     raw_path = image.get("path") if isinstance(image, dict) else None
     if not raw_path:
-        return
+        return None
     path = Path(str(raw_path)).expanduser()
     if not path.is_file():
-        return
-    try:
-        fd_in = sys.__stdin__.fileno()
-        fd_out = sys.__stdout__.fileno()
-        if not (os.isatty(fd_in) and os.isatty(fd_out)):
-            return
-    except (OSError, ValueError):
-        return
-    protocol = detect_image_protocol()
+        return None
+    if fd_in is None or fd_out is None:
+        fds = _termios_inputs()
+        if fds is None:
+            return None
+        fd_in, fd_out, _in_stream, _out_stream = fds
+    if protocol is None:
+        protocol = detect_image_protocol()
+        if protocol == "halfblock":
+            # Terminals often leave TERM=xterm even when they implement Sixel.
+            # Probe on demand (only when the TUI is suspended / no other
+            # component is reading stdin) before falling back to blocks.
+            detected = ensure_image_protocol_probed()
+            if detected:
+                protocol = detect_image_protocol()
+    if protocol == "halfblock":
+        # Half-block rendering lives in the inline transcript / Textual modal
+        # viewer; there is no reason to take over the terminal for it.
+        return None
     try:
         from PIL import Image
 
         with Image.open(path) as opened:
             img_w, img_h = opened.size
     except Exception:
-        return
+        return None
     try:
         cols, term_rows = shutil.get_terminal_size((100, 30))
         cols = max(20, cols)
         term_rows = max(8, term_rows)
         rows = max(4, term_rows - 1)
         box = _fit_cells(img_w, img_h, cols, rows)
-        os.write(
-            fd_out,
-            b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l",
-        )
+        os.write(fd_out, b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?25l")
         try:
             if protocol == "kitty":
                 _write_kitty_fullscreen(fd_out, path, cols, rows, box)
@@ -427,8 +826,15 @@ def _run_image_viewer(image: dict[str, Any]) -> None:
                 _write_sixel_fullscreen(fd_out, path, cols, rows, box)
             else:
                 _write_halfblock_fullscreen(fd_out, path, cols, rows)
+            mode = (
+                "原图直出（未做转换）"
+                if protocol in ("kitty", "iterm2")
+                else "Sixel 渲染"
+                if protocol == "sixel"
+                else "真彩色半块渲染"
+            )
             prompt = (
-                f" {path.name} · {protocol} · 图像已按终端可用空间完整显示 · "
+                f" {path.name} · {protocol} · {mode} · "
                 "按任意键返回 BioA "
             )
             prompt = prompt[:cols]
@@ -441,7 +847,11 @@ def _run_image_viewer(image: dict[str, Any]) -> None:
             old = termios.tcgetattr(fd_in)
             try:
                 tty.setcbreak(fd_in)
-                os.read(fd_in, 1)
+                try:
+                    termios.tcflush(fd_in, termios.TCIFLUSH)
+                except termios.error:
+                    pass
+                _wait_for_viewer_key(fd_in)
             finally:
                 termios.tcsetattr(fd_in, termios.TCSADRAIN, old)
         finally:
@@ -451,17 +861,122 @@ def _run_image_viewer(image: dict[str, Any]) -> None:
             os.write(fd_out, b"\x1b[?25h\x1b[?1049l")
         except Exception:
             pass
+        return None
+    return protocol
 
 
-def show_image_viewer(app: Any, image: dict[str, Any]) -> None:
-    """Show a full-screen image using the best protocol the terminal supports."""
+class ImageViewerUnavailable(RuntimeError):
+    """Raised when the active TUI driver cannot safely yield the terminal."""
+
+
+@contextlib.contextmanager
+def external_terminal_session(app: Any) -> Iterator[None]:
+    """Temporarily hand terminal control to an external full-screen viewer.
+
+    Textual's default inline driver (LinuxInlineDriver) reports
+    ``can_suspend == False`` even though it already implements
+    ``stop_application_mode``/``start_application_mode``.  In inline mode
+    ``app.suspend()`` therefore raised and the old code fell back to drawing
+    the viewer *on top of the still-running TUI*, which corrupted/overwrote
+    the image.  Here we explicitly stop the inline driver (input thread,
+    mouse capture, raw mode) before drawing and restart it afterwards.
+    """
+    driver = getattr(app, "_driver", None)
+    if driver is None:
+        # Non-TUI contexts (unit tests / already suspended) may call directly.
+        yield
+        return
     try:
-        with app.suspend():
-            _run_image_viewer(image)
+        can_suspend = bool(getattr(driver, "can_suspend", False))
     except Exception:
-        _run_image_viewer(image)
+        can_suspend = False
+    if can_suspend:
+        with app.suspend():
+            yield
+        return
+    if bool(getattr(driver, "is_inline", False)):
+        stop = getattr(driver, "stop_application_mode", None)
+        start = getattr(driver, "start_application_mode", None)
+        if callable(stop) and callable(start):
+            stop()
+            try:
+                yield
+            finally:
+                started = False
+                try:
+                    start()
+                    started = True
+                finally:
+                    refresh = getattr(app, "refresh", None)
+                    if callable(refresh):
+                        try:
+                            refresh(repaint=True, layout=True)
+                        except TypeError:
+                            try:
+                                refresh()
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                    screen = getattr(app, "screen", None)
+                    if screen is not None:
+                        refresh_screen = getattr(screen, "refresh", None)
+                        if callable(refresh_screen):
+                            try:
+                                refresh_screen(repaint=True, layout=True)
+                            except Exception:
+                                pass
+            return
+    raise ImageViewerUnavailable(
+        "当前 TUI 驱动不支持安全地暂停终端（无法显示全屏原图）"
+    )
 
 
-def show_image_viewer_terminal(image: dict[str, Any]) -> None:
+def _driver_terminal_fds(app: Any) -> tuple[int, int] | None:
+    """Return the TUI driver's (input, output) tty fds, if usable."""
+    driver = getattr(app, "_driver", None)
+    if driver is None:
+        return None
+    try:
+        fd_in = int(driver.fileno)
+        if not os.isatty(fd_in):
+            return None
+    except Exception:
+        return None
+    stream = getattr(driver, "_file", None)
+    candidates = [stream, sys.__stdout__, sys.__stderr__]
+    for candidate in candidates:
+        try:
+            fd_out = int(candidate.fileno())
+        except Exception:
+            continue
+        if os.isatty(fd_out):
+            return fd_in, fd_out
+    return None
+
+
+def show_image_viewer(app: Any, image: dict[str, Any]) -> str | None:
+    """Show a full-screen image using the best protocol the terminal supports.
+
+    Returns the protocol that displayed the image, or ``None`` when the viewer
+    could not be shown (the caller should fall back to an in-TUI viewer).
+    Never draws while the TUI still owns the terminal.
+    """
+    try:
+        fds = _driver_terminal_fds(app)
+        with external_terminal_session(app):
+            return _run_image_viewer(
+                image,
+                fd_in=fds[0] if fds else None,
+                fd_out=fds[1] if fds else None,
+            )
+    except ImageViewerUnavailable as exc:
+        logger.debug("image viewer unavailable: %s", exc)
+    except Exception:
+        logger.debug("fullscreen image viewer failed", exc_info=True)
+    return None
+
+
+def show_image_viewer_terminal(image: dict[str, Any]) -> str | None:
     """Full-screen image viewer for the non-Textual classic shell mode."""
-    _run_image_viewer(image)
+    return _run_image_viewer(image)

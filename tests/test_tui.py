@@ -129,7 +129,7 @@ async def test_tui_welcome_slash_autocomplete_help_and_sidebar(tmp_path):
         app.composer.load_text("/")
         await pilot.pause(0.1)
         assert app.slash_menu.display is True
-        assert len(app._slash_ids) == 23
+        assert len(app._slash_ids) == 25
         await pilot.press("down", "down")
         await pilot.pause(0.05)
         assert app._slash_index == 2

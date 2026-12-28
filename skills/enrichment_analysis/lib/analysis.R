@@ -39,53 +39,79 @@
 }
 
 
-.rda_go_gene_sets <- function(background, ontology, min_size, max_size) {
-  if (!requireNamespace("org.Hs.eg.db", quietly = TRUE) ||
-      !requireNamespace("GO.db", quietly = TRUE) ||
-      !requireNamespace("AnnotationDbi", quietly = TRUE)) {
+.rda_membership_env <- function(values) {
+  vals <- unique(as.character(values))
+  vals <- vals[!is.na(vals) & nzchar(vals)]
+  env <- new.env(hash = TRUE, parent = emptyenv())
+  for (v in vals) assign(v, TRUE, envir = env)
+  env
+}
+
+.rda_in_env <- function(values, env) {
+  vals <- unique(as.character(values))
+  vals <- vals[!is.na(vals) & nzchar(vals)]
+  if (!length(vals)) return(character(0))
+  vals[vapply(vals, function(x) exists(x, envir = env, inherits = FALSE), logical(1))]
+}
+
+.rda_go_cache_dir <- function() {
+  root <- Sys.getenv("BIOA_CACHE_DIR", "")
+  if (!nzchar(root)) {
+    home <- Sys.getenv("HOME", "")
+    root <- if (nzchar(home)) file.path(home, ".cache", "BioA") else file.path(tempdir(), "bioa_cache")
+  }
+  dir.create(root, recursive = TRUE, showWarnings = FALSE)
+  root
+}
+
+.rda_go_pkg_version <- function(pkg) {
+  tryCatch(as.character(utils::packageVersion(pkg)), error = function(e) "na")
+}
+
+.rda_go_sets_cache_path <- function(ontology) {
+  key <- paste(
+    toupper(ontology),
+    as.character(getRversion()),
+    .rda_go_pkg_version("org.Hs.eg.db"),
+    .rda_go_pkg_version("GO.db"),
+    .rda_go_pkg_version("AnnotationDbi"),
+    sep = "_"
+  )
+  key <- gsub("[^A-Za-z0-9_.-]+", "_", key)
+  file.path(.rda_go_cache_dir(), paste0("go_sets_", key, ".rds"))
+}
+
+.rda_go_sets_all_cached <- function(ontology) {
+  ontology <- toupper(as.character(ontology)[1])
+  cache <- .rda_go_sets_cache_path(ontology)
+  if (file.exists(cache)) {
+    cached <- tryCatch(readRDS(cache), error = function(e) NULL)
+    if (is.list(cached) && length(cached)) return(cached)
+  }
+  # Build a background-independent GO ontology mapping (SYMBOL based) once
+  # and cache it; every run only intersects with its own background genes.
+  keys <- tryCatch(
+    AnnotationDbi::keys(org.Hs.eg.db::org.Hs.eg.db, keytype = "SYMBOL"),
+    error = function(e) character(0)
+  )
+  if (!length(keys)) return(NULL)
+  sel <- tryCatch(suppressMessages(suppressWarnings(
+    AnnotationDbi::select(
+      org.Hs.eg.db::org.Hs.eg.db,
+      keys = keys,
+      columns = c("GO", "ONTOLOGY"),
+      keytype = "SYMBOL"
+    )
+  )), error = function(e) NULL)
+  if (is.null(sel) || !nrow(sel) || !all(c("SYMBOL", "GO", "ONTOLOGY") %in% colnames(sel))) {
     return(NULL)
   }
-  ontology <- toupper(as.character(ontology)[1])
-  if (!ontology %in% c("BP", "CC", "MF")) return(NULL)
-  bg <- unique(as.character(background))
-  bg <- bg[!is.na(bg) & nzchar(bg)]
-  if (!length(bg)) return(NULL)
-  m <- NULL
-  key_col <- NULL
-  for (kt in c("SYMBOL", "ENSEMBL", "ENTREZID", "ALIAS")) {
-    valid <- tryCatch(
-      intersect(bg, AnnotationDbi::keys(org.Hs.eg.db::org.Hs.eg.db, keytype = kt)),
-      error = function(e) character(0)
-    )
-    if (!length(valid)) next
-    cand <- tryCatch(suppressMessages(suppressWarnings(
-      AnnotationDbi::select(
-        org.Hs.eg.db::org.Hs.eg.db,
-        keys = valid,
-        columns = c("GO", "ONTOLOGY"),
-        keytype = kt
-      )
-    )), error = function(e) NULL)
-    if (!is.null(cand) && nrow(cand) &&
-        all(c(kt, "GO", "ONTOLOGY") %in% colnames(cand))) {
-      m <- cand
-      key_col <- kt
-      break
-    }
-  }
-  if (is.null(m) || is.null(key_col)) return(NULL)
-  m <- m[!is.na(m$GO) & !is.na(m$ONTOLOGY) & m$ONTOLOGY == ontology,
-         c(key_col, "GO"), drop = FALSE]
-  if (!nrow(m)) return(NULL)
-  colnames(m) <- c("GENE", "GO")
-  sets <- split(as.character(m$GENE), as.character(m$GO))
+  sel <- sel[!is.na(sel$GO) & !is.na(sel$ONTOLOGY) & sel$ONTOLOGY == ontology,
+             c("SYMBOL", "GO"), drop = FALSE]
+  if (!nrow(sel)) return(NULL)
+  colnames(sel) <- c("GENE", "GO")
+  sets <- split(as.character(sel$GENE), as.character(sel$GO))
   sets <- lapply(sets, unique)
-  keep <- vapply(sets, function(g) {
-    n <- length(g)
-    n >= min_size && n <= max_size
-  }, logical(1))
-  sets <- sets[keep]
-  if (!length(sets)) return(NULL)
   ids <- names(sets)
   terms <- tryCatch(suppressMessages(suppressWarnings(
     AnnotationDbi::select(GO.db::GO.db, keys = ids, columns = "TERM", keytype = "GOID")
@@ -99,6 +125,62 @@
     if (is.null(term) || is.na(term) || !nzchar(term)) id else paste0(id, " ", term)
   }, character(1))
   names(sets) <- make.unique(labels)
+  tmp <- paste0(cache, ".tmp.", Sys.getpid())
+  ok <- tryCatch({
+    saveRDS(sets, tmp)
+    file.rename(tmp, cache)
+  }, error = function(e) FALSE)
+  if (!isTRUE(ok)) try(unlink(tmp), silent = TRUE)
+  sets
+}
+
+.rda_go_gene_sets <- function(background, ontology, min_size, max_size) {
+  if (!requireNamespace("org.Hs.eg.db", quietly = TRUE) ||
+      !requireNamespace("GO.db", quietly = TRUE) ||
+      !requireNamespace("AnnotationDbi", quietly = TRUE)) {
+    return(NULL)
+  }
+  ontology <- toupper(as.character(ontology)[1])
+  if (!ontology %in% c("BP", "CC", "MF")) return(NULL)
+  bg <- unique(as.character(background))
+  bg <- bg[!is.na(bg) & nzchar(bg)]
+  if (!length(bg)) return(NULL)
+  # Map versioned Ensembl IDs to symbols when present; keep symbols as-is.
+  bg_norm <- sub("^(ENS[A-Z]*G[0-9]+)\\.[0-9]+$", "\\1", bg)
+  is_ensg <- grepl("^ENSG[0-9]+$", bg_norm)
+  if (any(is_ensg)) {
+    sym <- tryCatch(suppressMessages(suppressWarnings(
+      AnnotationDbi::mapIds(
+        org.Hs.eg.db::org.Hs.eg.db,
+        keys = unique(bg_norm[is_ensg]),
+        column = "SYMBOL",
+        keytype = "ENSEMBL",
+        multiVals = "first"
+      )
+    )), error = function(e) NULL)
+    symbols <- bg_norm[!is_ensg]
+    if (!is.null(sym) && length(sym)) {
+      symbols <- c(symbols, unname(sym[!is.na(sym) & nzchar(sym)]))
+    }
+    # Keep unmapped Ensembl IDs too (they simply will not overlap SYMBOL sets).
+    symbols <- c(symbols, bg_norm[is_ensg])
+    bg <- unique(symbols)
+  } else {
+    bg <- unique(bg_norm)
+  }
+  bg <- bg[!is.na(bg) & nzchar(bg)]
+  if (!length(bg)) return(NULL)
+  all_sets <- .rda_go_sets_all_cached(ontology)
+  if (is.null(all_sets) || !length(all_sets)) return(NULL)
+  bg_env <- .rda_membership_env(bg)
+  sets <- lapply(all_sets, function(g) .rda_in_env(g, bg_env))
+  sets <- sets[vapply(sets, length, integer(1)) > 0L]
+  keep <- vapply(sets, function(g) {
+    n <- length(g)
+    n >= min_size && n <= max_size
+  }, logical(1))
+  sets <- sets[keep]
+  if (!length(sets)) return(NULL)
   sets
 }
 
@@ -119,6 +201,7 @@
 
 run_enrichment <- function(inputs, params, output_dir) {
   df <- .rda_read_table(inputs$de_result)
+  explicit_gmt <- !is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])
   cn <- tolower(trimws(colnames(df)))
   if (!all(c("logfc", "padj") %in% cn)) {
     stop(sprintf("de_result must have columns logFC and padj; found: %s",
@@ -151,6 +234,30 @@ run_enrichment <- function(inputs, params, output_dir) {
   }
   gene <- trimws(gene)
   gene[is.na(gene)] <- ""
+  if (!explicit_gmt) {
+    # Map versioned/unversioned Ensembl IDs to symbols so bundled SYMBOL-based
+    # GO gene sets overlap correctly; leave other identifiers unchanged.
+    stripped <- sub("^(ENS[A-Z]*G[0-9]+)\\.[0-9]+$", "\\1", gene)
+    is_ensg <- grepl("^ENSG[0-9]+$", stripped)
+    if (any(is_ensg) &&
+        requireNamespace("org.Hs.eg.db", quietly = TRUE) &&
+        requireNamespace("AnnotationDbi", quietly = TRUE)) {
+      sym <- tryCatch(suppressMessages(suppressWarnings(
+        AnnotationDbi::mapIds(
+          org.Hs.eg.db::org.Hs.eg.db,
+          keys = unique(stripped[is_ensg]),
+          column = "SYMBOL",
+          keytype = "ENSEMBL",
+          multiVals = "first"
+        )
+      )), error = function(e) NULL)
+      if (!is.null(sym) && length(sym)) {
+        mapped <- unname(sym[stripped])
+        use <- is_ensg & !is.na(mapped) & nzchar(mapped)
+        gene[use] <- mapped[use]
+      }
+    }
+  }
   logfc <- suppressWarnings(as.numeric(df[[match("logfc", cn)]]))
   padj <- suppressWarnings(as.numeric(df[[match("padj", cn)]]))
 
@@ -175,7 +282,6 @@ run_enrichment <- function(inputs, params, output_dir) {
   selected <- intersect(selected, background)
   n_sel_up <- length(unique(gene[sig & !is.na(logfc) & logfc > 0]))
   n_sel_down <- length(unique(gene[sig & !is.na(logfc) & logfc < 0]))
-  explicit_gmt <- !is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])
 
   collection <- tolower(as.character(params$gene_set_collection)[1])
   if (is.na(collection) || !nzchar(collection)) collection <- "auto"
@@ -211,8 +317,10 @@ run_enrichment <- function(inputs, params, output_dir) {
   }
   if (!length(gene_sets)) stop("gene set file contained no valid GMT entries")
 
+  bg_env <- .rda_membership_env(background)
+  sel_env <- .rda_membership_env(selected)
   background_overlap_by_set <- lapply(
-    gene_sets, function(g) intersect(unique(g), background)
+    gene_sets, function(g) .rda_in_env(g, bg_env)
   )
   zero_background_overlap_sets <- sort(as.character(names(gene_sets)[vapply(
     background_overlap_by_set, length, integer(1)
@@ -226,7 +334,7 @@ run_enrichment <- function(inputs, params, output_dir) {
   }
   zero_selected_overlap_sets <- sort(as.character(names(gene_sets)[vapply(
     gene_sets,
-    function(g) length(intersect(intersect(unique(g), background), selected)) == 0L,
+    function(g) length(.rda_in_env(.rda_in_env(g, bg_env), sel_env)) == 0L,
     logical(1)
   )]))
 
@@ -234,10 +342,10 @@ run_enrichment <- function(inputs, params, output_dir) {
   n <- length(selected)
   rows <- list()
   for (name in names(gene_sets)) {
-    in_bg <- intersect(unique(gene_sets[[name]]), background)
+    in_bg <- .rda_in_env(gene_sets[[name]], bg_env)
     K <- length(in_bg)
     if (K < min_size || K > max_size) next
-    overlap <- intersect(in_bg, selected)
+    overlap <- .rda_in_env(in_bg, sel_env)
     k <- length(overlap)
     if (N <= 1L) next
     expected <- n * K / N

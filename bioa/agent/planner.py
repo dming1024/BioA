@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from bioa.agent.extract import FieldPatch
+from bioa.agent.context_compression import compact_memory, compress_recent_messages
 from bioa.agent.grounding import sanitize_answer, validate_grounded_answer
 from bioa.agent.llm import LLMError, LLMProvider
 from bioa.agent.style import has_style_cue
@@ -146,6 +147,20 @@ def _incompatible_input_reason(
     except Exception:
         return None
     if profile.get("status") != "blocked":
+        # Schema-level role mismatch: a differential-expression result table
+        # must never be accepted as a raw counts/expression matrix.
+        target_profile = resolve_profile(spec)
+        observed = profile.get("observed") or {}
+        obs_cols = {
+            str(c).strip().lower()
+            for c in (observed.get("columns") or profile.get("sample_names") or [])
+        }
+        de_markers = {"logfc", "log2foldchange", "pvalue", "padj", "fdr"}
+        if (
+            target_profile in ("counts_matrix", "expression_matrix")
+            and len(obs_cols & de_markers) >= 2
+        ):
+            return "table looks like a differential-expression result (logFC/pvalue/padj), not a counts matrix"
         return None
     # Data-quality defects (missing values, duplicate samples, blank groups)
     # belong to the chosen input file and should be reported against that exact
@@ -199,6 +214,9 @@ def _prefer_user_named_file(
         spec = contract.inputs.get(key)
         if spec is None:
             continue
+        reason = _incompatible_input_reason(contract, key, path)
+        if reason:
+            continue
         prof = profile_input(path, spec)
         blocked_codes = {
             str(issue.get("code"))
@@ -222,7 +240,10 @@ def _prefer_user_named_file(
 
 
 def skill_catalog(
-    registry: SkillRegistry, *, include_instructions: bool = True
+    registry: SkillRegistry,
+    *,
+    include_instructions: bool = True,
+    instructions_max_chars: int | None = None,
 ) -> list[dict[str, Any]]:
     catalog: list[dict[str, Any]] = []
     for name in registry.names():
@@ -271,9 +292,52 @@ def skill_catalog(
             ],
         }
         if include_instructions:
-            item["instructions"] = contract.instructions[:6000]
+            limit = instructions_max_chars or 6000
+            item["instructions"] = contract.instructions[:limit]
         catalog.append(item)
     return catalog
+
+
+def _compact_skill_catalog(
+    registry: SkillRegistry, *, include_instructions: bool
+) -> list[dict[str, Any]]:
+    """Token-efficient skill catalog for the planning prompt.
+
+    Native tool schemas already carry full parameter schemas; the payload
+    catalog only needs names/descriptions and short parameter summaries.
+    """
+    items: list[dict[str, Any]] = []
+    for name in registry.names():
+        contract = registry.get(name)
+        item: dict[str, Any] = {
+            "name": contract.name,
+            "description": contract.description.strip()[:500],
+            "inputs": [
+                {
+                    "key": key,
+                    "required": spec.required,
+                    "format": spec.format,
+                    "description": (spec.description or "")[:180],
+                }
+                for key, spec in contract.inputs.items()
+            ],
+            "params": [
+                {
+                    "key": key,
+                    "type": spec.type,
+                    "required": spec.required,
+                    "default": spec.default,
+                    "enum": list(spec.enum) if spec.enum else None,
+                    "description": (spec.description or "")[:140],
+                }
+                for key, spec in contract.params.items()
+            ],
+            "outputs": [o.artifact for o in contract.outputs],
+        }
+        if include_instructions:
+            item["instructions"] = contract.instructions[:1200]
+        items.append(item)
+    return items
 
 
 def _artifact_grounds_input(
@@ -463,22 +527,28 @@ def build_llm_payload(
     recent_messages: list[dict[str, str]],
     include_instructions: bool = True,
 ) -> str:
-    return json.dumps(
-        {
-            "user_message": content or "",
-            "action": action,
-            "attachments": attachments,
-            "pending_proposal": pending,
-            "skills": skill_catalog(registry, include_instructions=include_instructions),
-            "project_memory": memory,
-            "visual_metadata": _visual_metadata(memory),
-            "artifact_previews": _artifact_preview_entries(memory, content),
-            "discovered_files": _discovered_file_entries(files, content),
-            "recent_messages": recent_messages[-12:],
-        },
-        ensure_ascii=False,
-        default=str,
-    )
+    compact_recent, conversation_digest = compress_recent_messages(recent_messages)
+    payload: dict[str, Any] = {
+        "user_message": content or "",
+        "action": action,
+        "attachments": attachments,
+        "pending_proposal": pending,
+        "project_memory": compact_memory(memory),
+        "visual_metadata": _visual_metadata(memory),
+        "artifact_previews": _artifact_preview_entries(memory, content),
+        "discovered_files": _discovered_file_entries(files, content),
+        "recent_messages": compact_recent,
+    }
+    if conversation_digest:
+        payload["conversation_digest"] = conversation_digest
+    if include_instructions:
+        # Legacy JSON planning receives no native tool schemas, so include a
+        # compact skill catalog; native tool planning passes schemas via the
+        # API ``tools`` field instead.
+        payload["skills"] = _compact_skill_catalog(
+            registry, include_instructions=True
+        )
+    return json.dumps(payload, ensure_ascii=False, default=str)
 
 
 def _normalise_items(raw: Any) -> list[dict[str, Any]]:
@@ -802,11 +872,28 @@ def _plan_with_tools(
     explicit_skill: str | None,
 ) -> ProjectExtraction:
     explicit = explicit_skill if explicit_skill in registry else None
+    # Keep handoff successors / pending skill / explicitly named skills in
+    # the native tool shortlist so multi-turn "继续" flows do not call a
+    # registered skill that was omitted by the top-k retriever.
+    extra_skills: set[str] = set()
+    if pending and pending.get("skill") in registry:
+        extra_skills.add(str(pending["skill"]))
+    last_skill = memory.get("last_skill") if isinstance(memory, dict) else None
+    if isinstance(last_skill, str) and last_skill in registry:
+        for handoff in getattr(registry.get(last_skill), "handoff", ()) or ():
+            target = getattr(handoff, "skill", None)
+            if target in registry:
+                extra_skills.add(target)
+    lowered_content = (content or "").lower()
+    for name in registry.names():
+        if name.lower() in lowered_content:
+            extra_skills.add(name)
     tools = build_tool_definitions(
         registry,
         explicit_skill=explicit,
         query=content,
         top_k=DEFAULT_TOOL_TOP_K,
+        include_skills=extra_skills,
     )
     payload = build_llm_payload(
         content=content,
@@ -847,7 +934,32 @@ def _plan_with_tools(
             )
         raise LLMError("LLM returned no tool call and no content")
     if len(calls) > 1:
-        notes.append(f"ignored {len(calls) - 1} extra tool call(s)")
+        extras = [
+            c
+            for c in calls[1:]
+            if c.name in offered_names and c.name in registry
+        ]
+        if extras:
+            notes.append(
+                f"multiple analysis tool calls detected: {', '.join(c.name for c in calls[:1] + extras)}"
+            )
+        else:
+            notes.append(f"ignored {len(calls) - 1} extra tool call(s)")
+    extra_extractions: list[ProjectExtraction] = []
+    if len(calls) > 1:
+        for extra_call in calls[1:]:
+            if extra_call.name not in offered_names or extra_call.name not in registry:
+                continue
+            extra_ex = rule_project_extraction(
+                content,
+                registry=registry,
+                pending=None,
+                last_skill=None,
+                files=files,
+                explicit_skill=extra_call.name,
+            )
+            extra_ex.intent = "run_analysis"
+            extra_extractions.append(extra_ex)
     call = calls[0]
 
     if call.name == ANSWER_QUESTION_TOOL:
@@ -1097,6 +1209,7 @@ def _plan_with_tools(
         degraded=False,
         note="; ".join(notes) if notes else None,
         llm_intent=True,
+        additional=extra_extractions,
     )
 
 

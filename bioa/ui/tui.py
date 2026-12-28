@@ -8,12 +8,13 @@ and explicit approval cards before any analysis script is executed.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
 import queue
 import shlex
-import subprocess
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Any
 
 from rich.cells import cell_len
 from rich.console import RenderableType
+from rich.markdown import Markdown as RichMarkdown
 from rich.panel import Panel
 from rich.text import Text
 from textual import events, on
@@ -68,6 +70,7 @@ from bioa.ui.widgets import (
     AssistantMessage,
     Composer,
     Conversation,
+    ImageViewerScreen,
     InputArea,
     ProposalCard,
     Sidebar,
@@ -76,6 +79,7 @@ from bioa.ui.widgets import (
     StreamingMessage,
     SubagentCard,
     SystemMessage,
+    TerminalImage,
     ThinkingIndicator,
     TopBar,
     UserMessage,
@@ -95,10 +99,12 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/delete", "<名称|ID> [--yes]", "删除项目及记录（需 --yes 确认）"),
     ("/reset", "[名称|ID] [--yes]", "清空项目历史/任务/产物记录（保留项目）"),
     ("/files", "", "列出当前项目的数据文件"),
+    ("/skills", "[名称]", "查看技能库列表或某个技能的数据准备与使用指南"),
     ("/context", "", "查看已确认的上下文记忆"),
     ("/artifacts", "", "列出分析产物"),
     ("/tasks", "", "列出任务记录"),
     ("/jobs", "[cancel <id>|all]", "查看或取消后台分析任务"),
+    ("/view", "[路径|文件名|halfblock|ascii]", "全屏查看分析图片（原图协议优先，支持半块/ASCII 回退）"),
     ("/attach", "<key>=<path>", "为下一条消息附加输入文件"),
     ("/clear-attach", "", "清空待发送附件"),
     ("/confirm", "", "确认并执行待确认方案"),
@@ -106,7 +112,7 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/status", "", "显示项目、模型与运行状态"),
     ("/sidebar", "", "展开 / 收起项目侧栏"),
     ("/report", "", "生成 NSFChelp 风格的专业 HTML 分析报告"),
-    ("/copy", "[all|last|序号]", "复制对话历史、最后一条回复或指定序号消息到剪贴板"),
+    ("/copy", "[all|last|raw|序号]", "复制对话历史、最后一条回复或指定序号消息到剪贴板"),
     ("/clear", "", "清空当前屏幕显示（保留历史）"),
     ("/exit", "", "退出 BioA"),
 ]
@@ -118,6 +124,7 @@ _ALIASES = {
     "/cwd": "/cd",
     "/pwd": "/cd",
     "/out": "/output",
+    "/skill": "/skills",
     "/results-dir": "/output",
     "/result-dir": "/output",
     "/select": "/select",
@@ -141,9 +148,11 @@ _BUSY_SAFE_COMMANDS = frozenset(
         "/jobs",
         "/copy",
         "/files",
+        "/skills",
         "/context",
         "/artifacts",
         "/tasks",
+        "/view",
         "/output",
         "/sidebar",
         "/select",
@@ -151,6 +160,29 @@ _BUSY_SAFE_COMMANDS = frozenset(
         "/clear-attach",
     }
 )
+
+
+def _call_send_message(
+    fn: Any, project_id: str, **kwargs: Any
+) -> Any:
+    """Call ``send_message`` with ``cancel_event`` only when supported.
+
+    Test doubles and embedders may provide a narrower signature; filtering
+    keeps cooperative cancellation optional without breaking them.
+    """
+    cancel_event = kwargs.get("cancel_event")
+    if cancel_event is not None:
+        try:
+            params = inspect.signature(fn).parameters
+            accepts = "cancel_event" in params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD
+                for param in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts = True
+        if not accepts:
+            kwargs.pop("cancel_event", None)
+    return fn(project_id, **kwargs)
 
 
 class BackgroundJobFinished(Message):
@@ -208,6 +240,7 @@ class BioAApp(App):
         Binding("ctrl+l", "clear_screen", "清屏", show=False, priority=True),
         Binding("ctrl+c", "interrupt", "中断", show=False, priority=True),
         Binding("ctrl+shift+c", "copy_selection", "复制选中", show=False, priority=True),
+        Binding("ctrl+insert", "copy_selection", "复制选中", show=False, priority=True),
         Binding("super+c", "copy_selection", "复制选中", show=False, priority=True),
         Binding("ctrl+d", "quit_app", "退出", show=False, priority=True),
         Binding("f1", "show_help", "帮助", show=False, priority=True),
@@ -319,7 +352,13 @@ class BioAApp(App):
         )
         self._thinking_last_paint = 0.0
         self._stream_last_paint = 0.0
+        self._stream_painted_text: str | None = None
         self._last_auto_selection_sig: Any | None = None
+        self._active_cancel: threading.Event | None = None
+        self._cancel_requested = False
+        self._shell_proc: Any | None = None
+        self._last_image: dict[str, Any] | None = None
+        self._scrolled_up = False
 
     # ------------------------------------------------------------------ compose
     def compose(self) -> ComposeResult:
@@ -339,6 +378,7 @@ class BioAApp(App):
         self.slash_menu = self.query_one("#slash-menu", SlashMenu)
         self.status_bar = self.query_one("#statusbar", StatusBar)
         self._mounted = True
+        self._scrolled_up = False
         # Keep startup clean (Claude-style): the project sidebar is opt-in via
         # Ctrl+B or /sidebar and hidden by default at every terminal width.
         self._set_sidebar_visible(False)
@@ -493,6 +533,7 @@ class BioAApp(App):
         self._stream_widget = None
         self._stream_id = None
         self._stream_buffer = ""
+        self._stream_painted_text = None
         self.token_usage = self._normalize_usage(self.view.get("token_usage"))
         widgets: list[Widget] = [
             WelcomeBanner(self.project, self.view, classes="welcome-banner")
@@ -522,6 +563,12 @@ class BioAApp(App):
             )
             widgets.append(card)
             self.active_card = card
+        for entry in reversed(entries):
+            payload = entry.payload or {}
+            image = payload.get("image") if isinstance(payload, dict) else None
+            if isinstance(image, dict) and image.get("path"):
+                self._last_image = dict(image)
+                break
         await self.conversation.mount(*widgets)
         for job in self.active_jobs:
             self._ensure_subagent_card(job)
@@ -634,7 +681,16 @@ class BioAApp(App):
             queued=len(self._pending_inputs),
             token_usage=self.token_usage,
             native_selection=self._terminal_selection_mode,
+            scrolled_up=self._scrolled_up,
         )
+
+    @on(Conversation.ScrollStateChanged)
+    def _on_conversation_scroll_state(
+        self, event: Conversation.ScrollStateChanged
+    ) -> None:
+        self._scrolled_up = not event.at_bottom
+        if self._mounted:
+            self._update_status()
 
     def _flash_status(self, message: str, style: str = R.WARNING) -> None:
         try:
@@ -664,7 +720,12 @@ class BioAApp(App):
         return widget
 
     async def _run_shell_command(self, command: str) -> None:
-        """Run a shell command with ``!<cmd>``, Claude-style shell passthrough."""
+        """Run a shell command with ``!<cmd>`` and stream its output live.
+
+        Mirrors Claude Code's shell passthrough: output appears incrementally
+        (with ANSI colours preserved via ``Text.from_ansi``) instead of waiting
+        for the process to exit, and Ctrl+C can terminate a long command.
+        """
         if not command:
             self._flash_status("用法：!<shell 命令>，例如 !ls -la", R.MUTED)
             self.composer.focus()
@@ -674,35 +735,101 @@ class BioAApp(App):
         cwd = Path(root).expanduser() if root else Path.cwd()
         if not cwd.is_dir():
             cwd = Path.cwd()
-        try:
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                command,
-                shell=True,
-                cwd=str(cwd),
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            output = Text(f"$ {command}\n命令执行超时（60s）。", style=R.ERROR)
-        except Exception as exc:
-            output = Text(f"$ {command}\n命令执行失败：{exc}", style=R.ERROR)
-        else:
-            chunks: list[str] = []
-            if proc.stdout:
-                chunks.append(proc.stdout.rstrip("\n"))
-            if proc.stderr:
-                chunks.append(proc.stderr.rstrip("\n"))
-            body = "\n".join(chunk for chunk in chunks if chunk) or "(无输出)"
-            if len(body) > 20000:
-                body = body[:20000] + "\n…（输出过长，已截断）"
+        widget = SystemMessage(Text(f"$ {command}", style=R.TEXT))
+        self.conversation.add_widget(widget)
+        self.conversation.anchor()
+
+        def _compose(body: str, returncode: int | None = None) -> Text:
             header = f"$ {command}"
-            if proc.returncode not in (0, None):
-                header += f"   [退出码 {proc.returncode}]"
-            output = Text(f"{header}\n{body}", style=R.TEXT)
-        self._show_system(output)
+            if returncode not in (None, 0):
+                header += f"   [退出码 {returncode}]"
+            out = Text(header + "\n", style=R.TEXT)
+            try:
+                out.append_text(Text.from_ansi(body))
+            except Exception:
+                out.append(body, style=R.TEXT)
+            return out
+
+        try:
+            proc = await asyncio.create_subprocess_shell(
+                command,
+                cwd=str(cwd),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=os.name == "posix",
+            )
+        except Exception as exc:
+            widget.update(
+                Text(f"$ {command}\n命令执行失败：{exc}", style=R.ERROR)
+            )
+            self.composer.focus()
+            return
+        self._shell_proc = proc
+        chunks: list[str] = []
+        total = 0
+        truncated = False
+        last_paint = 0.0
+        limit = 20000
+
+        async def _consume() -> None:
+            nonlocal total, truncated, last_paint
+            stream = proc.stdout
+            if stream is None:
+                return
+            while True:
+                data = await stream.read(4096)
+                if not data:
+                    break
+                text = data.decode("utf-8", "replace")
+                if total < limit:
+                    keep = limit - total
+                    chunks.append(text[:keep])
+                    total += min(len(text), keep)
+                    if len(text) > keep:
+                        truncated = True
+                now = time.monotonic()
+                if now - last_paint >= 0.1:
+                    last_paint = now
+                    widget.update(_compose("".join(chunks)))
+
+        timeout_note: str | None = None
+        returncode: int | None = None
+        try:
+            try:
+                await asyncio.wait_for(_consume(), timeout=60)
+                returncode = await proc.wait()
+            except asyncio.TimeoutError:
+                timeout_note = "命令执行超时（60s），已终止。"
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    returncode = await asyncio.wait_for(proc.wait(), timeout=3)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    returncode = proc.returncode
+        except asyncio.CancelledError:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            raise
+        finally:
+            if self._shell_proc is proc:
+                self._shell_proc = None
+        body = "".join(chunks).rstrip("\n") or "(无输出)"
+        output = _compose(
+            body, None if timeout_note is not None else returncode
+        )
+        if truncated:
+            output.append("\n…（输出过长，已截断）", style=R.MUTED)
+        if timeout_note:
+            output.append("\n" + timeout_note, style=R.ERROR)
+        widget.update(output)
         self.composer.focus()
 
     def _panel(self, title: str, body: RenderableType) -> Panel:
@@ -827,6 +954,7 @@ class BioAApp(App):
                 self._history_index = None
                 self._history_draft = ""
         self._update_slash_menu()
+        self.call_after_refresh(self.composer.autosize)
 
     # ------------------------------------------------------------------ sending
     @on(Composer.SendRequested)
@@ -846,6 +974,7 @@ class BioAApp(App):
         self._hide_slash()
         self._record_input_history(text)
         self.composer.load_text("")
+        self.call_after_refresh(self.composer.autosize)
         # Accept common bare command words (e.g. "jobs", "jobs cancel <id>",
         # "status") as their slash-command equivalents so users do not have to
         # remember the leading slash.
@@ -976,12 +1105,17 @@ class BioAApp(App):
         self._progress_queue = queue.Queue()
         self._thinking_last_paint = 0.0
         self._stream_last_paint = 0.0
+        self._stream_painted_text = None
+        self._cancel_requested = False
+        cancel_event = threading.Event()
+        self._active_cancel = cancel_event
         self.conversation.add_widget(thinking)
         if self._progress_timer is not None:
             self._progress_timer.stop()
         self._progress_timer = self.set_interval(0.08, self._drain_progress)
         try:
             turn = await asyncio.to_thread(
+                _call_send_message,
                 send_message,
                 str(self.project["id"]),
                 content=content,
@@ -991,15 +1125,24 @@ class BioAApp(App):
                 settings=self.settings,
                 llm=self.llm,
                 progress=self._progress_queue.put,
+                cancel_event=cancel_event,
             )
         except Exception as exc:  # keep the UI alive on any backend error
             logger.exception("turn failed")
             await self._finish_error(str(exc))
+            if self._active_cancel is cancel_event:
+                self._active_cancel = None
+                self._cancel_requested = False
             await self._drain_pending_inputs()
             return
         self._drain_progress()
         await self._remove_thinking()
         await self._apply_turn(turn)
+        if cancel_event.is_set():
+            self._flash_status("当前任务已中断", R.WARNING)
+        if self._active_cancel is cancel_event:
+            self._active_cancel = None
+            self._cancel_requested = False
         await self._drain_pending_inputs()
 
     # ------------------------------------------------------ background jobs
@@ -1255,6 +1398,7 @@ class BioAApp(App):
             self._stream_widget = widget
             self._stream_id = stream_id
             self._stream_buffer = ""
+            self._stream_painted_text = None
             self.conversation.add_widget(widget)
 
     def _seal_stream_widget(self) -> StreamingMessage | None:
@@ -1268,6 +1412,7 @@ class BioAApp(App):
         self._stream_widget = None
         self._stream_id = None
         self._stream_buffer = ""
+        self._stream_painted_text = None
         if widget is None:
             return None
         if stream_buffer:
@@ -1346,13 +1491,13 @@ class BioAApp(App):
                     logger.debug("failed to apply progress event", exc_info=True)
         now = time.monotonic()
         if stream_changed and self._stream_widget is not None:
-            try:
-                self._stream_widget.set_text(self._stream_buffer)
-                self._stream_last_paint = now
-                # Auto-follow is handled by Conversation's scroll anchor, so
-                # no extra scroll_end repaint is scheduled here.
-            except Exception:
-                logger.debug("failed to update streaming message", exc_info=True)
+            if self._stream_buffer != self._stream_painted_text:
+                try:
+                    self._stream_widget.set_text(self._stream_buffer)
+                    self._stream_painted_text = self._stream_buffer
+                    self._stream_last_paint = now
+                except Exception:
+                    logger.debug("failed to update streaming message", exc_info=True)
         if (
             thinking is not None
             and thinking is self._thinking
@@ -1449,11 +1594,14 @@ class BioAApp(App):
             "execution_ok": turn.execution_ok,
             "usage": turn.usage,
         }
+        if turn.image:
+            self._last_image = dict(turn.image)
         artifacts = turn.artifacts if kind == "result" else None
         if stream_widget is not None and not from_background:
             self._stream_widget = None
             self._stream_id = None
             self._stream_buffer = ""
+            self._stream_painted_text = None
             streamed = (getattr(stream_widget, "_stream_text", "") or "").strip()
             final_text = (turn.assistant or "").strip()
             if (
@@ -1509,20 +1657,183 @@ class BioAApp(App):
         ):
             await self._open_fullscreen_image(turn.image)
 
+    def _enable_halfblock_fallbacks(self, image: dict[str, Any]) -> None:
+        path = str(image.get("path") or "")
+        for widget in self.query(TerminalImage):
+            if str(getattr(widget, "_image", {}).get("path") or "") == path:
+                try:
+                    widget.enable_halfblock_fallback()
+                except Exception:
+                    pass
+
+    async def _push_image_viewer(
+        self,
+        image: dict[str, Any],
+        *,
+        ascii_mode: bool = False,
+        note: str | None = None,
+    ) -> None:
+        try:
+            await self.push_screen(
+                ImageViewerScreen(
+                    image, ascii_mode=ascii_mode, note=note
+                )
+            )
+        except Exception:
+            logger.debug("failed to open in-TUI image viewer", exc_info=True)
+
+    async def _open_image_task(
+        self,
+        image: dict[str, Any],
+        *,
+        force_modal: bool = False,
+        ascii_mode: bool = False,
+    ) -> None:
+        """Open an image with the best available viewer and safe fallbacks."""
+        if not isinstance(image, dict) or not image.get("path"):
+            self._show_system(Text("当前没有可查看的图片。", style=R.MUTED))
+            return
+        self._last_image = dict(image)
+        if ascii_mode:
+            await self._push_image_viewer(
+                image, ascii_mode=True, note="ASCII 字符预览"
+            )
+            return
+        try:
+            from bioa.ui.terminal_image import (
+                detect_image_protocol,
+                show_image_viewer,
+            )
+
+            protocol = detect_image_protocol()
+        except Exception:
+            protocol = "halfblock"
+            show_image_viewer = None  # type: ignore[assignment]
+        if force_modal or protocol == "halfblock":
+            await self._push_image_viewer(image)
+            return
+        result = None
+        if show_image_viewer is not None:
+            try:
+                result = show_image_viewer(self, image)
+            except Exception:
+                logger.debug("fullscreen image viewer failed", exc_info=True)
+                result = None
+        if result is None:
+            # Native protocol unavailable/failed: keep the image visible.
+            self._enable_halfblock_fallbacks(image)
+            await self._push_image_viewer(
+                image, note=f"{protocol} 全屏原图不可用，已切换半块预览"
+            )
+        else:
+            self._flash_status(f"已全屏显示原图（{result}）", R.SUCCESS)
+
     async def _open_fullscreen_image(self, image: dict[str, Any]) -> None:
         try:
-            from bioa.ui.terminal_image import show_image_viewer
-
-            show_image_viewer(self, image)
+            await self._open_image_task(image)
         except Exception:
             logger.debug("fullscreen image viewer failed", exc_info=True)
-        finally:
-            self.composer.focus()
+
+    def _open_terminal_image(self, image: dict[str, Any]) -> None:
+        """Entry point for clicking an image preview in the transcript."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        try:
+            loop.create_task(self._open_image_task(image))
+        except Exception:
+            pass
+
+    async def _resolve_view_image(self, target: str) -> tuple[dict[str, Any] | None, str | None]:
+        from bioa.execution.image_view import (
+            image_descriptor,
+            resolve_project_image,
+        )
+
+        raw = (target or "").strip().strip('"').strip("'")
+        if raw:
+            candidate = Path(raw).expanduser()
+            if candidate.is_file():
+                return image_descriptor(candidate), None
+        try:
+            from bioa.db import base as db_base
+            from bioa.db.models import Project
+
+            root = self.project.get("data_root") or os.getcwd()
+            output_dir = self.project.get("output_dir")
+            extra = [output_dir] if output_dir else []
+
+            def _resolve() -> tuple[Any, str | None]:
+                try:
+                    with db_base.SessionLocal() as db:
+                        project = db.get(Project, str(self.project["id"]))
+                        if project is None:
+                            return None, "未找到当前项目。"
+                        return resolve_project_image(
+                            raw or "查看最新图片",
+                            db=db,
+                            project=project,
+                            roots=[str(root)],
+                            extra_directories=extra,
+                        )
+                except Exception as exc:
+                    return None, f"查找图片失败：{exc}"
+
+            path, error = await asyncio.to_thread(_resolve)
+        except Exception as exc:
+            return None, f"查找图片失败：{exc}"
+        if path is None:
+            return None, error
+        return image_descriptor(path), None
+
+    async def _cmd_view(self, arg: str) -> None:
+        tokens = arg.strip().split()
+        ascii_mode = False
+        force_modal = False
+        target_parts: list[str] = []
+        for token in tokens:
+            lowered = token.lower()
+            if lowered in ("ascii", "字符", "text"):
+                ascii_mode = True
+                force_modal = True
+            elif lowered in ("halfblock", "block", "blocks", "半块", "modal"):
+                force_modal = True
+            else:
+                target_parts.append(token)
+        target = " ".join(target_parts).strip()
+        image: dict[str, Any] | None = None
+        if target:
+            image, error = await self._resolve_view_image(target)
+            if image is None:
+                self._show_system(
+                    Text(error or f"未找到图片：{target}", style=R.WARNING)
+                )
+                return
+        else:
+            if self._last_image and Path(str(self._last_image.get("path") or "")).is_file():
+                image = self._last_image
+            else:
+                image, error = await self._resolve_view_image("")
+                if image is None and error:
+                    self._show_system(Text(error, style=R.WARNING))
+                    return
+        if image is None:
+            self._show_system(
+                Text(
+                    "当前没有可查看的图片。先完成绘图分析，或输入 /view <图片路径>。",
+                    style=R.MUTED,
+                )
+            )
+            return
+        await self._open_image_task(
+            image, force_modal=force_modal, ascii_mode=ascii_mode
+        )
 
     async def _apply_turn(self, turn: TurnResult) -> None:
         self.busy = False
         keep_pending = (
-            turn.intent in ("set_output_dir", "display_image", "inspect_file")
+            turn.intent in ("set_output_dir", "display_image", "inspect_file", "directory_help")
             and self.pending_proposal is not None
         )
         await self._render_turn_message(turn, keep_pending=keep_pending)
@@ -1530,7 +1841,8 @@ class BioAApp(App):
         await self._refresh_chrome()
         if turn.message_type == "error":
             self._update_status("error")
-        self.composer.focus()
+        if not isinstance(self.screen, ImageViewerScreen):
+            self.composer.focus()
 
     # ----------------------------------------------------------------- commands
     async def _handle_command(self, line: str) -> None:
@@ -1575,6 +1887,8 @@ class BioAApp(App):
         elif cmd == "/files":
             await self._refresh_view_data_async()
             self._show_system(self._panel("数据文件", R.files_renderable(self.view)))
+        elif cmd == "/skills":
+            self._cmd_skills(arg)
         elif cmd == "/context":
             await self._refresh_view_data_async()
             self._show_system(self._panel("上下文记忆", R.context_renderable(self.view)))
@@ -1588,6 +1902,8 @@ class BioAApp(App):
             self._show_system(self._panel("任务记录", R.tasks_renderable(self.view)))
         elif cmd == "/jobs":
             self._cmd_jobs(arg)
+        elif cmd == "/view":
+            await self._cmd_view(arg)
         elif cmd == "/attach":
             self._cmd_attach(arg)
         elif cmd == "/clear-attach":
@@ -1651,6 +1967,13 @@ class BioAApp(App):
                     style=R.SUCCESS,
                 )
             )
+        elif outcome.terminal and terminal_likely_supports_osc52():
+            self._show_system(
+                Text(
+                    f"已复制{label}到剪贴板（{len(text)} 字符，终端 OSC 52）。",
+                    style=R.SUCCESS,
+                )
+            )
         elif outcome.terminal or outcome.internal:
             self._show_system(
                 Text(
@@ -1672,6 +1995,9 @@ class BioAApp(App):
         if target in ("last", "last-reply", "last_reply", "回复"):
             text = self.conversation.last_assistant_text()
             label = "最后一条回复"
+        elif target in ("raw", "markdown", "md", "原始", "原文"):
+            text = self.conversation.last_assistant_raw()
+            label = "最后一条回复（原始 Markdown）"
         elif target in ("", "all", "全部"):
             text = self.conversation.transcript_text()
             label = "对话历史"
@@ -1685,13 +2011,15 @@ class BioAApp(App):
             ]
             if idx < 1 or idx > len(messages):
                 self._show_system(
-                    Text(f"序号超出范围（1–{len(messages)}）。用法: /copy [all|last|序号]", style=R.WARNING)
+                    Text(f"序号超出范围（1–{len(messages)}）。用法: /copy [all|last|raw|序号]", style=R.WARNING)
                 )
                 return
             text = messages[idx - 1]
             label = f"第 {idx} 条消息"
         else:
-            self._show_system(Text("用法: /copy [all|last|序号]", style=R.WARNING))
+            self._show_system(
+                Text("用法: /copy [all|last|raw|序号]", style=R.WARNING)
+            )
             return
         if not text:
             self._show_system(Text("当前没有可复制的内容。", style=R.MUTED))
@@ -1850,6 +2178,43 @@ class BioAApp(App):
                     style=R.MUTED,
                 )
             )
+
+    def _cmd_skills(self, arg: str) -> None:
+        """List skills or show the data-prep/usage guide for one skill."""
+        from bioa.agent.skill_guide import format_skill_catalog, format_skill_guide
+        from bioa.skills.registry import discover
+
+        try:
+            registry = discover(
+                self.settings.skills_dir,
+                extra_dirs=[getattr(self.settings, "community_skills_dir", "")],
+            )
+        except Exception as exc:
+            self._show_system(Text(f"无法加载技能库：{exc}", style=R.ERROR))
+            return
+        name = arg.strip()
+        if not name:
+            reply = format_skill_catalog(registry)
+        else:
+            if name not in registry:
+                lowered = name.lower()
+                matches = [n for n in registry.names() if lowered in n.lower()]
+                if len(matches) == 1:
+                    name = matches[0]
+                else:
+                    hint = f"；名称相近的技能：{', '.join(matches)}" if matches else ""
+                    self._show_system(
+                        Text(
+                            f"未知技能：{name!r}。输入 /skills 查看可用技能列表{hint}",
+                            style=R.WARNING,
+                        )
+                    )
+                    return
+            reply = format_skill_guide(
+                registry.get(name),
+                data_root=self.project.get("data_root"),
+            )
+        self._show_system(RichMarkdown(reply))
 
     async def _cmd_new(self, arg: str) -> None:
         if self.active_jobs:
@@ -2191,6 +2556,7 @@ class BioAApp(App):
         self._stream_widget = None
         self._stream_id = None
         self._stream_buffer = ""
+        self._stream_painted_text = None
         await self.conversation.mount(
             WelcomeBanner(self.project, self.view, classes="welcome-banner")
         )
@@ -2412,6 +2778,11 @@ class BioAApp(App):
                     f"已复制选中内容（{len(text)} 字符）",
                     R.SUCCESS,
                 )
+            elif copied and outcome.terminal and terminal_likely_supports_osc52():
+                self._flash_status(
+                    f"已复制选中内容（{len(text)} 字符）",
+                    R.SUCCESS,
+                )
             elif copied:
                 self._flash_status(
                     f"已复制选中内容（{len(text)} 字符）· 外部粘贴失败按 F2",
@@ -2452,6 +2823,14 @@ class BioAApp(App):
                     f"已复制选中内容（{len(selected)} 字符）",
                     R.SUCCESS,
                 )
+            elif (
+                outcome.terminal
+                and terminal_likely_supports_osc52()
+            ):
+                self._flash_status(
+                    f"已复制选中内容（{len(selected)} 字符）",
+                    R.SUCCESS,
+                )
             elif outcome.terminal or outcome.internal:
                 self._flash_status(
                     f"已复制选中内容（{len(selected)} 字符）· 外部粘贴失败按 F2",
@@ -2473,6 +2852,20 @@ class BioAApp(App):
     def action_interrupt(self) -> None:
         if self._copy_active_selection():
             return
+        if self._shell_proc is not None and getattr(self._shell_proc, "returncode", None) is None:
+            proc = self._shell_proc
+            try:
+                if os.name == "posix":
+                    os.killpg(os.getpgid(proc.pid), 15)
+                else:
+                    proc.terminate()
+            except Exception:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            self._flash_status("已中断当前 shell 命令", R.WARNING)
+            return
         if self.composer.text:
             self.composer.load_text("")
             self._hide_slash()
@@ -2481,9 +2874,22 @@ class BioAApp(App):
             self.composer.focus()
             return
         if self.busy:
-            self._flash_status(
-                "当前步骤运行中；可继续输入补充需求（自动排队），后台任务用 /jobs cancel 取消"
-            )
+            event = self._active_cancel
+            if event is not None:
+                if not event.is_set():
+                    event.set()
+                    self._cancel_requested = True
+                    self._show_system(
+                        Text(
+                            "已请求中断当前任务，等待当前步骤安全停止…",
+                            style=R.WARNING,
+                        )
+                    )
+                self._flash_status("正在中断当前任务…", R.WARNING)
+            else:
+                self._flash_status(
+                    "当前步骤运行中；可继续输入补充需求（自动排队），后台任务用 /jobs cancel 取消"
+                )
             return
         if self.active_jobs:
             self._flash_status(

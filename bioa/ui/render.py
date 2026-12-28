@@ -139,17 +139,19 @@ def help_renderable() -> Group:
         ("/delete <名称|ID> [--yes] [--purge-results]", "删除项目及 BioA 记录（需 --yes 确认）"),
         ("/reset [名称|ID] [--yes] [--purge-results]", "清空项目历史/上下文/任务/产物记录（保留项目）"),
         ("/files", "列出当前项目的数据文件"),
+        ("/skills [名称]", "查看技能库列表，或某个技能的数据准备要求与启动/使用指南"),
         ("/context", "查看已确认的上下文记忆"),
         ("/artifacts", "列出分析产物"),
         ("/tasks", "列出任务记录"),
         ("/attach <key>=<path>", "为下一条消息附加输入文件（如 counts=/x.csv）"),
         ("/clear-attach", "清空待发送附件"),
+        ("/view [路径|文件名|halfblock|ascii]", "全屏查看分析图片（Kitty/iTerm2/Sixel 原图优先，支持半块/ASCII 回退）"),
         ("/confirm", "确认并执行待确认的方案"),
         ("/cancel", "取消待确认的方案"),
         ("/status", "显示项目、模型与运行状态"),
         ("/sidebar", "展开 / 收起项目侧栏"),
         ("/report", "生成 NSFChelp 风格的专业 HTML 分析报告（支持图表与专家解读）"),
-        ("/copy [all|last|序号]", "复制全部对话历史、最后一条回复或指定序号消息到剪贴板"),
+        ("/copy [all|last|raw|序号]", "复制全部对话历史、最后一条回复（渲染后纯文本）、raw 原始 Markdown 或指定序号消息到剪贴板"),
         ("/select", "切换终端原生鼠标选择模式（拖选后用终端快捷键复制到其他窗口）"),
         ("/shell", "切换到 shell 原生滚动模式（使用终端自带滚动条/回滚；别名 /classic、/native）"),
         ("/clear", "清空当前屏幕显示（不删除项目历史）"),
@@ -172,12 +174,14 @@ def help_renderable() -> Group:
         ("确认 / y", "待确认方案时发送即执行（作为后台子代理运行，可继续交互）"),
         ("Ctrl+B", "展开 / 收起项目侧栏"),
         ("Ctrl+L", "清空对话显示"),
-        ("Ctrl+C", "有选中内容时复制；否则清空输入；输入为空时连续两次退出"),
+        ("Ctrl+C", "有选中内容时复制；否则清空输入；任务运行中中断当前任务；输入为空时连续两次退出"),
         ("Ctrl+Shift+C / Cmd+C", "复制当前选中的对话或输入内容（Windows 终端也可用 Ctrl+C）"),
         ("鼠标拖选", "松开鼠标即自动复制到剪贴板；右键可再次复制选区；按住 Shift 拖动使用终端原生选择"),
         ("F2 / Ctrl+Shift+S", "切换终端原生选择模式（MobaXterm/Xshell 等不支持 OSC 52 时，拖选后用终端快捷键复制到任意窗口）"),
-        ("/copy [all|last|序号]", "复制全部对话历史、最后一条回复或指定序号消息到剪贴板"),
+        ("/copy [all|last|raw|序号]", "复制全部对话历史、最后一条回复（渲染后纯文本）、raw 原始 Markdown 或指定序号消息到剪贴板"),
         ("/select", "终端原生选择模式（释放鼠标捕获后拖选，用终端快捷键复制；再次输入或按 F2 恢复）"),
+        ("/view [路径|ascii]", "全屏查看图片：原图协议优先；无图形协议时在 TUI 内打开半块/ASCII 预览"),
+        ("Ctrl+J / 多行输入", "输入框自动随多行内容增高（最高 10 行），不再挤压成单行"),
         ("Ctrl+D", "退出"),
     ]
     key_table = Table(show_header=True, box=None, padding=(0, 2), expand=True)
@@ -214,12 +218,62 @@ _ADAPT_LABELS = {
 }
 
 
+def _append_multi_plan_header(rows: Text, meta: dict[str, Any]) -> None:
+    order = meta.get("order") or []
+    mode = meta.get("mode")
+    if not order:
+        return
+    rows.append("计划模式  ", style=MUTED)
+    rows.append(
+        "Subagent 并行（无依赖，确认后同时启动）"
+        if mode == "parallel"
+        else "顺序执行（有依赖，每步启动前确认）",
+        style=f"bold {WARNING if mode != 'parallel' else INFO}",
+    )
+    rows.append("\n")
+    rows.append("步骤  ", style=MUTED)
+    rows.append(" → ".join(str(s) for s in order) + "\n", style=SUBTLE)
+    if mode == "sequential":
+        idx = int(meta.get("current_index") or 0) + 1
+        rows.append("当前进度  ", style=MUTED)
+        rows.append(f"第 {idx}/{len(order)} 步：{order[idx - 1] if idx <= len(order) else '?'}\n", style=SUBTLE)
+
+
 def proposal_renderable(proposal: dict[str, Any]) -> Group:
-    skill = proposal.get("skill", "?")
     rows = Text()
+    meta = proposal.get("multi_analysis")
+    meta = meta if isinstance(meta, dict) else {}
+    nested_steps = proposal.get("steps") if isinstance(proposal.get("steps"), list) else []
+    if meta.get("mode") == "parallel" and nested_steps and not proposal.get("inputs"):
+        rows.append("技能  ", style=MUTED)
+        rows.append("多技能并行分析（Subagent）", style=f"bold {ACCENT_SOFT}")
+        rows.append("\n")
+        _append_multi_plan_header(rows, meta)
+        for idx, step in enumerate(nested_steps, start=1):
+            step_prop = step.get("proposal") if isinstance(step, dict) else None
+            if not isinstance(step_prop, dict):
+                continue
+            rows.append(f"子代理 {idx}: {step.get('skill', '?')}\n", style=f"bold {TEXT}")
+            inputs = step_prop.get("inputs") or {}
+            if inputs:
+                for key, value in inputs.items():
+                    rows.append(f"  {key}  ", style=f"bold {TEXT}")
+                    rows.append(f"{value}\n", style=SUBTLE)
+            params = step_prop.get("params") or {}
+            if params:
+                for key, value in params.items():
+                    rows.append(f"  参数 {key}  ", style=f"bold {SUBTLE}")
+                    rows.append(f"{value}\n", style=SUBTLE)
+            for warning in step_prop.get("warnings") or []:
+                rows.append(f"  ⚠ {warning}\n", style=WARNING)
+        return Group(rows)
+
+    skill = proposal.get("skill", "?")
     rows.append("技能  ", style=MUTED)
     rows.append(skill, style=f"bold {ACCENT_SOFT}")
     rows.append("\n")
+    if meta:
+        _append_multi_plan_header(rows, meta)
 
     rows.append("输入\n", style=f"bold {SUBTLE}")
     inputs = proposal.get("inputs") or {}

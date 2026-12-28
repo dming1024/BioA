@@ -313,18 +313,18 @@ def test_tui_mouse_enabled_by_default(monkeypatch):
     assert _tui_mouse_enabled() is True
 
 
-def test_tui_inline_mode_enabled_by_default(monkeypatch):
+def test_tui_alt_screen_mode_enabled_by_default(monkeypatch):
     from bioa.cli import _tui_inline_enabled
 
     monkeypatch.delenv("BIOA_TUI_INLINE", raising=False)
-    assert _tui_inline_enabled() is True
-    monkeypatch.setenv("BIOA_TUI_INLINE", "0")
     assert _tui_inline_enabled() is False
     monkeypatch.setenv("BIOA_TUI_INLINE", "1")
     assert _tui_inline_enabled() is True
+    monkeypatch.setenv("BIOA_TUI_INLINE", "0")
+    assert _tui_inline_enabled() is False
 
 
-def test_launch_tui_runs_inline_without_clearing_shell_output(
+def test_launch_tui_defaults_to_alt_screen_and_keeps_inline_opt_in(
     tmp_path, monkeypatch
 ):
     import bioa.cli as cli
@@ -351,13 +351,13 @@ def test_launch_tui_runs_inline_without_clearing_shell_output(
     monkeypatch.delenv("BIOA_TUI_INLINE", raising=False)
     monkeypatch.delenv("BIOA_TUI_MOUSE", raising=False)
     assert cli._launch_tui(settings, project) == 0
-    assert runs[-1]["inline"] is True
-    assert runs[-1]["inline_no_clear"] is True
+    assert "inline" not in runs[-1]
     assert runs[-1]["mouse"] is True
 
-    monkeypatch.setenv("BIOA_TUI_INLINE", "0")
+    monkeypatch.setenv("BIOA_TUI_INLINE", "1")
     assert cli._launch_tui(settings, project) == 0
-    assert "inline" not in runs[-1]
+    assert runs[-1]["inline"] is True
+    assert runs[-1]["inline_no_clear"] is True
     assert runs[-1]["mouse"] is True
 
 

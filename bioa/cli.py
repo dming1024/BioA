@@ -621,16 +621,18 @@ def _tui_mouse_enabled() -> bool:
 
 
 def _tui_inline_enabled() -> bool:
-    """Run the TUI inline in the shell terminal by default (Claude-style).
+    """Use the alternate-screen full-screen TUI by default (Claude Code style).
 
-    Inline mode avoids the alternate screen so shell scrollback stays intact
-    and the conversation remains visible in the terminal after exiting.
-    Set ``BIOA_TUI_INLINE=0`` to restore the full-screen alternate-screen TUI.
+    The alternate screen gives Textual its partial ``ChopsUpdate`` diff engine
+    (only changed cells are written — flicker-free and smooth over SSH),
+    hides the cursor, enables mouse capture, and leaves the shell's previous
+    scrollback untouched on exit.  Set ``BIOA_TUI_INLINE=1`` to run embedded
+    inline in the current shell buffer instead.
     """
     value = os.environ.get("BIOA_TUI_INLINE", "").strip().lower()
     if value:
         return value not in ("0", "false", "no", "off")
-    return not sys.platform.startswith("win")
+    return False
 
 
 def _tui_color_system() -> str | None:

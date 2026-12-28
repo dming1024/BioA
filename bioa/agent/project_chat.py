@@ -20,8 +20,10 @@ import json
 import logging
 import math
 import re
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from sqlalchemy.orm import Session
@@ -95,8 +97,14 @@ from bioa.agent.interview import (
     starts_with_affirmative,
 )
 from bioa.agent.planner import match_inputs_with_llm, plan_with_llm
+from bioa.agent.skill_guide import (
+    detect_skill_guide_query,
+    format_skill_catalog,
+    format_skill_guide,
+)
 from bioa.agent.rules import (
     ProjectExtraction,
+    detect_multi_skill_intents,
     requests_file_inspection,
     rule_project_extraction,
 )
@@ -164,6 +172,21 @@ from bioa.data.selection import (
     selection_display_parts,
     validate_stored_selection,
     wants_clear_group_selection,
+)
+from bioa.data.column_mapping import (
+    COLUMN_MAPPING_SCHEMA,
+    collect_input_columns,
+    parse_column_mapping_text,
+    wants_clear_column_mapping,
+)
+from bioa.data.column_requirements import (
+    COLUMN_CLARIFICATION_SCHEMA,
+    analyze_input_columns,
+    available_columns_from_state,
+    clarification_state,
+    format_column_clarification_question,
+    suggested_mapping_from_state,
+    wants_confirm_column_mapping,
 )
 from bioa.execution.runner import ExecutionError
 from bioa.execution.env_manager import EnvManager
@@ -265,7 +288,7 @@ _CURRENT_DIR_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _FOLDER_HINT_AFTER_RE = re.compile(
-    r"(?:工作目录|文件夹|目录|工作区|folder|directory|dir)"
+    r"(?:工作目录|文件夹|目录|工作区|\bfolder\b|\bdirectory\b|\bdir\b)"
     r"\s*(?:名(?:字|称)?)?\s*(?:下|里|中|下面|里面|底下)?\s*(?:的)?\s*"
     r"(?:(?:是|为|叫|:|：)\s*)?[\\/]?[\"']?"
     r"([A-Za-z0-9_.~-][A-Za-z0-9_.~/\\-]*)[\"']?",
@@ -283,6 +306,9 @@ _FOLDER_HINT_STOPWORDS = {
     "file", "contains", "contain", "has", "have", "includes", "include",
     "holds", "stores", "there", "below", "under", "inside", "new", "create",
     "make", "set", "open", "use", "working", "scan", "check", "find",
+    "switch", "change", "cd", "can", "could", "would", "you", "me", "help",
+    "want", "need", "like", "named", "called", "new", "work", "workdir",
+    "one", "some", "any", "that", "it",
 }
 _FOLDER_NAME_CLAUSE_RE = re.compile(
     r"(?:文件夹|目录)\s*名(?:字|称)?\s*(?:是|为|叫|:|：)?\s*[\"']?"
@@ -298,7 +324,35 @@ _CREATE_DIR_TARGET_WORDS = (
 )
 _CREATE_DIR_TOKEN_RE = re.compile(
     r"(?:工作目录|目录|文件夹|工作区|directory|folder)"
-    r"\s*(?:为|到|在|是|:|：)?\s*[\"']?([^\s\"'，。；：,;!?！？)]+)",
+    r"\s*(?:为|到|在|是|:|：)?\s*"
+    r"(?:[\"']([^\"'\n]+)[\"']|([A-Za-z0-9_.~/\\-]+))",
+    re.IGNORECASE,
+)
+_CREATE_DIR_STOPWORDS = _FOLDER_HINT_STOPWORDS | {
+    "named", "called", "or", "and", "new", "work", "workdir", "switch",
+    "change", "cd", "can", "could", "would", "you", "me", "help", "want",
+    "need", "like", "to", "please", "one", "some", "any", "that", "it",
+}
+
+# Natural-language questions about whether BioA can switch/create directories
+# must be answered with /cd guidance -- never treated as a directory name.
+_DIR_MANAGEMENT_ACTION_WORDS = (
+    "切换", "换到", "换目录", "换工作目录", "新建", "创建", "建立", "建一个",
+    "更改", "修改", "设置", "进入", "切到", "改", "new", "switch", "change",
+    "create", "make", "mkdir",
+)
+_DIR_MANAGEMENT_OBJECT_WORDS = (
+    "目录", "文件夹", "工作目录", "工作区", "工作路径", "cwd", "pwd",
+    "directory", "folder", "dir",
+)
+_DIR_MANAGEMENT_OUTPUT_RE = re.compile(
+    r"(?:输出|结果|output|result)\s*(?:目录|文件夹|directory|folder)"
+    r"|output_dir|results?_dir",
+    re.IGNORECASE,
+)
+_DIR_MANAGEMENT_QUESTION_RE = re.compile(
+    r"(?:吗|么|呢|[?？]|能不能|能否|可否|是否可以|可不可以|行不行|"
+    r"如何|怎么|怎样|是否|什么|哪里|哪个|可以帮我|能帮我)",
     re.IGNORECASE,
 )
 
@@ -313,11 +367,45 @@ def _wants_create_working_dir(content: str | None) -> bool:
     )
 
 
+def _looks_like_directory_capability_question(content: str | None) -> bool:
+    """True for side questions like "你能切换目录或者新建目录吗？".
+
+    These are capability/usage questions, not instructions with a concrete
+    target path.  They must be answered deterministically (pointing at /cd)
+    instead of creating a directory named after the prose.
+    """
+    text = (content or "").strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    if _DIR_MANAGEMENT_OUTPUT_RE.search(lowered):
+        return False
+    has_action = any(k in lowered for k in _DIR_MANAGEMENT_ACTION_WORDS)
+    has_object = any(k in lowered for k in _DIR_MANAGEMENT_OBJECT_WORDS) or bool(
+        re.search(r"\bcd\b", lowered)
+    )
+    if not (has_action and has_object):
+        return False
+    if not _DIR_MANAGEMENT_QUESTION_RE.search(text):
+        return False
+    # An explicit path / folder name / quoted name is a real request.
+    if _PATH_TOKEN_RE.search(text) or _RELATIVE_PATH_TOKEN_RE.search(text):
+        return False
+    for match in _CREATE_DIR_TOKEN_RE.finditer(text):
+        token = (match.group(1) or match.group(2) or "").strip().lower()
+        if token and token not in _CREATE_DIR_STOPWORDS:
+            return False
+    if _folder_hint_matches(text):
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class DataRootCandidate:
     raw: str
     resolved: str
     is_dir: bool
+    derived_from_file: bool = False
 
 
 def _current_dir_match(text: str) -> re.Match[str] | None:
@@ -455,6 +543,7 @@ def _find_data_root_candidate(
                     raw=raw,
                     resolved=str(path.parent.resolve()),
                     is_dir=True,
+                    derived_from_file=True,
                 )
             continue
         if path.is_dir():
@@ -482,6 +571,7 @@ def _find_data_root_candidate(
                 raw=raw,
                 resolved=str(path.parent.resolve()),
                 is_dir=True,
+                derived_from_file=True,
             )
         if allow_create and not path.exists():
             return DataRootCandidate(raw=raw, resolved=str(path), is_dir=False)
@@ -507,6 +597,7 @@ def _find_data_root_candidate(
                 raw=raw_match or token,
                 resolved=str(path.parent.resolve()),
                 is_dir=True,
+                derived_from_file=True,
             )
         if allow_create and not path.exists():
             return DataRootCandidate(
@@ -523,8 +614,11 @@ def _find_data_root_candidate(
         # Also accept a bare directory name after keywords such as
         # "新建工作目录 bio_work".
         for match in _CREATE_DIR_TOKEN_RE.finditer(text):
-            raw = match.group(1).strip().rstrip(".,;:)]}>，。；：！？）】")
+            raw = (match.group(1) or match.group(2) or "").strip()
+            raw = raw.rstrip(".,;:)]}>，。；：！？）】")
             if not raw or "://" in raw or raw in _CREATE_DIR_TARGET_WORDS:
+                continue
+            if raw.lower() in _CREATE_DIR_STOPWORDS:
                 continue
             if raw in _CREATE_DIR_KEYWORDS or not re.search(
                 r"[\w./~-]", raw
@@ -621,6 +715,26 @@ class OutputDirCandidate:
     exists: bool
 
 
+def _window_has_keyword(window: str, keywords: tuple[str, ...]) -> bool:
+    """Keyword match with ASCII word boundaries ("result" != "de_result")."""
+    lowered = (window or "").lower()
+    for kw in keywords:
+        k = str(kw).lower()
+        if not k:
+            continue
+        if re.fullmatch(r"[a-z0-9_ ]+", k):
+            if re.search(rf"(?<![a-z0-9_]){re.escape(k)}(?![a-z0-9_])", lowered):
+                return True
+        elif k in lowered:
+            return True
+    return False
+
+
+_OUTPUT_DIR_ASSIGN_KEYS = {
+    "output_dir", "out_dir", "result_dir", "results_dir", "output", "results",
+}
+
+
 def _find_output_dir_candidate(
     content: str | None,
     *,
@@ -641,13 +755,20 @@ def _find_output_dir_candidate(
         raw = re.sub(r"[\x00-\x1f\x7f]", "", raw)
         if not raw or "://" in raw:
             continue
+        # Input/parameter assignments like "de_result=/path/DE_result.csv"
+        # are inputs, not an output-directory instruction.
+        prefix = text[: match.start()]
+        assign = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*$", prefix)
+        if assign and assign.group(1).lower() not in _OUTPUT_DIR_ASSIGN_KEYS:
+            continue
         # Inspect a short window around the path for output-directory intent.
         before = text[max(0, match.start() - 64): match.start()]
         after = text[match.end(): match.end() + 32]
         clause_before = re.split(r"[，,。；;！!？?\n]", before)[-1].lower()
         clause_after = re.split(r"[，,。；;！!？?\n]", after)[0].lower()
-        has_output_kw = any(k in clause_before or k in clause_after for k in _OUTPUT_KEYWORDS)
-        has_save_kw = any(k in clause_before or k in clause_after for k in _OUTPUT_SAVE_KEYWORDS)
+        window = clause_before + " " + clause_after
+        has_output_kw = _window_has_keyword(window, _OUTPUT_KEYWORDS)
+        has_save_kw = _window_has_keyword(window, _OUTPUT_SAVE_KEYWORDS)
         has_data_kw = any(k in clause_before for k in _OUTPUT_DATA_KEYWORDS)
         if not has_output_kw and not (has_save_kw and not has_data_kw):
             continue
@@ -1454,6 +1575,12 @@ _SAMPLE_SELECTION_CONTEXT_KEY = "__sample_selection__"
 _LEGACY_GROUP_SELECTION_CONTEXT_KEY = "__group_selection__"
 _SAMPLE_SELECTION_ORIGIN_KEY = "__sample_selection_origin__"
 _LEGACY_GROUP_SELECTION_ORIGIN_KEY = "__group_selection_origin__"
+_COLUMN_MAPPING_CONTEXT_KEY = "__column_mapping__"
+_COLUMN_MAPPING_ORIGIN_KEY = "__column_mapping_origin__"
+
+
+def _column_clarification_key(task_id: str) -> str:
+    return f"column_mapping_clarification:{task_id}"
 
 
 def _latest_user_message_text(db: Session, project_id: str) -> str:
@@ -1616,6 +1743,145 @@ def _resolve_sample_selection(
     return parsed
 
 
+def _available_input_columns(inputs: dict[str, Any]) -> list[str]:
+    try:
+        headers = collect_input_columns(inputs)
+    except Exception:
+        logger.debug("could not read input headers for column mapping", exc_info=True)
+        return []
+    ordered: list[str] = []
+    for cols in headers.values():
+        for col in cols:
+            col_s = str(col)
+            if col_s not in ordered:
+                ordered.append(col_s)
+    return ordered
+
+
+def _resolve_column_mapping(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    inputs: dict[str, Any],
+    roots: list[str],
+    trusted: set[str],
+) -> tuple[dict[str, str] | None, Readiness | None]:
+    """Parse explicit user column mappings and persist them for traceability.
+
+    Returns ``(mapping, restored_readiness)``.  ``restored_readiness`` is only
+    populated when the user explicitly cleared a previous mapping and the
+    original input paths were restored.
+    """
+    text = _latest_user_message_text(db, project.id)
+    ctx = get_context_map(db, task.id)
+    stored_row = ctx.get(_COLUMN_MAPPING_CONTEXT_KEY)
+    clarify_state = get_project_value(
+        db, project.id, _column_clarification_key(task.id)
+    )
+    if not isinstance(clarify_state, dict) or not clarify_state:
+        clarify_state = None
+    if wants_clear_column_mapping(text):
+        delete_project_field(db, project.id, _column_clarification_key(task.id))
+        origin_row = ctx.get(_COLUMN_MAPPING_ORIGIN_KEY)
+        origin = (
+            (origin_row.value_json or {}).get("value")
+            if origin_row is not None else None
+        )
+        restored: Readiness | None = None
+        if isinstance(origin, dict) and origin:
+            required = set(required_keys(contract))
+            for key, source in origin.items():
+                if (
+                    key in contract.inputs
+                    and isinstance(source, str)
+                    and Path(source).is_file()
+                ):
+                    upsert_field(
+                        db,
+                        task_id=task.id,
+                        key=key,
+                        value=source,
+                        status="user_confirmed",
+                        source="user_text",
+                        evidence="column mapping cleared; restored original input",
+                        is_required=key in required,
+                    )
+            for key in (_COLUMN_MAPPING_CONTEXT_KEY, _COLUMN_MAPPING_ORIGIN_KEY):
+                delete_field(db, task_id=task.id, key=key)
+            restored = compute_readiness(
+                contract, get_context_map(db, task.id), roots, trusted_paths=trusted
+            )
+        else:
+            delete_field(db, task_id=task.id, key=_COLUMN_MAPPING_CONTEXT_KEY)
+        return None, restored
+
+    available = _available_input_columns(inputs)
+    state_columns = available_columns_from_state(clarify_state)
+    available_for_parse = list(available)
+    for col in state_columns:
+        if col not in available_for_parse:
+            available_for_parse.append(col)
+    parsed = parse_column_mapping_text(
+        text, available_columns=available_for_parse or None
+    )
+    if not parsed and clarify_state and wants_confirm_column_mapping(text, clarify_state):
+        parsed = suggested_mapping_from_state(clarify_state) or None
+    stored_value = (
+        (stored_row.value_json or {}).get("value")
+        if stored_row is not None else None
+    )
+    stored_mapping = (
+        dict(stored_value.get("mapping") or {})
+        if isinstance(stored_value, dict)
+        and isinstance(stored_value.get("mapping"), dict)
+        else {}
+    )
+    available_keys = {
+        re.sub(r"\s+", "", str(c).strip().casefold()) for c in available
+    }
+    # Keep earlier mappings only while their source columns are still present
+    # in the raw inputs (e.g. a previous turn was blocked before the mapped
+    # copy was bound into task context).  Once the mapped copy is bound, the
+    # source columns are gone and re-applying would be a no-op/error.
+    applicable_stored = {
+        src: dst for src, dst in stored_mapping.items()
+        if re.sub(r"\s+", "", str(src).strip().casefold()) in available_keys
+    }
+    merged: dict[str, str] = dict(applicable_stored)
+    if parsed:
+        merged.update(parsed)
+    if not merged:
+        return None, None
+    if parsed or merged != stored_mapping:
+        info = {
+            "schema": COLUMN_MAPPING_SCHEMA,
+            "mapping": dict(merged),
+            "source_text": (
+                text[:300] if parsed
+                else str(
+                    (stored_value or {}).get("source_text") or ""
+                )[:300]
+            ),
+        }
+        upsert_field(
+            db,
+            task_id=task.id,
+            key=_COLUMN_MAPPING_CONTEXT_KEY,
+            value=info,
+            status="user_confirmed",
+            source="user_text",
+            evidence="explicit user column mapping: " + ", ".join(
+                f"{src}->{dst}" for src, dst in merged.items()
+            ),
+            is_required=False,
+        )
+        return merged, None
+    # Stored mapping still applicable on unchanged raw inputs.
+    return merged, None
+
+
 def _adapt_inputs_if_needed(
     db: Session,
     *,
@@ -1642,7 +1908,55 @@ def _adapt_inputs_if_needed(
         Path(settings.data_dir) / "workspaces" / project.id
         / "normalized" / contract.name / task.id
     )
+    column_mapping, restored_readiness = _resolve_column_mapping(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        inputs=readiness.inputs,
+        roots=roots,
+        trusted=trusted,
+    )
+    if restored_readiness is not None:
+        readiness = restored_readiness
+        if not readiness.ready or not readiness.inputs:
+            return readiness, None, None
     _params_in = dict(getattr(readiness, "params", None) or {})
+    # Confirm skill input column requirements BEFORE any adaptation/analysis.
+    # When required columns are missing (e.g. user headers are a1/a2/a3 instead
+    # of time/status/group), ask the user to confirm/specify a mapping using
+    # their real headers and value examples instead of letting the R script
+    # fail at execution time.
+    clarification = analyze_input_columns(
+        contract,
+        readiness.inputs,
+        params=_params_in,
+        mapping=column_mapping,
+    )
+    if clarification:
+        clarify = clarification_state(
+            contract,
+            task.id,
+            readiness.inputs,
+            params=_params_in,
+            mapping=column_mapping,
+            analysis=clarification,
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=_column_clarification_key(task.id),
+            value=clarify,
+            status="agent_inferred",
+            source="column_requirement_check",
+            evidence="input columns do not match skill requirements; awaiting user mapping confirmation",
+        )
+        return (
+            readiness,
+            None,
+            format_column_clarification_question(contract.name, clarify),
+        )
+    delete_project_field(db, project.id, _column_clarification_key(task.id))
     if wants_clear_group_selection(_latest_user_message_text(db, project.id)):
         ctx_before = get_context_map(db, task.id)
         sel_row = (
@@ -1710,7 +2024,25 @@ def _adapt_inputs_if_needed(
         # structural + data-integrity QC active here.
         enforce_method_safety=False,
         sample_selection=sample_selection,
+        column_mapping=column_mapping,
     )
+    column_mapping_info = result.get("column_mapping")
+    if column_mapping_info is not None:
+        if column_mapping_info.get("source_text") is None:
+            source_text = _latest_user_message_text(db, project.id)
+            if source_text:
+                column_mapping_info = {
+                    **column_mapping_info,
+                    "source_text": source_text[:300],
+                }
+        task._bioa_column_mapping = column_mapping_info
+        mapping_text = column_mapping_info.get("mapping") or {}
+        if mapping_text:
+            note = "column mapping: " + ", ".join(
+                f"{src}->{dst}" for src, dst in mapping_text.items()
+            )
+            if note not in notes:
+                notes.append(note)
     selection_info = result.get("selection")
     if selection_info is None and isinstance(sample_selection, dict):
         selection_info = sample_selection
@@ -1758,6 +2090,34 @@ def _adapt_inputs_if_needed(
                     notes.append("sample selection: " + "；".join(parts))
                 break
     if result.get("records"):
+        mapping_records = [
+            rec for rec in result.get("records") or []
+            if rec.get("preprocessing_stage") == "column_mapping"
+        ]
+        if mapping_records:
+            ctx_now = get_context_map(db, task.id)
+            origin_row = ctx_now.get(_COLUMN_MAPPING_ORIGIN_KEY)
+            origin = (
+                (origin_row.value_json or {}).get("value")
+                if origin_row is not None else None
+            )
+            origin = dict(origin) if isinstance(origin, dict) else {}
+            for rec in mapping_records:
+                original = readiness.inputs.get(rec["input"])
+                origin.setdefault(
+                    rec["input"],
+                    str(original) if original is not None else rec["source"],
+                )
+            upsert_field(
+                db,
+                task_id=task.id,
+                key=_COLUMN_MAPPING_ORIGIN_KEY,
+                value=origin,
+                status="user_confirmed",
+                source="user_text",
+                evidence="original inputs before user column mapping",
+                is_required=False,
+            )
         task._bioa_adaptation_records = list(result.get("records") or [])
     if result.get("pre_qc"):
         task._bioa_pre_qc = result.get("pre_qc")
@@ -1826,6 +2186,10 @@ def _adapt_inputs_if_needed(
                     "preprocessing_stage": rec.get("preprocessing_stage")
                     or ("subset_selection" if rec.get("selection") else "format_adaptation"),
                     **({"selection": selection_meta} if selection_meta else {}),
+                    **(
+                        {"column_mapping": rec.get("column_mapping")}
+                        if rec.get("column_mapping") else {}
+                    ),
                 },
             )
         )
@@ -2431,6 +2795,20 @@ def _proposal_from_context(
                         list(value) if isinstance(value, list) else value
                     )
             proposal["sample_selection"] = clean_selection
+        column_mapping_meta = getattr(task, "_bioa_column_mapping", None)
+        if isinstance(column_mapping_meta, dict) and column_mapping_meta.get("mapping"):
+            proposal["column_mapping"] = {
+                "schema": column_mapping_meta.get("schema") or COLUMN_MAPPING_SCHEMA,
+                "mapping": dict(column_mapping_meta.get("mapping") or {}),
+                **(
+                    {"source_text": column_mapping_meta.get("source_text")}
+                    if column_mapping_meta.get("source_text") else {}
+                ),
+                **(
+                    {"conflicts": list(column_mapping_meta.get("conflicts"))}
+                    if column_mapping_meta.get("conflicts") else {}
+                ),
+            }
         if data_flow is not None:
             proposal["dataset_spec"] = data_flow.spec.model_dump(mode="json")
             proposal["dataset_spec_id"] = data_flow.spec.dataset_id
@@ -3259,11 +3637,52 @@ def _inherit_project_context(
 
 def _cancel_pending(db: Session, project_id: str, pending: dict[str, Any] | None) -> None:
     if pending is not None:
-        task = db.get(Task, pending["task_id"])
+        task_id = pending["task_id"]
+        task = db.get(Task, task_id)
         if task is not None and task.state not in _TERMINAL_STATES:
             task.state = "cancelled"
-        delete_project_field(db, project_id, f"data_interview:{pending['task_id']}")
-        delete_project_field(db, project_id, f"workflow_request:{pending['task_id']}")
+        # Transactional rollback: a cancelled proposal must not leak its
+        # sample selection, column mapping or clarification state into the
+        # next request.
+        for key in (
+            _SAMPLE_SELECTION_CONTEXT_KEY,
+            _LEGACY_GROUP_SELECTION_CONTEXT_KEY,
+            _SAMPLE_SELECTION_ORIGIN_KEY,
+            _LEGACY_GROUP_SELECTION_ORIGIN_KEY,
+            _COLUMN_MAPPING_CONTEXT_KEY,
+            _COLUMN_MAPPING_ORIGIN_KEY,
+        ):
+            delete_field(db, task_id=task_id, key=key)
+        for key in (
+            f"data_interview:{task_id}",
+            f"workflow_request:{task_id}",
+            f"pending_workflow_plan:{task_id}",
+            f"pending_workflow_plan_hash:{task_id}",
+            f"pending_plan_record:{task_id}",
+            _column_clarification_key(task_id),
+        ):
+            delete_project_field(db, project_id, key)
+        for map_key in (
+            f"multi_plan_for_step:{task_id}",
+            f"multi_plan_for_coordinator:{task_id}",
+        ):
+            plan_id = get_project_value(db, project_id, map_key)
+            if isinstance(plan_id, str) and plan_id:
+                plan = get_project_value(
+                    db, project_id, f"{_MULTI_PLAN_PREFIX}{plan_id}"
+                )
+                plan = copy.deepcopy(plan) if isinstance(plan, dict) else plan
+                if isinstance(plan, dict) and plan.get("status") not in (
+                    "completed", "failed",
+                ):
+                    plan["status"] = "cancelled"
+                    _save_multi_plan(db, project_id, plan)
+            delete_project_field(db, project_id, map_key)
+        plan_record = load_pending_plan_record(db, project_id, task_id)
+        if isinstance(plan_record, dict) and plan_record.get("plan_id"):
+            invalidate_plan(
+                db, plan_record.get("plan_id"), "pending proposal cancelled by user"
+            )
     clear_pending_proposal(db, project_id)
     db.flush()
 
@@ -4945,7 +5364,9 @@ def _execute_task(
             text = text.rstrip() + "\n\n" + caveat
     followup_question: str | None = None
     followup_info: dict[str, Any] | None = None
-    if contract.handoff:
+    if contract.handoff and not get_project_value(
+        db, project.id, f"multi_plan_for_step:{task.id}"
+    ):
         prepared = _prepare_skill_handoffs(
             db, project=project, outcome=outcome, settings=settings,
             source_task=task,
@@ -5254,6 +5675,14 @@ def _resume_task_after_data_root(
 
     if adaptation_blocked:
         task.state = "interview"
+        upsert_project_field(
+            db, project_id=project.id, key="pending_task_id", value=task.id,
+            status="user_confirmed", source="agent",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="pending_skill", value=contract.name,
+            status="user_confirmed", source="agent",
+        )
         assistant = add_project_message(
             db,
             project_id=project.id,
@@ -5731,11 +6160,13 @@ def _handle_terminal_image_view(
     else:
         descriptor = image_descriptor(path)
         answer = (
-            f"已在终端渲染图片：{descriptor['name']}。\n"
+            f"已在终端显示图片：{descriptor['name']}。\n"
             f"- 路径：{descriptor['path']}\n"
-            f"- 固定显示区域：{descriptor['width']}×{descriptor['max_height']} 字符\n"
-            "- 已打开全屏预览（支持 Kitty / iTerm2 / Sixel 时显示原图；否则自动使用"
-            "高分辨率半块渲染），按任意键返回对话。"
+            f"- 对话内预览：真彩色半块渲染（固定显示区域 {descriptor['width']}×{descriptor['max_height']} 字符）\n"
+            "- 全屏查看：支持 Kitty / iTerm2 / Sixel 的终端会直接全屏显示原始图片（不做转换）；"
+            "其他终端在 TUI 内打开全屏半块/ASCII 预览。\n"
+            "- 可随时点击图片或输入 `/view` 重新打开；`/view ascii` 可切换字符预览，"
+            "也可用 `BIOA_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblock` 强制指定协议。"
         )
         payload = {"intent": "display_image", "image": descriptor}
         message_type = "result"
@@ -5972,6 +6403,128 @@ def _apply_data_interview_answer(
 
     delete_project_field(db, project.id, f"data_interview:{task_id}")
     return True, None, notes
+
+
+def _resume_task_after_column_clarification(
+    db: Session,
+    *,
+    project: Project,
+    pending: dict[str, Any],
+    registry: SkillRegistry,
+    roots: list[str],
+    settings: Settings,
+    llm: LLMProvider | None,
+    content: str,
+) -> ProjectChatResult:
+    """Apply the user's column-mapping clarification and re-plan the task."""
+    task = db.get(Task, pending["task_id"])
+    if task is None:
+        delete_project_field(
+            db, project.id, _column_clarification_key(str(pending["task_id"]))
+        )
+        clear_pending_proposal(db, project.id)
+        question = "待确认的任务不存在，请重新描述你的分析需求。"
+        assistant = add_project_message(
+            db, project_id=project.id, role="agent", message_type="text",
+            content=question,
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="idle", intent="modify_analysis",
+            action="message", skill=None, task_id=None, assistant=assistant,
+            question=question, context=list_project_context(db, project.id),
+        )
+    contract = registry.get(pending["skill"])
+    task.state = "understanding"
+    task.analysis_type = contract.name
+    trusted, _ = _trusted_artifact_map(db, project.id)
+    provider = None if llm is None or isinstance(llm, DisabledProvider) else llm
+    notes: list[str] = ["column mapping clarification reply"]
+    ctx_map = get_context_map(db, task.id)
+    readiness, proposal, blocked_question = _proposal_from_context(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        ctx_map=ctx_map,
+        roots=roots,
+        trusted=trusted,
+        settings=settings,
+        notes=notes,
+        provider=provider,
+    )
+    note = _join_notes(*notes)
+    if blocked_question:
+        task.state = "interview"
+        upsert_project_field(
+            db, project_id=project.id, key="pending_task_id", value=task.id,
+            status="user_confirmed", source="agent",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="pending_skill", value=contract.name,
+            status="user_confirmed", source="agent",
+        )
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="question", content=blocked_question,
+            payload={"missing_fields": [], "adaptation_blocked": True},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state=task.state, intent="modify_analysis",
+            action="message", skill=contract.name, task_id=task.id,
+            assistant=assistant, missing_fields=[], question=blocked_question,
+            context=list_project_context(db, project.id), note=note,
+        )
+    delete_project_field(
+        db, project.id, _column_clarification_key(task.id)
+    )
+    if readiness.ready and proposal is not None:
+        task.state = "awaiting_execution_approval"
+        upsert_project_field(
+            db, project_id=project.id, key="pending_task_id", value=task.id,
+            status="user_confirmed", source="agent",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="pending_skill", value=contract.name,
+            status="user_confirmed", source="agent",
+        )
+        _plan_rec = _persist_proposal_plan(
+            db, project=project, task=task, contract=contract, proposal=proposal
+        )
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="approval_request",
+            content=_proposal_text(proposal, contract.description),
+            payload={
+                "proposal": proposal,
+                **(
+                    {"plan_id": _plan_rec["plan_id"], "plan_hash": _plan_rec["plan_hash"]}
+                    if _plan_rec else {}
+                ),
+            },
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state=task.state, intent="modify_analysis",
+            action="message", skill=contract.name, task_id=task.id,
+            assistant=assistant, proposal=proposal,
+            context=list_project_context(db, project.id), note=note,
+        )
+    task.state = "interview"
+    question = next_question(contract, readiness)
+    assistant = add_project_message(
+        db, project_id=project.id, task_id=task.id, role="agent",
+        message_type="question", content=question,
+        payload={"missing_fields": list(readiness.missing)},
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id, state=task.state, intent="modify_analysis",
+        action="message", skill=contract.name, task_id=task.id,
+        assistant=assistant, missing_fields=list(readiness.missing),
+        question=question, context=list_project_context(db, project.id), note=note,
+    )
 
 
 def _resume_task_after_data_interview(
@@ -7710,6 +8263,1080 @@ def _handle_workflow_resume(
     )
 
 
+# ---------------------------------------------------------------------------
+# Multi-intent analysis planning (sequential dependency chain / parallel subagents)
+# ---------------------------------------------------------------------------
+
+_MULTI_SKILL_MARKER = "__multi__"
+_MULTI_PLAN_PREFIX = "multi_plan:"
+
+
+def _skill_dependency_map(
+    skills: list[str], registry: SkillRegistry
+) -> dict[str, set[str]]:
+    """Return ``skill -> set(upstream skills)`` within the requested set."""
+    order = list(dict.fromkeys(skills))
+    deps: dict[str, set[str]] = {name: set() for name in order}
+    for producer in order:
+        p_contract = registry.get(producer)
+        out_names = {o.artifact for o in p_contract.outputs}
+        for consumer in order:
+            if producer == consumer:
+                continue
+            c_contract = registry.get(consumer)
+            if any(h.skill == consumer for h in p_contract.handoff):
+                deps[consumer].add(producer)
+                continue
+            for key, spec in c_contract.inputs.items():
+                prof = (resolve_profile(spec) or "").strip()
+                matched = False
+                if key in out_names:
+                    matched = True
+                elif prof in ("de_result_table", "ranked_gene_list") and "de_result" in out_names:
+                    matched = True
+                elif prof == "sample_group_table" and "group" in out_names:
+                    matched = True
+                elif prof in ("counts_matrix", "expression_matrix") and (
+                    out_names & {"counts", "expression_matrix", "corrected_matrix"}
+                ):
+                    matched = True
+                elif prof == "series_matrix" and "series_matrix" in out_names:
+                    matched = True
+                elif prof == "expression_source" and (
+                    out_names & {"expression_files", "counts", "series_matrix"}
+                ):
+                    matched = True
+                if matched:
+                    deps[consumer].add(producer)
+                    break
+    return deps
+
+
+def _topo_order_skills(
+    skills: list[str], deps: dict[str, set[str]]
+) -> list[str]:
+    remaining = list(dict.fromkeys(skills))
+    ordered: list[str] = []
+    while remaining:
+        ready = next(
+            (s for s in remaining if deps.get(s, set()) <= set(ordered)),
+            None,
+        )
+        if ready is None:
+            ready = remaining[0]
+        ordered.append(ready)
+        remaining.remove(ready)
+    return ordered
+
+
+def _prepare_multi_step_proposal(
+    db: Session,
+    *,
+    project: Project,
+    skill: str,
+    extraction: ProjectExtraction,
+    content: str | None,
+    attachments: dict[str, str],
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    roots: list[str],
+    artifacts: dict[str, dict[str, Any]],
+    memory_ctx: dict[str, Any],
+    settings: Settings,
+    provider: LLMProvider | None,
+    notes: list[str],
+) -> dict[str, Any]:
+    """Create a task and full validated proposal for one multi-intent step."""
+    contract = registry.get(skill)
+    task = Task(
+        project_id=project.id,
+        title=(content or skill).strip()[:80] or skill,
+        analysis_type=skill,
+        state="understanding",
+    )
+    db.add(task)
+    db.flush()
+    db.refresh(task)
+    local_notes = list(notes)
+    trusted, _ = _trusted_artifact_map(db, project.id)
+    attachment_paths: dict[str, Path] = {}
+    if attachments:
+        wanted = {k: v for k, v in attachments.items() if k in contract.inputs}
+        if wanted:
+            attachment_paths = ensure_allowed_files(wanted, roots)
+    _apply_extraction(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        extraction=extraction,
+        attachment_paths=attachment_paths,
+        roots=roots,
+        files=files,
+        notes=local_notes,
+        trusted=trusted,
+    )
+    _inherit_project_context(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        roots=roots,
+        files=files,
+        artifacts=artifacts,
+        memory_ctx=memory_ctx,
+        notes=local_notes,
+    )
+    _fill_missing_inputs_with_llm(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        files=files,
+        roots=roots,
+        provider=provider,
+        user_message=content,
+        notes=local_notes,
+    )
+    _derive_group_from_series_matrix(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        files=files,
+        user_content=content,
+        settings=settings,
+        notes=local_notes,
+    )
+    trusted, _ = _trusted_artifact_map(db, project.id)
+    _maybe_infer_expression_type(
+        db,
+        task=task,
+        contract=contract,
+        roots=roots,
+        trusted=trusted,
+        notes=local_notes,
+    )
+    ctx_map = get_context_map(db, task.id)
+    readiness, proposal, blocked = _proposal_from_context(
+        db,
+        project=project,
+        task=task,
+        contract=contract,
+        ctx_map=ctx_map,
+        roots=roots,
+        trusted=trusted,
+        settings=settings,
+        notes=local_notes,
+        provider=provider,
+    )
+    if readiness.ready and proposal is not None and not blocked:
+        task.state = "awaiting_execution_approval"
+        plan_record = _persist_proposal_plan(
+            db, project=project, task=task, contract=contract, proposal=proposal
+        )
+        return {
+            "ok": True,
+            "task": task,
+            "contract": contract,
+            "proposal": proposal,
+            "plan_record": plan_record or {},
+            "notes": local_notes,
+        }
+    task.state = "interview"
+    question = (
+        blocked
+        or _geo_group_field_question(files, contract, readiness)
+        or next_question(contract, readiness)
+    )
+    return {
+        "ok": False,
+        "task": task,
+        "contract": contract,
+        "question": question,
+        "missing_fields": list(readiness.missing),
+        "notes": local_notes,
+    }
+
+
+def _save_multi_plan(db: Session, project_id: str, plan: dict[str, Any]) -> None:
+    # Persist a plain deep copy so JSON-column change detection sees new state.
+    snapshot = json.loads(json.dumps(plan, ensure_ascii=False, default=str))
+    upsert_project_field(
+        db,
+        project_id=project_id,
+        key=f"{_MULTI_PLAN_PREFIX}{plan['plan_id']}",
+        value=snapshot,
+        status="user_confirmed",
+        source="multi_analysis",
+    )
+
+
+def _multi_plan_public(plan: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "plan_id": plan.get("plan_id"),
+        "mode": plan.get("mode"),
+        "status": plan.get("status"),
+        "order": list(plan.get("order") or []),
+        "current_index": plan.get("current_index", 0),
+        "steps": [
+            {
+                "skill": s.get("skill"),
+                "depends_on": list(s.get("depends_on") or []),
+                "status": s.get("status"),
+                "task_id": s.get("task_id"),
+                "plan_id": s.get("plan_id"),
+                "plan_hash": s.get("plan_hash"),
+            }
+            for s in (plan.get("steps") or [])
+        ],
+    }
+
+
+def _handle_multi_analysis_request(
+    db: Session,
+    *,
+    project: Project,
+    content: str | None,
+    intents: list[ProjectExtraction],
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    roots: list[str],
+    artifacts: dict[str, dict[str, Any]],
+    memory_ctx: dict[str, Any],
+    settings: Settings,
+    provider: LLMProvider | None,
+    attachments: dict[str, str],
+) -> ProjectChatResult | None:
+    ordered: list[str] = []
+    by_skill: dict[str, ProjectExtraction] = {}
+    for ex in intents:
+        if ex.skill and ex.skill in registry and ex.skill not in by_skill:
+            by_skill[ex.skill] = ex
+            ordered.append(ex.skill)
+    if len(ordered) < 2:
+        return None
+
+    deps = _skill_dependency_map(ordered, registry)
+    mode = "parallel" if all(not ds for ds in deps.values()) else "sequential"
+    order = ordered if mode == "parallel" else _topo_order_skills(ordered, deps)
+
+    coordinator = Task(
+        project_id=project.id,
+        title=f"多技能分析：{', '.join(order)}"[:80],
+        analysis_type="multi_analysis",
+        state="executing",
+    )
+    db.add(coordinator)
+    db.flush()
+    db.refresh(coordinator)
+    plan_id = f"multi-{uuid.uuid4().hex[:10]}"
+    plan: dict[str, Any] = {
+        "plan_id": plan_id,
+        "coordinator_task_id": coordinator.id,
+        "mode": mode,
+        "request": content or "",
+        "order": order,
+        "current_index": 0,
+        "status": "pending_approval",
+        "steps": [
+            {
+                "step_id": skill,
+                "skill": skill,
+                "depends_on": sorted(deps.get(skill, set())),
+                "status": "pending",
+                "task_id": None,
+                "plan_id": None,
+                "plan_hash": None,
+            }
+            for skill in order
+        ],
+    }
+    notes: list[str] = []
+
+    if mode == "parallel":
+        step_infos: list[tuple[int, str, ProjectExtraction, dict[str, Any]]] = []
+        for idx, skill in enumerate(order):
+            info = _prepare_multi_step_proposal(
+                db,
+                project=project,
+                skill=skill,
+                extraction=by_skill[skill],
+                content=content,
+                attachments=attachments,
+                registry=registry,
+                files=files,
+                roots=roots,
+                artifacts=artifacts,
+                memory_ctx=memory_ctx,
+                settings=settings,
+                provider=provider,
+                notes=notes,
+            )
+            if not info["ok"]:
+                plan["status"] = "needs_input"
+                plan["steps"][idx].update(
+                    {"task_id": info["task"].id, "status": "needs_input"}
+                )
+                plan["steps"][idx]["plan_id"] = None
+                _save_multi_plan(db, project.id, plan)
+                upsert_project_field(
+                    db, project_id=project.id, key=f"multi_plan_for_step:{info['task'].id}",
+                    value=plan_id,
+                )
+                upsert_project_field(
+                    db, project_id=project.id, key="pending_task_id", value=info["task"].id,
+                )
+                upsert_project_field(
+                    db, project_id=project.id, key="pending_skill", value=skill,
+                )
+                question = f"并行多技能计划需要补充 {skill} 的输入：\n{info['question']}"
+                assistant = add_project_message(
+                    db,
+                    project_id=project.id,
+                    task_id=info["task"].id,
+                    role="agent",
+                    message_type="question",
+                    content=question,
+                    payload={"intent": "run_multi_analysis", "multi_analysis": _multi_plan_public(plan)},
+                )
+                db.commit()
+                return ProjectChatResult(
+                    project_id=project.id,
+                    state="interview",
+                    intent="run_multi_analysis",
+                    action="message",
+                    skill=skill,
+                    task_id=info["task"].id,
+                    assistant=assistant,
+                    question=question,
+                    missing_fields=info.get("missing_fields") or [],
+                    context=list_project_context(db, project.id),
+                )
+            rec = info["plan_record"] or {}
+            plan["steps"][idx].update(
+                {
+                    "task_id": info["task"].id,
+                    "plan_id": rec.get("plan_id"),
+                    "plan_hash": rec.get("plan_hash"),
+                    "inputs": dict(info["proposal"].get("inputs") or {}),
+                    "params": dict(info["proposal"].get("params") or {}),
+                    "status": "awaiting_approval",
+                }
+            )
+            upsert_project_field(
+                db, project_id=project.id, key=f"multi_plan_for_step:{info['task'].id}",
+                value=plan_id,
+            )
+            step_infos.append((idx, skill, by_skill[skill], info))
+
+        coordinator.state = "awaiting_execution_approval"
+        plan["status"] = "awaiting_approval"
+        _save_multi_plan(db, project.id, plan)
+        upsert_project_field(
+            db, project_id=project.id, key="pending_task_id", value=coordinator.id,
+        )
+        upsert_project_field(
+            db, project_id=project.id, key="pending_skill", value=_MULTI_SKILL_MARKER,
+        )
+        upsert_project_field(
+            db, project_id=project.id,
+            key=f"multi_plan_for_coordinator:{coordinator.id}", value=plan_id,
+        )
+        card_parts = [
+            f"检测到 {len(order)} 个无依赖关系的分析请求，将启动 **Subagent 并行模式**：",
+            "并行步骤：" + "、".join(order),
+            "确认后将同时启动对应子代理独立执行，任何一个失败不会影响其他子代理。",
+        ]
+        combined_steps = []
+        for idx, skill, _ex, info in step_infos:
+            card_parts.append(
+                f"\n--- 子代理 {idx + 1}/{len(order)}：{skill} ---\n"
+                + _proposal_text(info["proposal"], info["contract"].description)
+            )
+            combined_steps.append(
+                {
+                    "skill": skill,
+                    "task_id": info["task"].id,
+                    "plan_id": (info["plan_record"] or {}).get("plan_id"),
+                    "plan_hash": (info["plan_record"] or {}).get("plan_hash"),
+                    "proposal": info["proposal"],
+                }
+            )
+        card_parts.append("\n输入 确认 / y 同时启动全部子代理；或输入取消。")
+        card_text = "\n".join(card_parts)
+        proposal_card = {
+            "skill": "multi_analysis",
+            "multi_analysis": _multi_plan_public(plan),
+            "mode": "parallel",
+            "plan_id": plan_id,
+            "steps": combined_steps,
+            "plan_card": card_text,
+        }
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=coordinator.id,
+            role="agent",
+            message_type="approval_request",
+            content=card_text,
+            payload={
+                "intent": "run_multi_analysis",
+                "multi_analysis": _multi_plan_public(plan),
+                "proposal": proposal_card,
+            },
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state="awaiting_execution_approval",
+            intent="run_multi_analysis",
+            action="message",
+            skill="multi_analysis",
+            task_id=coordinator.id,
+            assistant=assistant,
+            proposal=proposal_card,
+            context=list_project_context(db, project.id),
+            note=f"multi-analysis plan {plan_id} mode=parallel steps={','.join(order)}",
+        )
+
+    # --- dependency chain: sequential, one confirmation per step ---
+    first_skill = order[0]
+    info = _prepare_multi_step_proposal(
+        db,
+        project=project,
+        skill=first_skill,
+        extraction=by_skill[first_skill],
+        content=content,
+        attachments=attachments,
+        registry=registry,
+        files=files,
+        roots=roots,
+        artifacts=artifacts,
+        memory_ctx=memory_ctx,
+        settings=settings,
+        provider=provider,
+        notes=notes,
+    )
+    plan["steps"][0].update(
+        {
+            "task_id": info["task"].id,
+            "plan_id": (info.get("plan_record") or {}).get("plan_id"),
+            "plan_hash": (info.get("plan_record") or {}).get("plan_hash"),
+            "status": "awaiting_approval" if info["ok"] else "needs_input",
+        }
+    )
+    _save_multi_plan(db, project.id, plan)
+    upsert_project_field(
+        db, project_id=project.id, key=f"multi_plan_for_step:{info['task'].id}",
+        value=plan_id,
+    )
+    upsert_project_field(
+        db, project_id=project.id, key=f"multi_plan_for_coordinator:{coordinator.id}",
+        value=plan_id,
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="pending_task_id", value=info["task"].id,
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="pending_skill", value=first_skill,
+    )
+    if not info["ok"]:
+        coordinator.state = "interview"
+        plan["status"] = "needs_input"
+        _save_multi_plan(db, project.id, plan)
+        question = f"多技能顺序分析第 1/{len(order)} 步（{first_skill}）需要补充信息：\n{info['question']}"
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=info["task"].id,
+            role="agent",
+            message_type="question",
+            content=question,
+            payload={"intent": "run_multi_analysis", "multi_analysis": _multi_plan_public(plan)},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state="interview",
+            intent="run_multi_analysis",
+            action="message",
+            skill=first_skill,
+            task_id=info["task"].id,
+            assistant=assistant,
+            question=question,
+            missing_fields=info.get("missing_fields") or [],
+            context=list_project_context(db, project.id),
+        )
+    coordinator.state = "executing"
+    plan["status"] = "awaiting_step_approval"
+    _save_multi_plan(db, project.id, plan)
+    intro = (
+        f"检测到 {len(order)} 个存在依赖关系的分析请求，将按顺序逐个分析；"
+        "**每一步启动前都会请你确认**。\n"
+        f"执行顺序：{' → '.join(order)}\n"
+        f"当前第 1/{len(order)} 步：{first_skill}\n\n"
+        + _proposal_text(info["proposal"], info["contract"].description)
+        + f"\n\n输入 确认 / y 执行第 1/{len(order)} 步；完成后会自动准备下一步并再次请你确认。"
+    )
+    proposal = dict(info["proposal"])
+    proposal["multi_analysis"] = _multi_plan_public(plan)
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=info["task"].id,
+        role="agent",
+        message_type="approval_request",
+        content=intro,
+        payload={
+            "intent": "run_multi_analysis",
+            "multi_analysis": _multi_plan_public(plan),
+            "proposal": proposal,
+            **(
+                {
+                    "plan_id": (info.get("plan_record") or {}).get("plan_id"),
+                    "plan_hash": (info.get("plan_record") or {}).get("plan_hash"),
+                }
+                if info.get("plan_record")
+                else {}
+            ),
+        },
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state="awaiting_execution_approval",
+        intent="run_multi_analysis",
+        action="message",
+        skill=first_skill,
+        task_id=info["task"].id,
+        assistant=assistant,
+        proposal=proposal,
+        context=list_project_context(db, project.id),
+        note=f"multi-analysis plan {plan_id} mode=sequential order={'->'.join(order)}",
+    )
+
+
+def _handle_multi_confirm(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    pending: dict[str, Any],
+    registry: SkillRegistry,
+    settings: Settings,
+    user_msg: ProjectMessage | None,
+) -> ProjectChatResult:
+    """Confirm handler for parallel independent subagents."""
+    plan_id = get_project_value(
+        db, project.id, f"multi_plan_for_coordinator:{task.id}"
+    )
+    plan = (
+        get_project_value(db, project.id, f"{_MULTI_PLAN_PREFIX}{plan_id}")
+        if isinstance(plan_id, str)
+        else None
+    )
+    plan = copy.deepcopy(plan) if isinstance(plan, dict) else plan
+    if not isinstance(plan, dict):
+        clear_pending_proposal(db, project.id)
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="error",
+            content="多技能并行计划状态丢失，请重新发送分析请求。",
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state="failed",
+            intent="run_multi_analysis",
+            action="confirm",
+            skill="multi_analysis",
+            task_id=task.id,
+            assistant=assistant,
+            context=list_project_context(db, project.id),
+        )
+
+    approved_steps: list[dict[str, Any]] = []
+    for step in plan.get("steps") or []:
+        step_task_id = step.get("task_id")
+        step_task = db.get(Task, step_task_id) if step_task_id else None
+        contract = registry.get(step["skill"])
+        if step_task is None:
+            continue
+        plan_rec = load_pending_plan_record(db, project.id, step_task.id)
+        snapshot = plan_rec.get("snapshot") if isinstance(plan_rec, dict) else None
+        if not isinstance(snapshot, dict) or not snapshot_integrity_ok(
+            snapshot,
+            recorded_hash=plan_rec.get("plan_hash"),
+        ):
+            step["status"] = "failed"
+            step["error"] = "plan snapshot missing or tampered"
+            continue
+        approval = approve_plan(
+            db,
+            plan_id=plan_rec.get("plan_id"),
+            task=step_task,
+            snapshot=snapshot,
+            approved_by="user",
+            comment=f"parallel subagent plan_hash={snapshot.get('plan_hash')}",
+            approval_type="plan",
+        )
+        upsert_project_field(
+            db, project_id=project.id, key=f"task_approval_id:{step_task.id}",
+            value=approval.id, status="user_confirmed", source="multi_analysis",
+        )
+        delete_project_field(db, project.id, f"pending_plan_record:{step_task.id}")
+        step_task.state = "executing"
+        approved_steps.append(
+            {
+                "step": step,
+                "task_id": step_task.id,
+                "skill": step["skill"],
+                "contract": contract,
+                "snapshot": snapshot,
+                "plan_id": plan_rec.get("plan_id"),
+                "approval_id": approval.id,
+            }
+        )
+    clear_pending_proposal(db, project.id)
+    task.state = "executing"
+    db.commit()
+
+    if not approved_steps:
+        plan["status"] = "failed"
+        _save_multi_plan(db, project.id, plan)
+        assistant = add_project_message(
+            db, project_id=project.id, task_id=task.id, role="agent",
+            message_type="error", content="多技能并行计划没有可执行的步骤（计划快照缺失或被修改）。",
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id, state="failed", intent="run_multi_analysis",
+            action="confirm", skill="multi_analysis", task_id=task.id,
+            assistant=assistant, context=list_project_context(db, project.id),
+        )
+
+    from contextlib import nullcontext
+
+    from bioa.jobs import start_background_turn, wait_for_job
+
+    cfg = settings
+    user_msg_id = user_msg.id if user_msg is not None else None
+
+    def _make_sender(
+        *,
+        step_task_id: str,
+        skill: str,
+        snapshot: dict[str, Any],
+        plan_id_value: str | None,
+        approval_id: str | None,
+    ):
+        def _sender(
+            project_id: str,
+            *,
+            content: str | None = None,
+            action: str = "confirm",
+            attachments: dict[str, str] | None = None,
+            explicit_skill: str | None = None,
+            settings: Any | None = None,
+            llm: Any | None = None,
+            progress: Callable[[dict[str, Any]], None] | None = None,
+            cancel_event: Any | None = None,
+        ) -> ProjectChatResult:
+            from bioa.agent.progress import progress_scope
+            from bioa.core.cancellation import cancellation_scope
+            from bioa.db import base as db_base_local
+
+            with db_base_local.SessionLocal() as wdb:
+                wproject = wdb.get(Project, project_id)
+                wtask = wdb.get(Task, step_task_id)
+                wcontract = registry.get(skill)
+                p_ctx = progress_scope(progress) if progress is not None else nullcontext()
+                c_ctx = (
+                    cancellation_scope(cancel_event)
+                    if cancel_event is not None
+                    else nullcontext()
+                )
+                with p_ctx, c_ctx:
+                    return _execute_task(
+                        wdb,
+                        project=wproject,
+                        task=wtask,
+                        contract=wcontract,
+                        settings=settings or cfg,
+                        llm=None,
+                        user_msg=SimpleNamespace(id=user_msg_id),
+                        user_content=content,
+                        intent="confirm",
+                        extraction_degraded=False,
+                        note=f"parallel subagent step {skill}",
+                        approved_snapshot=snapshot,
+                        plan_id=plan_id_value,
+                        approval_id=approval_id,
+                    )
+
+        return _sender
+
+    job_items: list[tuple[dict[str, Any], str]] = []
+    for item in approved_steps:
+        sender = _make_sender(
+            step_task_id=item["task_id"],
+            skill=item["skill"],
+            snapshot=item["snapshot"],
+            plan_id_value=item["plan_id"],
+            approval_id=item["approval_id"],
+        )
+        job = start_background_turn(
+            project.id,
+            content="子代理并行执行",
+            action="confirm",
+            settings=settings,
+            llm=None,
+            label=f"Subagent: {item['skill']}",
+            skill=item["skill"],
+            send_fn=sender,
+        )
+        job_items.append((item, job.job_id))
+
+    results_payload: list[dict[str, Any]] = []
+    all_artifacts: list[dict[str, Any]] = []
+    lines = [
+        f"已完成多技能并行分析（Subagent 模式，共 {len(job_items)} 个子代理）："
+    ]
+    n_succeeded = 0
+    for item, job_id in job_items:
+        final_job = wait_for_job(job_id)
+        res = getattr(final_job, "result", None) if final_job is not None else None
+        state = getattr(res, "state", None) if res is not None else None
+        succeeded = state == "completed" and bool(
+            (res.execution or {}).get("ok", True) if isinstance(res.execution, dict) else True
+        )
+        if succeeded:
+            n_succeeded += 1
+        step = item["step"]
+        step["status"] = "completed" if succeeded else "failed"
+        if res is not None and isinstance(res.execution, dict):
+            execution = dict(res.execution)
+            step["result_id"] = execution.get("result_id")
+            step["run_id"] = execution.get("run_id")
+            step["summary"] = execution.get("summary")
+            item_artifacts = list(res.artifacts or [])
+            all_artifacts.extend(item_artifacts)
+            results_payload.append(
+                {
+                    "skill": item["skill"],
+                    "task_id": item["task_id"],
+                    "status": "completed" if succeeded else "failed",
+                    "execution": execution,
+                    "artifacts": item_artifacts,
+                }
+            )
+        else:
+            err = getattr(final_job, "error", None) if final_job is not None else "job not found"
+            step["error"] = err
+            results_payload.append(
+                {
+                    "skill": item["skill"],
+                    "task_id": item["task_id"],
+                    "status": "failed",
+                    "error": err,
+                }
+            )
+        lines.append(
+            f"\n【{item['skill']}】{'成功' if succeeded else '失败'}"
+        )
+        if res is not None and getattr(res, "assistant", None) is not None:
+            lines.append(str(res.assistant.content or ""))
+        elif state is None:
+            lines.append(f"错误：{step.get('error')}")
+
+    all_ok = n_succeeded == len(job_items)
+    plan["status"] = "completed" if all_ok else ("partial" if n_succeeded else "failed")
+    _save_multi_plan(db, project.id, plan)
+    task.state = "completed" if n_succeeded else "failed"
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=task.id,
+        role="agent",
+        message_type="result" if n_succeeded else "error",
+        content="\n".join(lines),
+        payload={
+            "intent": "run_multi_analysis",
+            "mode": "parallel",
+            "multi_analysis": _multi_plan_public(plan),
+            "steps": results_payload,
+            "artifacts": all_artifacts,
+        },
+    )
+    db.commit()
+    execution_payload = {
+        "ok": bool(n_succeeded),
+        "skill": "multi_analysis",
+        "mode": "parallel",
+        "plan_id": plan["plan_id"],
+        "summary": {
+            "n_steps": len(job_items),
+            "n_succeeded": n_succeeded,
+            "skills": [item["skill"] for item, _ in job_items],
+        },
+        "steps": results_payload,
+        "artifacts": all_artifacts,
+    }
+    return ProjectChatResult(
+        project_id=project.id,
+        state="completed" if n_succeeded else "failed",
+        intent="run_multi_analysis",
+        action="confirm",
+        skill="multi_analysis",
+        task_id=task.id,
+        assistant=assistant,
+        context=list_project_context(db, project.id),
+        execution=execution_payload,
+        artifacts=all_artifacts,
+        note=f"multi-analysis plan {plan['plan_id']} mode=parallel finished: {n_succeeded}/{len(job_items)} succeeded",
+    )
+
+
+def _maybe_advance_multi_plan(
+    db: Session,
+    *,
+    project: Project,
+    result: ProjectChatResult,
+    registry: SkillRegistry,
+    settings: Settings,
+    provider: LLMProvider | None,
+) -> ProjectChatResult:
+    """After a sequential multi-analysis step completes, propose the next step."""
+    task_id = result.task_id
+    if not task_id:
+        return result
+    plan_id = get_project_value(db, project.id, f"multi_plan_for_step:{task_id}")
+    if not isinstance(plan_id, str) or not plan_id:
+        return result
+    plan = get_project_value(db, project.id, f"{_MULTI_PLAN_PREFIX}{plan_id}")
+    plan = copy.deepcopy(plan) if isinstance(plan, dict) else plan
+    if not isinstance(plan, dict) or plan.get("mode") != "sequential":
+        return result
+    steps = plan.get("steps") or []
+    idx = next(
+        (i for i, s in enumerate(steps) if s.get("task_id") == task_id), None
+    )
+    if idx is None:
+        return result
+    steps[idx]["status"] = result.state
+    ex = result.execution if isinstance(result.execution, dict) else {}
+    if ex:
+        steps[idx]["result_id"] = ex.get("result_id")
+        steps[idx]["run_id"] = ex.get("run_id")
+        steps[idx]["summary"] = ex.get("summary")
+    if result.state != "completed":
+        plan["status"] = "failed" if result.state == "failed" else "paused"
+        _save_multi_plan(db, project.id, plan)
+        return result
+    next_idx = idx + 1
+    total = len(steps)
+    previous_text = str(getattr(result.assistant, "content", "") or "")
+    if next_idx >= total:
+        plan["status"] = "completed"
+        _save_multi_plan(db, project.id, plan)
+        content = (
+            previous_text
+            + f"\n\n---\n顺序多技能分析已全部完成（共 {total} 步）："
+            + " → ".join(plan.get("order") or [])
+        )
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=result.task_id,
+            role="agent",
+            message_type="result",
+            content=content,
+            payload={
+                "intent": "run_multi_analysis",
+                "multi_analysis": _multi_plan_public(plan),
+            },
+        )
+        db.commit()
+        result.assistant = assistant
+        result.state = "completed"
+        result.intent = "run_multi_analysis"
+        result.note = _join_notes(result.note, f"multi-analysis plan {plan_id} completed")
+        return result
+
+    next_skill = plan["order"][next_idx]
+    roots = combined_roots(project.data_root, settings.allowed_root_list())
+    files = discover_project_files(db, project, roots)
+    artifacts = artifact_catalog(db, project.id)
+    files = _augment_files_with_artifacts(files, artifacts)
+    memory_ctx = {row.field_key: row for row in list_project_context(db, project.id)}
+    extraction = rule_project_extraction(
+        plan.get("request") or "",
+        registry=registry,
+        pending=None,
+        last_skill=steps[idx].get("skill"),
+        files=files,
+        explicit_skill=next_skill,
+    )
+    extraction.intent = "run_analysis"
+    notes: list[str] = []
+    info = _prepare_multi_step_proposal(
+        db,
+        project=project,
+        skill=next_skill,
+        extraction=extraction,
+        content=plan.get("request"),
+        attachments={},
+        registry=registry,
+        files=files,
+        roots=roots,
+        artifacts=artifacts,
+        memory_ctx=memory_ctx,
+        settings=settings,
+        provider=provider,
+        notes=notes,
+    )
+    steps[next_idx].update(
+        {
+            "task_id": info["task"].id,
+            "plan_id": (info.get("plan_record") or {}).get("plan_id"),
+            "plan_hash": (info.get("plan_record") or {}).get("plan_hash"),
+            "status": "awaiting_approval" if info["ok"] else "needs_input",
+        }
+    )
+    plan["current_index"] = next_idx
+    _save_multi_plan(db, project.id, plan)
+    upsert_project_field(
+        db, project_id=project.id, key=f"multi_plan_for_step:{info['task'].id}",
+        value=plan_id,
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="pending_task_id", value=info["task"].id,
+    )
+    upsert_project_field(
+        db, project_id=project.id, key="pending_skill", value=next_skill,
+    )
+    if not info["ok"]:
+        plan["status"] = "needs_input"
+        _save_multi_plan(db, project.id, plan)
+        question = (
+            previous_text
+            + f"\n\n---\n顺序多技能分析第 {next_idx + 1}/{total} 步（{next_skill}）需要补充信息：\n"
+            + str(info["question"])
+        )
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=info["task"].id,
+            role="agent",
+            message_type="question",
+            content=question,
+            payload={"intent": "run_multi_analysis", "multi_analysis": _multi_plan_public(plan)},
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state="interview",
+            intent="run_multi_analysis",
+            action="confirm",
+            skill=next_skill,
+            task_id=info["task"].id,
+            assistant=assistant,
+            question=str(info["question"]),
+            missing_fields=info.get("missing_fields") or [],
+            context=list_project_context(db, project.id),
+            execution=result.execution,
+            artifacts=result.artifacts,
+            degraded=result.degraded,
+            note=_join_notes(result.note, f"multi-analysis step {next_idx + 1}/{total} needs input"),
+        )
+    plan["status"] = "awaiting_step_approval"
+    _save_multi_plan(db, project.id, plan)
+    card = (
+        previous_text
+        + f"\n\n---\n顺序多技能分析：已完成第 {idx + 1}/{total} 步（{steps[idx].get('skill')}）。\n"
+        + f"下一步（第 {next_idx + 1}/{total} 步）：{next_skill}\n\n"
+        + _proposal_text(info["proposal"], info["contract"].description)
+        + "\n\n输入 确认 / y 执行该步骤（每一步启动前都会请你确认）。"
+    )
+    proposal = dict(info["proposal"])
+    proposal["multi_analysis"] = _multi_plan_public(plan)
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=info["task"].id,
+        role="agent",
+        message_type="approval_request",
+        content=card,
+        payload={
+            "intent": "run_multi_analysis",
+            "multi_analysis": _multi_plan_public(plan),
+            "proposal": proposal,
+            **(
+                {
+                    "plan_id": (info.get("plan_record") or {}).get("plan_id"),
+                    "plan_hash": (info.get("plan_record") or {}).get("plan_hash"),
+                }
+                if info.get("plan_record")
+                else {}
+            ),
+        },
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state="awaiting_execution_approval",
+        intent="run_multi_analysis",
+        action="confirm",
+        skill=next_skill,
+        task_id=info["task"].id,
+        assistant=assistant,
+        proposal=proposal,
+        context=list_project_context(db, project.id),
+        execution=result.execution,
+        artifacts=result.artifacts,
+        outcome=result.outcome,
+        degraded=result.degraded,
+        note=_join_notes(
+            result.note,
+            f"multi-analysis step {next_idx + 1}/{total} proposed: {next_skill}",
+        ),
+    )
+
+
+def _collect_multi_intents(
+    content: str | None,
+    extraction: ProjectExtraction,
+    *,
+    registry: SkillRegistry,
+    files: list[dict[str, Any]],
+    last_skill: str | None,
+) -> list[ProjectExtraction]:
+    """Merge LLM multiple tool calls with deterministic multi-clause routing."""
+    by_skill: dict[str, ProjectExtraction] = {}
+    for ex in [extraction, *(extraction.additional or [])]:
+        if ex.skill and ex.skill in registry and ex.skill not in by_skill:
+            by_skill[ex.skill] = ex
+    detected = detect_multi_skill_intents(
+        content, registry=registry, files=files, last_skill=last_skill
+    )
+    if len(detected) >= 2:
+        out: list[ProjectExtraction] = []
+        seen: set[str] = set()
+        for ex in detected:
+            if not ex.skill or ex.skill in seen:
+                continue
+            seen.add(ex.skill)
+            out.append(by_skill.get(ex.skill, ex))
+        return out if len(out) >= 2 else []
+    if len(by_skill) >= 2:
+        return list(by_skill.values())
+    return []
+
+
 def _handle_project_chat_impl(
     db: Session,
     project: Project,
@@ -7780,8 +9407,8 @@ def _handle_project_chat_impl(
         row.field_key: row for row in list_project_context(db, project.id)
     }
     recent = [
-        {"role": msg.role, "content": msg.content[:1000]}
-        for msg in list_project_messages(db, project.id, limit=12)
+        {"role": msg.role, "content": (msg.content or "")[:2000]}
+        for msg in list_project_messages(db, project.id, limit=40)
     ]
 
     cancel_requested = action == "cancel" or (
@@ -7847,6 +9474,74 @@ def _handle_project_chat_impl(
                 pending=pending,
                 packages=detected_packages,
                 note="deterministic R package install request",
+            )
+
+    # --- skill usage / data-preparation guidance --------------------------
+    if action == "message" and content and not attachments:
+        from bioa.agent.memory import get_project_value as _get_project_value
+
+        guided_skill = _get_project_value(db, project.id, "last_skill_guide")
+        if not isinstance(guided_skill, str) or guided_skill not in registry:
+            guided_skill = None
+        fallback_skill = (
+            pending["skill"]
+            if pending and pending.get("skill") in registry
+            else (memory.get("last_skill") if memory.get("last_skill") in registry else None)
+        ) or guided_skill
+        guide_query = detect_skill_guide_query(
+            content,
+            registry,
+            default_skill=explicit_skill or fallback_skill,
+        )
+        if guide_query is not None:
+            if guide_query.kind == "catalog":
+                reply = format_skill_catalog(registry)
+                payload = {"intent": "skill_help", "kind": "catalog"}
+                guide_skill = None
+                guide_note = "deterministic skill catalog"
+            else:
+                contract = registry.get(guide_query.skill)
+                reply = format_skill_guide(
+                    contract,
+                    data_root=project.data_root,
+                    files=files,
+                )
+                payload = {
+                    "intent": "skill_help",
+                    "kind": "guide",
+                    "skill": contract.name,
+                }
+                guide_skill = contract.name
+                guide_note = f"deterministic skill usage guide: {contract.name}"
+                upsert_project_field(
+                    db,
+                    project_id=project.id,
+                    key="last_skill_guide",
+                    value=contract.name,
+                    status="agent_inferred",
+                    source="skill_guide",
+                )
+            assistant = add_project_message(
+                db,
+                project_id=project.id,
+                task_id=pending["task_id"] if pending else None,
+                role="agent",
+                message_type="text",
+                content=reply,
+                payload=payload,
+            )
+            db.commit()
+            return ProjectChatResult(
+                project_id=project.id,
+                state=pending["state"] if pending else "idle",
+                intent="skill_help",
+                action=action,
+                skill=guide_skill,
+                task_id=pending["task_id"] if pending else None,
+                assistant=assistant,
+                context=list_project_context(db, project.id),
+                degraded=False,
+                note=guide_note,
             )
 
     # --- professional analysis report request -----------------------------
@@ -7948,6 +9643,49 @@ def _handle_project_chat_impl(
         # path token so it is not mistaken for the data directory, then plan.
         content = _strip_output_dir_phrase(content, output_candidate.raw) or content
 
+    # --- directory switching / creation capability question --------------
+    if (
+        action == "message"
+        and content
+        and not attachments
+        and _looks_like_directory_capability_question(content)
+    ):
+        root = project.data_root or "（未设置）"
+        reply_lines = [
+            "可以切换或新建工作目录：",
+            "• 在对话中输入 /cd <目录> 即可切换工作目录（目录不存在时会自动创建），"
+            "例如 /cd ~/new_project。",
+            "• 也可以直接发送“新建工作目录 <目录名或绝对路径>”。",
+            f"当前工作目录：{root}",
+        ]
+        if pending is not None:
+            reply_lines.append("当前待确认的分析方案保持不变，可继续回复“确认”执行。")
+        reply = "\n".join(reply_lines)
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=pending["task_id"] if pending else None,
+            role="agent",
+            message_type="text",
+            content=reply,
+            payload={
+                "intent": "directory_help",
+                "data_root": project.data_root,
+            },
+        )
+        db.commit()
+        return ProjectChatResult(
+            project_id=project.id,
+            state=pending["state"] if pending else "idle",
+            intent="directory_help",
+            action=action,
+            skill=pending["skill"] if pending else None,
+            task_id=pending["task_id"] if pending else None,
+            assistant=assistant,
+            context=list_project_context(db, project.id),
+            note="deterministic directory capability help",
+        )
+
     # --- conversational data-directory confirmation ---------------------
     create_intent = bool(
         action == "message"
@@ -7985,7 +9723,17 @@ def _handle_project_chat_impl(
             created_root = False
     if data_root_candidate is not None:
         path_only = _is_data_root_only_message(content, data_root_candidate.raw)
-        if data_root_candidate.is_dir:
+        if (
+            project.data_root
+            and Path(project.data_root).expanduser().is_dir()
+            and data_root_candidate.derived_from_file
+            and not path_only
+            and not create_intent
+        ):
+            # Mentioning an input/result file must not silently re-bind the
+            # project data root (and especially not to BioA_results/).
+            data_root_candidate = None
+        elif data_root_candidate.is_dir:
             resolved = _activate_data_root(
                 db, project, data_root_candidate.resolved, source="user_text"
             )
@@ -8172,6 +9920,32 @@ def _handle_project_chat_impl(
                 degraded=False,
                 note=inspect_note,
             )
+
+    # --- column-mapping clarification answer in pending task -----------
+    if action == "message" and content and not attachments and pending is not None:
+        col_state = get_project_value(
+            db, project.id, _column_clarification_key(pending["task_id"])
+        )
+        if isinstance(col_state, dict) and col_state and pending["skill"] in registry:
+            state_cols = available_columns_from_state(col_state)
+            parsed_reply = parse_column_mapping_text(
+                content, available_columns=state_cols or None
+            )
+            if (
+                parsed_reply is not None
+                or wants_confirm_column_mapping(content, col_state)
+                or wants_clear_column_mapping(content)
+            ):
+                return _resume_task_after_column_clarification(
+                    db,
+                    project=project,
+                    pending=pending,
+                    registry=registry,
+                    roots=roots,
+                    settings=settings,
+                    llm=llm,
+                    content=content,
+                )
 
     # --- DataInterviewer clarification answer in pending task -----------
     if action == "message" and content and not attachments:
@@ -8402,6 +10176,16 @@ def _handle_project_chat_impl(
                 ),
                 user_msg=user_msg,
             )
+        if pending.get("skill") == _MULTI_SKILL_MARKER:
+            return _handle_multi_confirm(
+                db,
+                project=project,
+                task=task,
+                pending=pending,
+                registry=registry,
+                settings=settings,
+                user_msg=user_msg,
+            )
         contract = registry.get(pending["skill"])
         trusted, _ = _trusted_artifact_map(db, project.id)
         ctx_map = get_context_map(db, task.id)
@@ -8564,6 +10348,14 @@ def _handle_project_chat_impl(
             )
             if adaptation_blocked:
                 task.state = "interview"
+                upsert_project_field(
+                    db, project_id=project.id, key="pending_task_id",
+                    value=task.id, status="user_confirmed", source="agent",
+                )
+                upsert_project_field(
+                    db, project_id=project.id, key="pending_skill",
+                    value=contract.name, status="user_confirmed", source="agent",
+                )
                 assistant = add_project_message(
                     db,
                     project_id=project.id,
@@ -8781,7 +10573,7 @@ def _handle_project_chat_impl(
                 plan_id=plan_record.get("plan_id"),
                 approval_id=approval.id,
             )
-        return _execute_task(
+        exec_result = _execute_task(
             db,
             project=project,
             task=task,
@@ -8797,6 +10589,47 @@ def _handle_project_chat_impl(
             plan_id=plan_record.get("plan_id"),
             approval_id=approval.id,
         )
+        return _maybe_advance_multi_plan(
+            db,
+            project=project,
+            result=exec_result,
+            registry=registry,
+            settings=settings,
+            provider=(
+                None if llm is None or isinstance(llm, DisabledProvider) else llm
+            ),
+        )
+
+    # --- column-mapping follow-up after a previous task ------------------
+    # If the user supplies only a column mapping (e.g. responding to a skill
+    # error such as "missing required column"), route it back to the most
+    # recent task for this project so its inputs/params are reused and the
+    # mapping is applied before re-planning.
+    mapping_followup_skill: str | None = None
+    if (
+        action == "message"
+        and content
+        and not attachments
+        and pending is None
+        and parse_column_mapping_text(content) is not None
+    ):
+        previous_task = (
+            db.query(Task)
+            .filter(Task.project_id == project.id)
+            .order_by(Task.updated_at.desc(), Task.created_at.desc())
+            .first()
+        )
+        if (
+            previous_task is not None
+            and previous_task.analysis_type in registry
+        ):
+            pending = {
+                "task_id": previous_task.id,
+                "skill": previous_task.analysis_type,
+                "state": previous_task.state,
+                "workflow": False,
+            }
+            mapping_followup_skill = previous_task.analysis_type
 
     # --- planning / extraction ------------------------------------------
     provider = None if isinstance(llm, DisabledProvider) else llm
@@ -8859,6 +10692,42 @@ def _handle_project_chat_impl(
                 )
                 extraction = rule_extraction
 
+    if mapping_followup_skill and extraction.skill:
+        extraction.note = _join_notes(
+            extraction.note,
+            f"column mapping follow-up routed to previous skill {mapping_followup_skill}",
+        )
+    if (
+        action == "message"
+        and content
+        and pending is None
+        and explicit_skill is None
+        and extraction.intent in ("run_analysis", "modify_analysis")
+    ):
+        multi_intents = _collect_multi_intents(
+            content,
+            extraction,
+            registry=registry,
+            files=files,
+            last_skill=memory.get("last_skill"),
+        )
+        if len(multi_intents) >= 2:
+            multi_result = _handle_multi_analysis_request(
+                db,
+                project=project,
+                content=content,
+                intents=multi_intents,
+                registry=registry,
+                files=files,
+                roots=roots,
+                artifacts=artifacts,
+                memory_ctx=memory_ctx,
+                settings=settings,
+                provider=provider,
+                attachments=attachments,
+            )
+            if multi_result is not None:
+                return multi_result
     if extraction.skill:
         emit_progress("plan", "方案已生成", detail=f"技能：{extraction.skill}")
     else:

@@ -306,7 +306,10 @@ def wants_group_subset(text: str | None) -> bool:
     return bool(_GROUP_SUBSET_INTENT_RE.search(raw))
 _CLEAR_SELECTION_RE = re.compile(
     r"(?:全部样本|所有样本|全部分组|所有分组|不筛选|不做筛选|取消筛选|清除筛选|"
-    r"使用全部|all\s+samples|all\s+groups|no\s+filter|clear\s+filter)",
+    r"不(?:做|进行|使用|应用|要).{0,10}(?:样本|分组)?筛选|"
+    r"(?:取消|清除|去掉|移除).{0,10}(?:样本|分组)?筛选|"
+    r"使用全部|全部\s*[0-9]+\s*(?:个|例)?\s*样本|"
+    r"all\s+samples|all\s+groups|no\s+filter|clear\s+filter)",
     re.IGNORECASE,
 )
 
@@ -315,19 +318,66 @@ def wants_clear_group_selection(text: str | None) -> bool:
     return bool(text and _CLEAR_SELECTION_RE.search(text))
 
 
+# Contrast expressions (A_vs_B / "A 相对 B" / "contrast=A_vs_B") name the
+# comparison direction, NOT a sample subset.  Mask them before group-label
+# parsing so "Cancer_vs_Benign" never turns into "keep Cancer + Benign only".
+_CONTRAST_SPAN_RES = (
+    re.compile(r"(?i)\bcontrast(?:s)?\s*=\s*[^\s,，;；()（）]+"),
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9_])[A-Za-z0-9][A-Za-z0-9_.\-]*"
+        r"(?:\s*_vs_\s*|\s+vs\.?\s+|\s+versus\s+)"
+        r"[A-Za-z0-9][A-Za-z0-9_.\-]*"
+    ),
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9_])[A-Za-z0-9][A-Za-z0-9_.\-]*\s*"
+        r"(?:相对|相比于|相比|对比于|对比)\s*"
+        r"[A-Za-z0-9][A-Za-z0-9_.\-]*"
+    ),
+)
+
+
+def _mask_contrast_spans(text: str) -> str:
+    masked = text or ""
+    for pattern in _CONTRAST_SPAN_RES:
+        masked = pattern.sub(lambda m: " " * len(m.group(0)), masked)
+    return masked
+
+
+def _label_pattern(label: str) -> str:
+    parts = [p for p in re.split(r"\s+", label.strip()) if p]
+    return r"\s+".join(re.escape(p) for p in parts)
+
+
 def _labels_in_clause(clause: str, available: list[str]) -> list[str]:
-    normalized = _norm(clause)
-    if not normalized:
+    """Return group labels present as standalone tokens in ``clause``.
+
+    Matching is boundary-aware (ASCII identifiers such as ``cancer_status``
+    must not match the group label ``Cancer``).  Longest labels are matched
+    first and their spans masked so shorter labels cannot match inside them.
+    """
+    text = clause or ""
+    if not text.strip():
         return []
     found: list[str] = []
-    # Longest labels first so "NonCancer" is not consumed as "Cancer".
-    ordered = sorted(available, key=lambda g: len(_norm(g)), reverse=True)
+    masked = text
+    ordered = sorted(available, key=lambda g: len(g), reverse=True)
     for label in ordered:
-        nl = _norm(label)
-        if not nl or nl not in normalized:
+        pat = _label_pattern(label)
+        if not pat:
+            continue
+        regex = re.compile(
+            rf"(?<![A-Za-z0-9_]){pat}(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        match = regex.search(masked)
+        if match is None:
             continue
         found.append(label)
-        normalized = normalized.replace(nl, " ")
+        masked = (
+            masked[: match.start()]
+            + (" " * (match.end() - match.start()))
+            + masked[match.end():]
+        )
     return [g for g in available if g in found]
 
 
@@ -338,9 +388,9 @@ def _labels_with_counts(text: str, available: list[str]) -> list[str]:
         if not esc:
             continue
         patterns = (
-            rf"(?<![A-Za-z0-9]){esc}\s*[（(]\s*\d+\s*[)）]",
-            rf"\d+\s*(?:例|个|samples?|cases?)?\s*[（(]?\s*{esc}(?![A-Za-z0-9])",
-            rf"(?<![A-Za-z0-9]){esc}\s*[:：]?\s*\d+\s*(?:例|个|samples?|cases?)",
+            rf"(?<![A-Za-z0-9_]){esc}\s*[（(]\s*\d+\s*[)）]",
+            rf"\d+\s*(?:例|个|samples?|cases?)?\s*[（(]?\s*{esc}(?![A-Za-z0-9_])",
+            rf"(?<![A-Za-z0-9_]){esc}\s*[:：]?\s*\d+\s*(?:例|个|samples?|cases?)",
         )
         if any(re.search(pat, text, re.IGNORECASE) for pat in patterns):
             found.append(label)
@@ -401,10 +451,14 @@ def parse_group_selection_text(
     if len(available) < 2:
         return None
 
+    # Contrast specifications (Cancer_vs_Benign, "Cancer 相对 Benign",
+    # contrast=...) describe a comparison, never a sample subset.
+    work = _mask_contrast_spans(raw)
+
     excluded: list[str] = []
     restrictive: list[str] = []
     soft: list[str] = []
-    for sentence in re.split(r"[。；;\n]+", raw):
+    for sentence in re.split(r"[。；;\n]+", work):
         if not sentence.strip():
             continue
         for kind, segment_text in _group_cue_segments(sentence):
@@ -462,11 +516,11 @@ def parse_group_selection_text(
     # Count-annotated labels (e.g. "Cancer(10) + Benign(4)") act as
     # restrictive inclusion hints, unless they occur only inside an explicit
     # exclusion phrase ("剔除 Surveillance(1)").
-    counted_raw = _labels_with_counts(raw, available)
+    counted_raw = _labels_with_counts(work, available)
     # Explicit "X 和 Y 两组/两个分组" wording (even without 只/仅) is a
     # restrictive two-group selection request.
     group_count_raw: list[str] = []
-    for sentence in re.split(r"[。；;\n]+", raw):
+    for sentence in re.split(r"[。；;\n]+", work):
         if not re.search(
             r"(?:两|二|2|三|3|四|4|几|[0-9]+)\s*(?:个)?\s*"
             r"(?:分组|组|类|groups?)",
@@ -496,7 +550,7 @@ def parse_group_selection_text(
     # (e.g. "使用 Cancer 组的数据做 PCA").
     if not has_restrictive and len(included_raw) < 2:
         if len(included_raw) == 1 and re.search(
-            r"(?:分组|组别|组|group)", raw, re.IGNORECASE
+            r"(?:分组|组别|组|group)", work, re.IGNORECASE
         ):
             has_restrictive = True
         else:

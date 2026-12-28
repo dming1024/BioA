@@ -72,7 +72,13 @@ def read_genes_from_table(path: str | Path) -> list[str]:
             # enrichment matches the symbol column when present.  Pick the
             # same column the target skill will rank on so zero-overlap checks
             # don't compare GMT symbols against the wrong column.
-            is_ranked_table = any(
+            # A DE result table also carries logFC, so only classify as a
+            # ranked list when it has a ranking/significance statistic without
+            # DE p-value columns.
+            has_de_stats = any(
+                c in norm for c in ("pvalue", "p_value", "padj", "p_adj", "fdr", "qvalue", "adjp")
+            )
+            is_ranked_table = (not has_de_stats) and any(
                 c in norm
                 for c in (
                     "rank_metric",
