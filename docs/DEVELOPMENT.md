@@ -433,7 +433,43 @@ BioA --new/--reset-project/--delete-project ...
 BioA --classic / --tui / --no-llm / --version
 ```
 
-TUI 学习/回归参考 `tests/test_tui.py`（Textual Pilot 无头测试）。
+### 8.1 TUI 交互与终端约定（v0.2.1）
+
+- **渲染与滚动**：历史消息每条仅生成 1 个正文 `CopyableStatic`（容器 + 正文 ≈ 2 个 Widget/消息），
+  正文由 `bioa/ui/markdown_stream.py:render_streaming_markdown` 渲染为 Rich `Text`（不再使用
+  Textual `Markdown` 产生数十个子 Widget）。流式刷新节拍 60 ms；文本立即更新，高度变化的布局
+  重排节流（常规 0.12 s，>120 条消息 0.25 s），由 `_drain_progress` 调用
+  `StreamingMessage.flush_pending_layout()` 触发。`StatusBar`/`_flash_status` 使用固定宽度
+  槽位（CSS 40%/20%/40%）并 `update(..., layout=False)`，避免状态文本变化触发整屏重排。
+  `Conversation.anchor()` 提供贴底跟随，用户上滚后自动释放，回到底部恢复。
+- **选择与复制**：拖选松开自动复制（`BIOA_COPY_ON_SELECT=0` 关闭）；`Ctrl+Shift+C`/`Ctrl+Insert`/
+  `Super+C` 显式复制（Composer 选区优先）；`Ctrl+C` 始终中断/清空/双击退出，不复制选区；
+  `Shift` 修饰的鼠标事件由 App `on_event` 跟踪，不触发内部自动复制；右键仅在有选区时复制。
+  F2 / Ctrl+Shift+S / `/select` 为终端原生选择模式（F2 为兼容键，`/select` 为主推荐）。
+- **剪贴板**（`bioa/ui/clipboard.py`）：`copy_text_detailed` 先尝试本地 helper（argv 列表、
+  `start_new_session`、0.5 s 写超时、捕获 stderr/returncode；xclip/xsel/wl-copy 超时视为选区
+  持有者并分离，其他 helper 超时 kill 并失败），成功则跳过 OSC 52；否则在 `BIOA_OSC52≠0` 时
+  发送一次 OSC 52（ST 终止符，tmux/screen 包装），并同步应用内剪贴板；`CopyOutcome.backend`
+  记录传输方式。未确认终端支持 OSC 52 时 UI 使用警告措辞“已发送…未确认”，不假报已复制；
+  `BIOA_OSC52=0` 可禁用 OSC 52。已知 OSC 52 终端包含 kitty/WezTerm/iTerm2/Ghostty/Alacritty/
+  foot/VS Code/Windows Terminal（`WT_SESSION`）。
+- **图片**（`bioa/ui/terminal_image.py` + `bioa/ui/widgets.py`）：对话内始终 half-block（Path B），
+  由 worker 线程调用 `render_cached_preview`（缓存键 = 路径+mtime/大小+显示尺寸+协议+色彩模式，
+  最多 32 项）；`BIOA_IMAGE_MAX_PIXELS`（默认 40M）/`BIOA_IMAGE_MAX_BYTES`（默认 64 MB）限制输入；
+  caption 两行显示名称/协议、原图格式/尺寸/大小与 `/view` 提示/降级原因。`detect_terminal_capabilities`
+  返回 `TerminalCapabilities`（terminal_program/is_ssh/is_tmux/supports_*/selected/detection_source/note），
+  优先级：显式 `BIOA_IMAGE_PROTOCOL`（`auto` 表示自动）> tmux/screen 保守 `halfblock` > 启动探测
+  `BIOA_DETECTED_IMAGE_PROTOCOL` > 本地环境变量启发式（SSH 下不信任）> `halfblock`；非法值告警并
+  回退。启动探测在 Textual 接管 stdin 前执行，等待输入跳过、tmux 跳过、termios 必恢复，期间误触
+  字符通过 `take_probe_pending_input()` 回填 Composer。`/view` 显式路径校验 allowlist/项目产物，
+  原生全屏查看失败回退 `ImageViewerScreen`（worker 渲染、关闭恢复输入焦点）。`/terminal` 输出
+  终端能力诊断面板。
+- **测试**：`test_tui.py`、`test_tui_scroll_and_terminal_image.py`、
+  `test_tui_interactive_upgrades.py`、`test_tui_experience_upgrades.py`、
+  `test_tui_clipboard_v021.py`、`test_tui_performance_v021.py`、
+  `test_terminal_capabilities_v021.py`；性能基准
+  `tests/performance/benchmark_tui_transcript.py`（`--pty` 为真实 PTY 滚轮测量）；真实终端矩阵见
+  `docs/engineering/TUI_TEST_MATRIX_v0.2.1.md`。
 
 ## 9. 测试体系
 
@@ -465,7 +501,10 @@ cd /root/r_agent/BioA
 - 可视化与批处理：`test_visualization_style.py`、`test_de_skill_e2e.py`、
   `test_added_skills_e2e.py`、`test_advanced_skills_e2e.py`、`tests/run_batch_tests.py`
 - 可复现：`test_reproducibility_replay.py`
-- TUI/CLI：`test_cli_bioa.py`、`test_tui.py`
+- TUI/CLI：`test_cli_bioa.py`、`test_tui.py`、`test_tui_scroll_and_terminal_image.py`、
+  `test_tui_interactive_upgrades.py`、`test_tui_experience_upgrades.py`、
+  `test_tui_clipboard_v021.py`、`test_tui_performance_v021.py`、
+  `test_terminal_capabilities_v021.py`
 
 ### 9.3 批处理用例
 

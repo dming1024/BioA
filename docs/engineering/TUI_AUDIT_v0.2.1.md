@@ -29,7 +29,9 @@
 # 35 passed in 116.04s
 ```
 
-全量 pytest 基线见本节末尾（Phase 0 运行结果）。
+注：修改前全量 `pytest -q` 因仓库端到端测试耗时过长（运行约 6 分钟仅完成 22%），在 Phase 0
+阶段中止；已完整记录与本次改动直接相关的 TUI 基线（35 passed）。修改后的全量回归计划在发布提交前
+执行，结果记录于交付说明与 `TUI_TEST_MATRIX_v0.2.1.md`。
 
 ### 0.2 性能基线（修改前）
 
@@ -326,3 +328,16 @@ Widget）重新布局；且每个 tick 重渲染完整 Markdown 文本。
 
 > 不修改 Agent Core、Skill Engine、R 执行流程、数据库 schema、Artifact/Provenance schema；
 > 不更换 Textual、不新增运行时依赖；不默认关闭鼠标捕获。
+
+
+---
+
+## 4. 修改后结果摘要（2026-12-28）
+
+- 三条问题的根因对应修改：轻量单 Widget 消息渲染 + 状态栏 `layout=False` + 流式布局节流；
+  `Ctrl+C` 纯 interrupt + Shift 拖动隔离 + 剪贴板 helper 优先/OSC 52 真状态提示；图片 worker
+  渲染缓存 + `TerminalCapabilities`/安全探测 + `/terminal` 诊断 + `/view` allowlist + Path B PoC。
+- 性能（500 条混合消息，无头）：scroll p95 1966.7 → 9.4 ms；stream p50 709.8 → 9.0 ms；
+  mount 18969 → 3426 ms；真实 PTY 滚轮 p95 98.0 → 12.2 ms。
+- 测试与终端矩阵：见 `docs/engineering/TUI_TEST_MATRIX_v0.2.1.md`（真实 Kitty/Sixel/WSL/SSH/tmux
+  项均诚实标记为 Not Tested；本地 PTY 完成滚轮基准与退出恢复序列检查）。

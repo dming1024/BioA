@@ -678,3 +678,29 @@
   支持名称模糊匹配；业务逻辑复用同一套格式化函数。
 - 测试：新增 `tests/test_skill_guide.py`（指南内容/列要求/示例/启动方式、skill 目录、
   指代式追问、不劫持分析或结果问题、显式技能名规则路由）；TUI 命令数量断言同步更新。
+
+
+### 11.23 TUI 体验升级 v0.2.1：滚动性能、原生选择/剪贴板、终端图片（2026-12-28）
+
+- **滚动/流式性能**：审计发现每条历史消息的 Textual `Markdown` Widget 会生成 ~30 个子 Widget
+  （500 条消息约 5900 Widget），且状态栏文本刷新会触发整屏重排。现改为单 Widget Rich 文本
+  渲染（`render_streaming_markdown`，合并标题+正文，~1.9 Widget/消息），状态栏/临时提示使用固定
+  宽度槽位与 `layout=False`，流式高度布局节流（0.12 s / 大时间线 0.25 s，`flush_pending_layout`），
+  刷新节拍 60 ms；图片预览在 worker 线程渲染并缓存（32 项，含 mtime/大小/尺寸/协议/色彩模式），
+  输入像素/字节上限保护。基准（500 条混合消息，无头）：滚动 p95 1967→9.4 ms，流式更新 p50
+  710→9.0 ms，挂载 18.97→3.43 s；真实 PTY 滚轮 p95 98→12.2 ms；60 条消息同样全面下降。
+- **选择与剪贴板**：`Ctrl+C` 恢复纯 interrupt 语义（不再在存在选区时复制）；`Shift`+拖动不再触发
+  内部自动复制；`clipboard.py` 改为系统 helper 优先、其次 OSC 52（`BIOA_OSC52=0` 可禁用），
+  subprocess 全部 argv + 超时 + 捕获 stderr/returncode，非选区持有者 helper 超时即 kill 失败；
+  未确认终端支持 OSC 52 时提示“已发送…未确认”不假报成功；扩展 OSC 52 终端识别（`WT_SESSION`、
+  VS Code）；F2 保留为兼容键，界面/文档主推 `Ctrl+Shift+C`/`Ctrl+Insert`/`Shift`+拖动/`/select`。
+- **终端图片**：新增 `TerminalCapabilities` 与 `detect_terminal_capabilities`（显式 override > tmux
+  保守降级 > 探测 > 本地启发式且 SSH 不信任 > halfblock；非法值告警回退）；启动探测不再吞掉
+  用户按键（预检+残留回填 Composer、tmux 跳过、termios 恢复）；`TerminalImage`/`ImageViewerScreen`
+  线程化渲染与缓存，caption 两行展示格式/原图尺寸/大小/降级原因；`/view` 显式路径强制
+  allowlist/产物校验；新增 `/terminal` 诊断面板与 `dev/terminal_image_poc` 评估 PoC（结论：本版本
+  交付 Path B，不引入第三方图片 Widget 依赖）。
+- **测试与文档**：新增 `test_tui_clipboard_v021.py`、`test_tui_performance_v021.py`、
+  `test_terminal_capabilities_v021.py`、`tests/performance/benchmark_tui_transcript.py`；新增
+  `docs/engineering/TUI_AUDIT_v0.2.1.md`、`docs/engineering/TUI_TEST_MATRIX_v0.2.1.md`；版本号
+  升至 0.2.1。

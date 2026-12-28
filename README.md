@@ -267,28 +267,32 @@ BioA 不生成/编造统计分析代码，只调用经过认证的技能；但�
   流式内容会实时按 Markdown 渲染（标题、加粗/斜体、行内代码、代码块、列表、引用、表格等），
   不会把 `**`、`#`、反引号等原始 Markdown 标记直接暴露给用户；shell 原生模式同样在流式时
   格式化预览并在结束时输出渲染后的 Markdown。
-- **鼠标拖选自动复制**：在对话中拖选文本后松开鼠标即自动写入剪贴板（无需再按快捷键）；也可按
-  `Ctrl+C`、`Ctrl+Shift+C`/`Ctrl+Insert`（macOS 为 `Cmd+C`）复制当前选区，或在对话选区上右键
-  再次复制。按住 `Shift` 拖动可使用终端原生选择与复制快捷键，不会额外写入任何文件。需要整段
-  历史或单条消息时也可使用 `/copy`（默认全部）、`/copy last`（最后一条助手回复，复制渲染后的
-  纯文本，不含原始 Markdown 标记）、`/copy raw`（保留原始 Markdown）或 `/copy <序号>`，
-  通过终端 OSC 52 / 系统剪贴板复制。设置 `BIOA_COPY_ON_SELECT=0` 可关闭松开自动复制。
-- **流畅渲染**：空闲时输入框不闪烁光标、不产生后台重绘；活动轨迹/流式输出/后台子代理共用统一
-  刷新节拍并按需刷新，流式文本在行数未变化时跳过 layout 重排；默认 alternate-screen 模式下由
-  Textual 差分引擎仅更新变化单元格，远程 SSH 下同样顺滑。开启 `BIOA_TUI_CURSOR_BLINK=1` 可恢复
-  光标闪烁；如使用 `BIOA_TUI_INLINE=1` 内嵌模式，空闲时同样保持零重绘。
+- **鼠标拖选自动复制（无需 F2）**：在对话中拖选文本后松开鼠标即自动复制（`BIOA_COPY_ON_SELECT=0`
+  可关闭）；也可按 `Ctrl+Shift+C` / `Ctrl+Insert` / `Cmd+C` 复制当前选区（输入框优先），或在对话
+  选区上右键再次复制。`Ctrl+C` 始终保留**中断语义**（清空输入 / 中断当前任务 / 连续两次退出），
+  不会被选区劫持。按住 `Shift` 拖动使用终端原生选择与复制快捷键，**不会触发 BioA 内部自动复制**。
+  复制优先尝试本地系统剪贴板 helper（`wl-copy`/`xclip`/`xsel`/`pbcopy`/`clip.exe`/`tmux`），不可用时
+  才发送 OSC 52（`BIOA_OSC52=0` 可禁用）；未确认终端支持 OSC 52 时会明确提示“已发送、未确认”，
+  不会假报“已复制”。需要整段历史或单条消息时用 `/copy`（默认全部）、`/copy last`（最后一条助手
+  回复的渲染后纯文本）、`/copy raw`（原始 Markdown）或 `/copy <序号>`。
+- **流畅渲染**：历史消息使用单个轻量 Rich 文本 Widget 渲染（不再为每条消息创建数十个 Markdown
+  子 Widget），状态栏/提示更新使用固定宽度槽位且不触发表格重排，流式文本按 60 ms 节拍更新并
+  对高度变化做布局节流（大时间线约每 250 ms 一次），滚轮/滚动条与流式输出互不抢占。空闲时输入框
+  不闪烁光标、不产生后台重绘；默认 alternate-screen 模式下由 Textual 差分引擎仅更新变化单元格。
+  开启 `BIOA_TUI_CURSOR_BLINK=1` 可恢复光标闪烁；`BIOA_TUI_INLINE=1` 内嵌模式同样保持空闲零重绘。
+  性能基线与前后对比见 `docs/engineering/TUI_AUDIT_v0.2.1.md`。
 - **Shell 原生模式**：使用 `BioA --shell`（等价 `BioA --classic`）启动，或在全屏 TUI 中输入
   `/shell` 切换。消息直接输出到终端回滚缓冲区，因此可以直接使用终端窗口自带的右侧滚动条、
   回滚历史、原生复制粘贴；同时支持 `↑/↓` 历史、Tab 补全斜杠命令、`!<cmd>` 执行 shell 命令、
   流式输出、图片全屏查看与 `Ctrl+R` 等 readline 行编辑快捷键。
 - **外部窗口复制（MobaXterm / PuTTY / Xshell 等 SSH 客户端）**：这些终端会忽略 OSC 52。
   BioA 在首次拖选复制且未检测到系统剪贴板工具时，会自动切换为**终端原生选择模式**并在会话中提示：
-  重新用鼠标拖选文本，再用终端复制快捷键（`Ctrl+Shift+C` / `Ctrl+Insert` / 右键“复制”）即可
-  粘贴到任意其他窗口；按 `F2`（或 `Ctrl+Shift+S` / 输入 `/select`，别名 `/mouse`）可切回 TUI
-  滚轮/拖选操作（本会话不再自动切换）。状态栏会显示 `原生选择模式(F2恢复)`。也可随时手动按
-  `F2` 切换；已知支持 OSC 52 的终端（kitty、WezTerm、iTerm2、Ghostty、Alacritty、foot 等）
-  会自动跳过该回退。设置 `BIOA_AUTO_NATIVE_SELECT=0` 可关闭自动回退；也可通过
-  `BIOA_OSC52_TERMINATOR=bel|st` 调整 OSC 52 终止符，或设置
+  重新拖选后用终端复制快捷键（`Ctrl+Shift+C` / `Ctrl+Insert` / 右键“复制”）即可粘贴到其他窗口。
+  恢复 TUI 鼠标操作请优先输入 `/select`（别名 `/mouse`）；`F2` / `Ctrl+Shift+S` 作为兼容快捷键保留，
+  但不再是日常复制流程的必要步骤（界面提示不再展示 F2）。状态栏显示 `原生选择模式(/select 恢复)`。
+  已知支持 OSC 52 的终端（kitty、WezTerm、iTerm2、Ghostty、Alacritty、foot、VS Code、Windows
+  Terminal `WT_SESSION` 等）会自动跳过该回退。设置 `BIOA_AUTO_NATIVE_SELECT=0` 可关闭自动回退；
+  也可通过 `BIOA_OSC52_TERMINATOR=bel|st` 调整 OSC 52 终止符，或设置
   `BIOA_CLIPBOARD_COMMAND` / `BIOA_CLIPBOARD_READ_COMMAND` 对接自定义系统剪贴板命令。
 - 执行期间实时展示活动轨迹（`[思考] 理解需求/调用模型 → [调度] 扫描工作目录/生成分析方案 →
   [执行/质控] 执行前质控/R 脚本计算中（持续显示已运行时间与脚本最新输出行）→ [整理] 分析结果`），
@@ -333,7 +337,8 @@ BioA 不生成/编造统计分析代码，只调用经过认证的技能；但�
 | `/artifacts` | 列出分析产物 |
 | `/tasks` | 列出任务记录 |
 | `/jobs [cancel <id>\|all]` | 查看后台分析任务进度，或取消运行中的后台任务 |
-| `/view [路径\|文件名\|halfblock\|ascii]` | 全屏查看分析图片（Kitty/iTerm2/Sixel 优先原图；无图形协议时在 TUI 内打开半块/ASCII 预览；`/view ascii` 切换字符预览） |
+| `/view [路径\|文件名\|halfblock\|ascii]` | 全屏查看分析图片（Kitty/iTerm2/Sixel 优先原图；无图形协议时在 TUI 内打开半块/ASCII 预览；`/view ascii` 切换字符预览；显式路径需位于项目已授权目录或产物中） |
+| `/terminal` | 显示终端能力诊断：终端类型、SSH/tmux、图片协议与来源、色彩模式、剪贴板 helper/OSC 52 状态 |
 | `/attach <key>=<path>` | 为下一条消息附加输入文件，如 `/attach counts=/data/counts.csv` |
 | `/clear-attach` | 清空待发送附件 |
 | `/confirm` / `/cancel` | 确认执行 / 取消待确认方案 |
@@ -341,7 +346,7 @@ BioA 不生成/编造统计分析代码，只调用经过认证的技能；但�
 | `/sidebar` | 展开 / 收起侧栏 |
 | `/report` | 基于已保存分析结果生成 NSFChelp 风格的专业 HTML 报告（含图表、结论与专家解读） |
 | `/copy [all\|last\|raw\|序号]` | 复制全部对话历史（默认）、最后一条助手回复（渲染后纯文本）、`raw` 原始 Markdown 或指定序号消息到剪贴板 |
-| `/select`（别名 `/mouse`） | 切换终端原生鼠标选择模式：释放鼠标捕获后可用终端自带方式拖选/复制到其他窗口，再次输入或按 `F2` 恢复 |
+| `/select`（别名 `/mouse`） | 切换终端原生鼠标选择模式：释放鼠标捕获后可用终端自带方式拖选/复制到其他窗口；再次输入 `/select` 恢复（兼容 `F2`） |
 | `/shell`（别名 `/classic`、`/native`） | 切换到 shell 原生滚动模式：消息直接输出到终端回滚缓冲区，使用终端自带右侧滚动条与历史滚动（也可启动时用 `BioA --classic`） |
 | `/clear` | 清空当前屏幕显示（不删除项目历史） |
 | `/exit`（`/quit`） | 退出 |
@@ -363,10 +368,11 @@ BioA 不生成/编造统计分析代码，只调用经过认证的技能；但�
 | `Esc` | 关闭斜杠菜单 |
 | `Ctrl+B` | 展开 / 收起项目侧栏 |
 | `Ctrl+L` | 清空对话显示 |
-| `Ctrl+C` | 有选中内容时复制；否则清空输入；任务运行中中断当前任务（含 `!cmd` shell 命令）；输入为空时连续两次退出 |
-| `Ctrl+Shift+C` / `Ctrl+Insert` / `Cmd+C` | 复制当前选中的对话或输入内容（Windows 终端也可用 `Ctrl+C`） |
-| 鼠标拖选 | 松开鼠标即自动复制选中文本；对话区右键可再次复制选区；按住 `Shift` 拖动使用终端原生选择与复制快捷键，不写入文件 |
-| `F2` / `Ctrl+Shift+S` | 切换终端原生选择模式（不支持 OSC 52 的终端用终端快捷键把选区复制到外部窗口；状态栏会提示当前模式） |
+| `Ctrl+C` | 保留中断语义：清空输入；任务运行中中断当前任务（含 `!cmd` shell 命令）；输入为空时连续两次退出（不会复制选区） |
+| `Ctrl+Shift+C` / `Ctrl+Insert` / `Cmd+C` | 复制当前选中的对话或输入内容（输入框有选区时优先复制输入框） |
+| 鼠标拖选 | 松开鼠标即自动复制选中文本（支持跨段落、中文/emoji、代码块缩进与表格）；对话区右键可再次复制选区 |
+| `Shift` + 鼠标拖动 | 交给终端原生选择与复制（不触发 BioA 内部自动复制/clipboard 修改） |
+| `F2` / `Ctrl+Shift+S` | 兼容键：切换终端原生选择模式（推荐改用 `Shift`+拖动 或 `/select`；界面不再提示 F2） |
 | `Ctrl+D` | 退出 |
 | `F1` | 帮助面板 |
 
@@ -376,9 +382,12 @@ BioA 不生成/编造统计分析代码，只调用经过认证的技能；但�
 `在终端查看结果图片`、`显示 top_genes.png`、`把最新图片渲染到终端` 等请求，
 Agent 会查找当前项目最新的图片产物（或消息中指定的图片文件）。
 
-- **对话内始终可见的预览**：所有终端都会在时间线/输出中渲染纯 Python Pillow 实现的半块
-  （`▀`）缩略图并附带文件名/`/view` 提示，即使原生协议终端检测到 Kitty/iTerm2/Sixel 也保留
-  内联预览（原生协议仅作为全屏增强），不会因终端忽略图形转义而出现空白卡片或图片“消失”。
+- **对话内始终可见的预览（Path B）**：所有终端都会在时间线/输出中渲染纯 Python Pillow 实现的
+  半块（`▀`）缩略图，并显示两行说明：文件名/协议/半块提示 + 原图格式、像素尺寸、文件大小与
+  `/view` 提示（原生协议失败或降级时显示原因），不会因终端忽略图形转义而出现空白卡片或图片
+  “消失”。图片解码/缩放/编码在 worker 线程执行（不阻塞 TUI 主线程），结果按
+  `路径+mtime+大小+显示尺寸+协议+色彩模式` 缓存；输入图片有最大像素数（`BIOA_IMAGE_MAX_PIXELS`，
+  默认 4000 万）与最大文件大小（`BIOA_IMAGE_MAX_BYTES`，默认 64 MB）保护，不修改原始 PNG。
 - **自适应色彩回退**：按终端能力自动选择 24-bit truecolor / xterm-256 / 16 色半块渲染；
   当 `TERM=dumb`、设置 `NO_COLOR` 或控制台无颜色能力时自动切换为可见的 ASCII 亮度字符画
   （也可用 `BIOA_IMAGE_COLOR=truecolor|256|16|ascii` 强制指定）。
@@ -391,9 +400,12 @@ Agent 会查找当前项目最新的图片产物（或消息中指定的图片�
 - **随时重开**：点击对话中的图片预览、或输入 `/view` 重新打开最新图片；`/view <路径|文件名>`
   查看指定图片，`/view halfblock` 强制半块查看器，`/view ascii` 使用纯字符预览；
   可用 `BIOA_IMAGE_FULLSCREEN=0` 关闭显示图片后的自动全屏预览。
-- 启动时会探测终端图形协议（DA1 六线图查询 + Kitty graphics 查询，超时 0.35s），经典模式/按需
-  查看时也会补探测；若你的终端需要固定协议可设置
-  `BIOA_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblock`。
+- **协议检测优先级**：显式 `BIOA_IMAGE_PROTOCOL=kitty|iterm2|sixel|halfblock`（`auto` 表示自动）
+  > tmux/screen 保守降级为 `halfblock` > 启动前探测结果（DA1 Sixel + Kitty graphics 查询，超时
+  0.35s，经典模式/按需查看时补探测）> 本地环境变量启发式（**SSH 下不信任仅由服务器端 env 推断**）
+  > `halfblock`。非法协议值会告警并安全回退 `halfblock`。探测不会消费已在等待的用户按键，探测期间
+  误触的字符会回填到输入框；tmux 内跳过探测。`/terminal` 可随时查看当前协议、检测来源与剪贴板能力。
+  真实终端验证范围（含 **Not Tested** 项）见 `docs/engineering/TUI_TEST_MATRIX_v0.2.1.md`。
 - 检测到绘图/分析请求（如“重新画图”“做差异分析并出图”）时仍按正常分析流程处理。
 
 > 提示：终端图片渲染只需要 Pillow（无 chafa/ImageMagick 等系统依赖）；若 SSH 客户端只支持文本，
@@ -692,6 +704,20 @@ BioA --delete-project demo --yes --purge-results  # 同时删除数据目录下�
 | `BIOA_ANALYSIS_ENV_BACKEND` | `auto` | 分析环境后端：`auto`（已有可用 R 则复用，否则按 profile 懒创建）/`legacy`（只用当前 Rscript）/`mamba`（强制 profile 环境） |
 | `BIOA_ANALYSIS_ENV_AUTOCREATE` | `true` | 确认执行时是否允许自动创建缺失的分析环境 profile |
 | `BIOA_COMMUNITY_SKILLS_DIR` | `<BioA>/data/community_skills` | 第三方社区技能目录（`BioA --skill-install` 安装位置，自动加入技能发现） |
+| `BIOA_TUI_MOUSE` | `1` | TUI 鼠标捕获开关（`0` 交给终端原生鼠标；默认保留滚轮/滚动条/拖选） |
+| `BIOA_TUI_INLINE` | `0` | `1` 时使用 inline 内嵌 TUI（默认 alternate-screen 全屏） |
+| `BIOA_TUI_CURSOR_BLINK` | `0` | `1` 时启用输入框光标闪烁（默认常亮，避免空闲重绘） |
+| `BIOA_COPY_ON_SELECT` | `1` | 拖选松开后自动复制（`0` 关闭，改用 `Ctrl+Shift+C`/`Ctrl+Insert`/右键） |
+| `BIOA_AUTO_NATIVE_SELECT` | `1` | 首次复制且未识别 OSC 52 终端时自动切到终端原生选择模式（`0` 关闭） |
+| `BIOA_OSC52` | `1` | `0` 时禁用 OSC 52 发送（仅用系统 helper/应用内剪贴板/终端原生选择） |
+| `BIOA_OSC52_TERMINATOR` | `st` | OSC 52 终止符：`st`（默认）或 `bel` |
+| `BIOA_CLIPBOARD_COMMAND` / `BIOA_CLIPBOARD_READ_COMMAND` | 空 | 自定义系统剪贴板写入/读取命令（argv 形式，不使用 shell） |
+| `BIOA_IMAGE_PROTOCOL` | 自动 | `auto` / `kitty` / `iterm2` / `sixel` / `halfblock`；非法值告警并回退 `halfblock` |
+| `BIOA_TERMINAL_IMAGE_PROTOCOL` | 空 | 旧版图片协议配置兼容项（优先级同 `BIOA_IMAGE_PROTOCOL`） |
+| `BIOA_DETECTED_IMAGE_PROTOCOL` | 空 | 内部：启动探测结果（一般无需手动设置） |
+| `BIOA_IMAGE_FULLSCREEN` | `1` | `0` 关闭显示图片后的自动全屏预览 |
+| `BIOA_IMAGE_COLOR` | 自动 | `truecolor` / `256` / `16` / `ascii` 图片半块色彩模式 |
+| `BIOA_IMAGE_MAX_PIXELS` / `BIOA_IMAGE_MAX_BYTES` | `40000000` / `67108864` | 图片输入安全上限（像素数 / 字节数） |
 
 LLM 未配置或调用失败时，所有编排自动降级到确定性规则模式，仍可离线完成常用流程。
 
