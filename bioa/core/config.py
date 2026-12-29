@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     env_root: str = "envs"  # Mamba-managed per-profile analysis environments
     analysis_env_backend: str = "auto"  # auto | legacy | mamba
     analysis_env_autocreate: bool = True
+    # Background job orchestration: bounded global concurrency + optional
+    # admission guard (0 disables the memory threshold check).
+    max_concurrent_jobs: int = 2
+    min_free_memory_mb: int = 0
     # TUI preferences
     ui_theme: str = "dark"  # dark | light
 

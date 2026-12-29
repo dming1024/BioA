@@ -45,7 +45,8 @@ _TERMINAL_CUE_RE = re.compile(
 # Requests that create/run something should still be routed to the analysis
 # planner instead of hijacking them as image previews.
 _RUN_ACTION_RE = re.compile(
-    r"(?:画图|绘制|重新画|重画|帮我画|给我画|生成(?:一?张|图片|图|图表|报告)|"
+    r"(?:画图|画(?!好|的|完|了)[^\s，。；,.;]{0,12}图|绘制|重新画|重画|帮我画|给我画|"
+    r"生成(?:一?张|图片|图|图表|报告)|"
     r"重做|重新分析|重新运行|重新生成|重跑|再跑|跑一下|运行|执行|"
     r"做一下|做差异|做富集|做质控|做聚类|"
     r"\b(?:plot|generate|create|make|save|export|run|rerun|redo|analy[sz]e)\b)",

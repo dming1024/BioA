@@ -55,6 +55,7 @@ from bioa.skills.contract import (
     check_param_value,
     path_matches_input_spec,
 )
+from bioa.skills.inline_inputs import find_inline_capability_request
 from bioa.skills.registry import SkillRegistry
 
 _ALLOWED_INTENTS = {
@@ -112,6 +113,11 @@ SYSTEM_PROMPT = (
     "- If the user is continuing a previous analysis (e.g. enrichment of the previous "
     "DE result, rerun with another method/threshold), prefer next_step/modify_analysis "
     "and reuse memory/artifacts.\n"
+    "- If a skill input declares inline/pasted input support (see the skill "
+    "instructions), accept that simpler input directly instead of requiring an "
+    "upstream artifact; never silently reuse an older artifact when the user says "
+    "they only have the simpler input. For example, gene-list-only ORA uses "
+    "enrichment_analysis input 'gene_list' rather than an earlier de_result.\n"
     "- For visualization style requests (theme/style/palette/font/label rotation/"
     "grid/figure size/highlight genes), choose the plotting skill that produced "
     "the figure (or the last figure-producing skill) and set only the changed "
@@ -767,7 +773,7 @@ def high_confidence_rule_skill(
         detected = detect_skill(text, registry)
     except Exception:
         detected = None
-    if detected and not is_informational_question(text):
+    if detected and not is_informational_question(text, registry=registry):
         return detected, "deterministic skill trigger"
     return None, None
 
@@ -963,6 +969,20 @@ def _plan_with_tools(
     call = calls[0]
 
     if call.name == ANSWER_QUESTION_TOOL:
+        inline_matches = find_inline_capability_request(content, registry)
+        if inline_matches:
+            matched_skill = inline_matches[0][0]
+            notes.append(
+                f"inline-input capability request routed to {matched_skill} instead of "
+                "answer_question"
+            )
+            return ProjectExtraction(
+                intent="run_analysis",
+                skill=matched_skill,
+                degraded=False,
+                note="; ".join(notes),
+                llm_intent=True,
+            )
         answer = call.arguments.get("answer")
         if not isinstance(answer, str) or not answer.strip():
             answer = (response.content or "").strip() or None
@@ -1020,7 +1040,7 @@ def _plan_with_tools(
     if (
         explicit is None
         and has_project_results
-        and is_informational_question(content)
+        and is_informational_question(content, registry=registry)
         and call.name in registry
     ):
         # The model misrouted a pure informational question into a skill tool;
@@ -1277,7 +1297,7 @@ def _plan_with_json(
             llm_intent=True,
         )
 
-    if explicit_skill is None and is_informational_question(content):
+    if explicit_skill is None and is_informational_question(content, registry=registry):
         answer_value = data.get("answer")
         if not isinstance(answer_value, str) or not answer_value.strip():
             from bioa.agent.interpret import deterministic_answer

@@ -478,8 +478,12 @@ def _narrative(
         direction = s.get("direction") or p.get("direction") or "all"
         source = s.get("gene_set_source") or p.get("gene_set_collection") or "gene_sets"
         method = s.get("method") or p.get("method") or "ORA"
+        if s.get("input_kind") == "gene_list":
+            base_desc = "基于用户提供的基因列表"
+        else:
+            base_desc = f"基于差异分析结果中的 {direction} 方向基因"
         description = (
-            f"基于差异分析结果中的 {direction} 方向基因，使用 {method} 对 {source} 基因集进行"
+            f"{base_desc}，使用 {method} 对 {source} 基因集进行"
             f"过表达/富集分析：入选基因 {s.get('n_selected_genes', 'NA')} 个，背景基因 "
             f"{s.get('n_background_genes', 'NA')} 个，共检验基因集 {s.get('n_pathways_tested', 'NA')} 个。"
         )

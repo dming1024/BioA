@@ -420,16 +420,22 @@ def apply_presentation_update(
             continue
         new_params[key] = value
 
-    highlight = _highlight_list(new_params.get("highlight_genes"))
-    if not highlight:
-        highlight = _highlight_list(prev_summary.get("highlight_genes"))
-    if not highlight:
-        highlight = list(merged_style.get("highlight_genes") or [])
-    if highlight:
-        new_params["highlight_genes"] = ",".join(highlight)
-    elif "highlight_genes" in param_overrides and not str(param_overrides.get("highlight_genes") or "").strip():
-        new_params["highlight_genes"] = ""
-        highlight = []
+    if "highlight_genes" in param_overrides:
+        # Explicit highlight edit (including clearing) always wins over the
+        # previous run's highlight list.
+        highlight = _highlight_list(param_overrides.get("highlight_genes"))
+        if highlight:
+            new_params["highlight_genes"] = ",".join(highlight)
+        else:
+            new_params["highlight_genes"] = ""
+    else:
+        highlight = _highlight_list(new_params.get("highlight_genes"))
+        if not highlight:
+            highlight = _highlight_list(prev_summary.get("highlight_genes"))
+        if not highlight:
+            highlight = list(merged_style.get("highlight_genes") or [])
+        if highlight:
+            new_params["highlight_genes"] = ",".join(highlight)
 
     plan = SKILL_FIGURE_PLANS.get(skill) or []
     manager = FigureManager()
@@ -506,6 +512,21 @@ def apply_presentation_update(
             "title": FIGURE_TITLES.get(logical, logical),
         })
     new_summary["figures"] = fig_meta
+    # Keep the durable visual metadata sidecar in sync with the re-rendered
+    # figures (same schema as the R plot style finalizer).
+    try:
+        meta_payload = {
+            "format": "bioa.visual_metadata/v1",
+            "style": style_summary,
+            "figures": fig_meta,
+            "highlight_genes": list(highlight),
+            "analysis_summary": new_summary,
+        }
+        meta_text = json.dumps(meta_payload, ensure_ascii=False, indent=2) + "\n"
+        for meta_name in ("metadata.json", f"metadata_{skill}.json"):
+            (out_dir / meta_name).write_text(meta_text, encoding="utf-8")
+    except OSError:
+        logger.exception("failed to update visual metadata for %s", skill)
     de_table = _artifact_path(db, project.id, "de_result", result)
     if de_table is None:
         de_table = _resolve_input_path(db, project.id, "de_result")
@@ -616,6 +637,7 @@ def apply_presentation_update(
             source="presentation",
         )
 
+    all_artifact_payloads: list[dict[str, Any]] = list(artifact_payloads)
     # Update stored AnalysisResult (same result_id/run_id: the analysis was not rerun).
     if result is not None:
         try:
@@ -691,6 +713,48 @@ def apply_presentation_update(
         except Exception:
             logger.exception("failed to update stored AnalysisResult metadata")
 
+    if result is not None and getattr(result, "artifacts", None):
+        # The response must describe the complete current artifact set: the
+        # re-rendered figures plus unchanged tables/summaries from the result.
+        rendered_by_name = {item["artifact"]: item for item in artifact_payloads}
+        type_to_kind = {
+            "TABLE": "table",
+            "FIGURE": "figure",
+            "REPORT": "report",
+            "MATRIX": "matrix",
+            "DIRECTORY": "directory",
+            "MODEL": "model",
+            "JSON": "report",
+            "OTHER": "other",
+        }
+        merged: list[dict[str, Any]] = []
+        for rec in result.artifacts:
+            path = Path(str(rec.file_path))
+            if not path.is_file():
+                continue
+            rendered = rendered_by_name.get(rec.name)
+            if rendered is not None:
+                entry = dict(rendered)
+                entry["artifact_id"] = rec.artifact_id or entry.get("artifact_id")
+                merged.append(entry)
+                continue
+            atype = getattr(rec, "artifact_type", None)
+            atype_val = getattr(atype, "value", str(atype or "OTHER"))
+            merged.append(
+                {
+                    "artifact": rec.name,
+                    "artifact_id": rec.artifact_id,
+                    "kind": type_to_kind.get(str(atype_val), "other"),
+                    "path": str(path.resolve()),
+                    "size_bytes": rec.size_bytes or path.stat().st_size,
+                    "sha256": rec.checksum or "",
+                    "parent_result_id": result.result_id,
+                    "analysis_rerun": False,
+                }
+            )
+        if merged:
+            all_artifact_payloads = merged
+
     # Update durable project memory so follow-up style edits start from the new state.
     upsert_project_field(
         db, project_id=project.id, key=f"params:{skill}", value=new_params,
@@ -763,6 +827,6 @@ def apply_presentation_update(
         params=new_params,
         summary=new_summary,
         figures=fig_meta,
-        artifacts=artifact_payloads,
+        artifacts=all_artifact_payloads,
         style=style_summary,
     )

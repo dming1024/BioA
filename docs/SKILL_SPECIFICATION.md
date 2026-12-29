@@ -24,7 +24,8 @@ params, outputs, dependencies, validation`。
 |---|---|
 | `environment` | `{profile, r_version, auto_create}` |
 | `handoff` | 声明式下一步技能衔接 `[{skill, when_outputs, inputs}]` |
-| `preconditions` | 执行前声明式检查：`min_samples`, `min_rows`, `min_genes`, `min_events`, `require_valid_contrast`, `require_confirmed_design`, `allowed_scales` |
+| `preconditions` | 执行前声明式检查：`min_samples`, `min_rows`, `min_genes`, `min_events`, `require_valid_contrast`, `require_confirmed_design`, `allowed_scales`, `require_any_input`（备选输入：至少提供其中之一） |
+| `inputs.<key>.inline` | 声明该输入支持在对话中直接粘贴：`{kind, column?, keywords?, request_patterns?, labels?, direct_answer?, hint?}`；运行时按 `kind` 解析并物化为确定性输入文件，反向屏蔽同组上游 artifact 的自动继承 |
 | `scientific_constraints` | 字符串列表（或 mapping）：技能科学限制声明，写入 provenance 并可由确定性规则检查 |
 | `species` / `tier` | 物种与技能层级（Tier 1/2/3，便于检索与展示） |
 | `timeout_hint` | 秒 |
@@ -44,6 +45,16 @@ inputs:
   properties:
     counts: {type: file, format: profile:counts_matrix}
     group: {type: file, format: profile:sample_metadata}
+    # 备选/简化输入示例：
+    # gene_list:
+    #   type: file
+    #   format: profile:gene_list
+    #   inline:
+    #     kind: identifier_list
+    #     keywords: [基因名称, 基因列表, gene list]
+    #     request_patterns: ['^(?:只有|仅有)基因名称']
+    #     direct_answer: "可以。只需要基因列表。"
+    #     hint: "请粘贴基因名称或提供单列文件路径。"
 params:
   required: [contrast]
   properties:
@@ -85,6 +96,29 @@ DISCOVERED → REGISTERED → CONTRACT_VALIDATED → INPUT_VALIDATED → READY
    输出契约校验失败（声明产物缺失）→ `INVALID_RESULT`；
    成功 → `SUCCESS`；
 6. 每次转换带时间戳，写入 `result.provenance["lifecycle"]`。
+
+## 3.1 输入能力工程化（备选输入 / 对话内粘贴输入）
+
+为避免“技能实际支持简化输入，但契约只声明上游结果表，导致对话层反复索要 DE 表或
+误读历史 artifact”这类问题，能力声明统一由契约驱动，而非在对话代码里按技能名硬编码：
+
+- **备选输入**：`preconditions.require_any_input: [de_result, gene_list]`。契约层解析为
+  `Readiness.missing_any_inputs`；缺输入时由 `inline_missing_question()` 生成澄清文案；
+  `_inherit_project_context()` 只自动绑定同组的一个备选输入，不会同时绑定多个。
+- **对话内粘贴输入**：`inputs.<key>.inline`，支持 `kind`（解析器注册于
+  `bioa/skills/inline_inputs.py`，内置 `identifier_list`）、`request_patterns`（能力问句
+  触发）、`keywords`（上下文线索）、`labels`（表头/前缀剥离）、`direct_answer`/`hint`
+  （澄清文案）。运行时负责解析、物化为 `data_dir/workspaces/<project>/inputs/*.csv`，
+  并在同组备选输入中标记偏好、屏蔽历史 artifact 自动继承。
+- **LLM 工具模式**：`bioa/agent/tooling.py` 自动把 `inline` 能力写入工具参数描述；
+  规划器遇到“只有简化输入”的请求优先选择该技能与该输入。
+- **能力审计**：`bioa/validation/skill_capabilities.py` 校验 profile 是否存在、inline
+  parser 是否注册、备选输入引用/文档是否一致、是否存在“全可选且无备选组”的空输入漏洞。
+  可通过 `BioA --audit-skills [--json]` 输出能力矩阵与问题，`BioA --doctor` 也会显示
+  能力审计状态；社区技能安装时自动执行同一审计并拒绝有错误的技能。
+
+新增技能若支持“只提供简单输入也能运行”，应同时声明：该输入的 profile、`inline` 元数据、
+`require_any_input`（如有上游替代输入），并补充 `tests/` 回归测试。
 
 ## 4. BaseSkill / SkillResult
 

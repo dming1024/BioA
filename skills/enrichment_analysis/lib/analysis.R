@@ -199,42 +199,146 @@
   sets
 }
 
-run_enrichment <- function(inputs, params, output_dir) {
-  df <- .rda_read_table(inputs$de_result)
-  explicit_gmt <- !is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])
-  cn <- tolower(trimws(colnames(df)))
-  if (!all(c("logfc", "padj") %in% cn)) {
-    stop(sprintf("de_result must have columns logFC and padj; found: %s",
-                 paste(colnames(df), collapse = ", ")))
+.rda_read_gene_list <- function(path) {
+  p <- .rda_resolve(path)
+  if (!file.exists(p)) stop(sprintf("file not found: %s", p))
+  probe <- readLines(p, n = 1L, warn = FALSE)
+  if (!length(probe) || !nzchar(trimws(probe[1]))) {
+    stop(sprintf("empty file: %s", p))
   }
-  # Always use standard gene symbols for enrichment when the column exists;
-  # only fall back to the legacy `gene` column for older DE result tables.
-  symbol_idx <- NA_integer_
-  for (candidate in c("genesymbol", "gene_symbol", "genesymbols", "symbol")) {
-    idx <- match(candidate, cn)
-    if (!is.na(idx)) {
-      symbol_idx <- idx
+  aliases <- c(
+    "gene", "genes", "genesymbol", "symbol", "symbols", "geneid", "id",
+    "ensembl", "feature", "entrez", "entrezid"
+  )
+  has_delim <- grepl("\t", probe[1], fixed = TRUE) ||
+    grepl(",", probe[1], fixed = TRUE) ||
+    grepl(";", probe[1], fixed = TRUE)
+  is_xlsx <- grepl("\\.xlsx?$", p, ignore.case = TRUE)
+  if (!has_delim && !is_xlsx) {
+    # Plain single-column text gene list: accept both headered ("gene") and
+    # headerless (one gene symbol per line) files.
+    lines <- trimws(readLines(p, warn = FALSE))
+    lines <- lines[!is.na(lines) & nzchar(lines)]
+    if (!length(lines)) stop(sprintf("empty file: %s", p))
+    norm_first <- gsub("[^a-z0-9]+", "", tolower(lines[1]))
+    if (norm_first %in% aliases) lines <- lines[-1]
+    lines <- gsub('^"|"$', "", lines)
+    lines <- trimws(lines)
+    lines <- lines[nzchar(lines)]
+    return(list(genes = unique(lines), column = "gene"))
+  }
+  df <- .rda_read_table(path)
+  if (!ncol(df)) stop(sprintf("gene_list has no columns: %s", path))
+  cn <- tolower(trimws(colnames(df)))
+  candidates <- c(
+    "gene", "genesymbol", "gene_symbol", "gene_symbols", "symbol",
+    "gene_id", "geneid", "id", "ensembl", "feature"
+  )
+  idx <- NA_integer_
+  for (cand in candidates) {
+    i <- match(cand, cn)
+    if (!is.na(i)) {
+      idx <- i
       break
     }
   }
-  gene_idx <- match("gene", cn)
-  if (!is.na(symbol_idx)) {
-    gene <- as.character(df[[symbol_idx]])
-    gene_column <- colnames(df)[symbol_idx]
-    gene_source <- "genesymbol"
-  } else if (!is.na(gene_idx)) {
-    gene <- as.character(df[[gene_idx]])
-    gene_column <- colnames(df)[gene_idx]
-    gene_source <- "gene"
-  } else {
-    stop(sprintf(
-      "de_result must contain a genesymbol column (or legacy gene column); found: %s",
-      paste(colnames(df), collapse = ", ")
-    ))
+  if (is.na(idx)) idx <- 1L
+  gene <- trimws(as.character(df[[idx]]))
+  gene <- gene[!is.na(gene) & nzchar(gene)]
+  list(genes = unique(gene), column = colnames(df)[idx])
+}
+
+.rda_go_universe <- function(ontology) {
+  all_sets <- .rda_go_sets_all_cached(ontology)
+  if (is.null(all_sets) || !length(all_sets)) return(character(0))
+  genes <- trimws(as.character(unique(unlist(all_sets, use.names = FALSE))))
+  unique(genes[!is.na(genes) & nzchar(genes)])
+}
+
+run_enrichment <- function(inputs, params, output_dir) {
+  de_path <- if (!is.null(inputs$de_result) && nzchar(as.character(inputs$de_result)[1]))
+    as.character(inputs$de_result)[1] else ""
+  gene_list_path <- if (!is.null(inputs$gene_list) && nzchar(as.character(inputs$gene_list)[1]))
+    as.character(inputs$gene_list)[1] else ""
+  if (!nzchar(de_path) && !nzchar(gene_list_path)) {
+    stop("either de_result or gene_list input is required")
   }
-  gene <- trimws(gene)
-  gene[is.na(gene)] <- ""
-  if (!explicit_gmt) {
+  input_kind <- if (nzchar(de_path)) "de_result" else "gene_list"
+  explicit_gmt <- !is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])
+  padj_cut <- as.numeric(params$padj_cutoff)[1]
+  lfc_cut <- as.numeric(params$lfc_cutoff)[1]
+  direction <- tolower(as.character(params$direction)[1])
+  if (!direction %in% c("up", "down", "all")) stop("direction must be up/down/all")
+  min_size <- as.integer(params$min_gene_set_size)[1]
+  max_size <- as.integer(params$max_gene_set_size)[1]
+  direction_requested <- direction
+
+  gene_column <- ""
+  gene_source <- ""
+  background <- character(0)
+  selected <- character(0)
+  n_sel_up <- 0L
+  n_sel_down <- 0L
+  n_input_genes <- NA_integer_
+  input_warnings <- character(0)
+  gene <- character(0)
+  logfc <- numeric(0)
+  padj <- numeric(0)
+
+  if (input_kind == "de_result") {
+    df <- .rda_read_table(de_path)
+    cn <- tolower(trimws(colnames(df)))
+    if (!all(c("logfc", "padj") %in% cn)) {
+      stop(sprintf("de_result must have columns logFC and padj; found: %s",
+                   paste(colnames(df), collapse = ", ")))
+    }
+    # Always use standard gene symbols for enrichment when the column exists;
+    # only fall back to the legacy `gene` column for older DE result tables.
+    symbol_idx <- NA_integer_
+    for (candidate in c("genesymbol", "gene_symbol", "genesymbols", "symbol")) {
+      idx <- match(candidate, cn)
+      if (!is.na(idx)) {
+        symbol_idx <- idx
+        break
+      }
+    }
+    gene_idx <- match("gene", cn)
+    if (!is.na(symbol_idx)) {
+      gene <- as.character(df[[symbol_idx]])
+      gene_column <- colnames(df)[symbol_idx]
+      gene_source <- "genesymbol"
+    } else if (!is.na(gene_idx)) {
+      gene <- as.character(df[[gene_idx]])
+      gene_column <- colnames(df)[gene_idx]
+      gene_source <- "gene"
+    } else {
+      stop(sprintf(
+        "de_result must contain a genesymbol column (or legacy gene column); found: %s",
+        paste(colnames(df), collapse = ", ")
+      ))
+    }
+    gene <- trimws(gene)
+    gene[is.na(gene)] <- ""
+    logfc <- suppressWarnings(as.numeric(df[[match("logfc", cn)]]))
+    padj <- suppressWarnings(as.numeric(df[[match("padj", cn)]]))
+  } else {
+    parsed <- .rda_read_gene_list(gene_list_path)
+    gene <- parsed$genes
+    gene_column <- parsed$column
+    gene_source <- "gene_list"
+    if (!length(gene)) {
+      stop(sprintf("gene_list column %s contains no valid gene identifiers", gene_column))
+    }
+    if (direction != "all") {
+      input_warnings <- c(input_warnings, sprintf(
+        "direction=%s ignored for gene_list input: all listed genes are tested as the query set",
+        direction
+      ))
+      direction <- "all"
+    }
+  }
+
+  if (!explicit_gmt && length(gene)) {
     # Map versioned/unversioned Ensembl IDs to symbols so bundled SYMBOL-based
     # GO gene sets overlap correctly; leave other identifiers unchanged.
     stripped <- sub("^(ENS[A-Z]*G[0-9]+)\\.[0-9]+$", "\\1", gene)
@@ -257,42 +361,58 @@ run_enrichment <- function(inputs, params, output_dir) {
         gene[use] <- mapped[use]
       }
     }
+    gene <- trimws(gene)
+    gene[is.na(gene)] <- ""
   }
-  logfc <- suppressWarnings(as.numeric(df[[match("logfc", cn)]]))
-  padj <- suppressWarnings(as.numeric(df[[match("padj", cn)]]))
 
-  padj_cut <- as.numeric(params$padj_cutoff)[1]
-  lfc_cut <- as.numeric(params$lfc_cutoff)[1]
-  direction <- tolower(as.character(params$direction)[1])
-  if (!direction %in% c("up", "down", "all")) stop("direction must be up/down/all")
-  min_size <- as.integer(params$min_gene_set_size)[1]
-  max_size <- as.integer(params$max_gene_set_size)[1]
-
-  background <- unique(gene[!is.na(gene) & nzchar(gene)])
-  if (!length(background)) {
-    stop(sprintf(
-      "de_result column %s contains no valid gene symbols for enrichment",
-      gene_column
-    ))
+  if (input_kind == "de_result") {
+    background <- unique(gene[!is.na(gene) & nzchar(gene)])
+    if (!length(background)) {
+      stop(sprintf(
+        "de_result column %s contains no valid gene symbols for enrichment",
+        gene_column
+      ))
+    }
+    sig <- !is.na(padj) & padj < padj_cut & !is.na(logfc) & abs(logfc) > lfc_cut
+    if (direction == "up") sig <- sig & logfc > 0
+    if (direction == "down") sig <- sig & logfc < 0
+    selected <- unique(gene[sig])
+    selected <- intersect(selected, background)
+    n_sel_up <- length(unique(gene[sig & !is.na(logfc) & logfc > 0]))
+    n_sel_down <- length(unique(gene[sig & !is.na(logfc) & logfc < 0]))
+    n_input_genes <- length(background)
+  } else {
+    selected <- unique(gene[!is.na(gene) & nzchar(gene)])
+    n_input_genes <- length(selected)
+    if (length(selected) < 1L) {
+      stop("gene_list contains no valid gene identifiers for enrichment")
+    }
   }
-  sig <- !is.na(padj) & padj < padj_cut & !is.na(logfc) & abs(logfc) > lfc_cut
-  if (direction == "up") sig <- sig & logfc > 0
-  if (direction == "down") sig <- sig & logfc < 0
-  selected <- unique(gene[sig])
-  selected <- intersect(selected, background)
-  n_sel_up <- length(unique(gene[sig & !is.na(logfc) & logfc > 0]))
-  n_sel_down <- length(unique(gene[sig & !is.na(logfc) & logfc < 0]))
 
   collection <- tolower(as.character(params$gene_set_collection)[1])
   if (is.na(collection) || !nzchar(collection)) collection <- "auto"
   demo_path <- file.path(Sys.getenv("BIOA_SKILL_DIR"), "resources", "demo_pathways.gmt")
-  if (!is.null(inputs$gene_sets) && nzchar(as.character(inputs$gene_sets)[1])) {
+  background_source <- if (input_kind == "de_result") "de_result_background" else ""
+  if (explicit_gmt) {
     gmt_path <- .rda_resolve(inputs$gene_sets)
     source_label <- basename(gmt_path)
     if (!file.exists(gmt_path)) stop(sprintf("gene set GMT not found: %s", gmt_path))
     gene_sets <- .rda_read_gmt(gmt_path)
+    if (input_kind == "gene_list") {
+      background <- unique(unlist(gene_sets, use.names = FALSE))
+      background <- trimws(as.character(background))
+      background <- unique(background[!is.na(background) & nzchar(background)])
+      background_source <- "gene_set_universe"
+    }
   } else if (collection %in% c("go_bp", "go_cc", "go_mf")) {
     ontology <- toupper(sub("go_", "", collection))
+    if (input_kind == "gene_list") {
+      background <- .rda_go_universe(ontology)
+      if (!length(background)) {
+        stop("cannot build offline GO background annotation (need org.Hs.eg.db, GO.db, AnnotationDbi)")
+      }
+      background_source <- paste0("go_", tolower(ontology), "_universe")
+    }
     gene_sets <- .rda_go_gene_sets(background, ontology, min_size, max_size)
     source_label <- paste0("bundled_", collection, "_gene_sets")
     if (is.null(gene_sets) || !length(gene_sets)) {
@@ -302,20 +422,66 @@ run_enrichment <- function(inputs, params, output_dir) {
     if (!file.exists(demo_path)) stop(sprintf("gene set GMT not found: %s", demo_path))
     gene_sets <- .rda_read_gmt(demo_path)
     source_label <- "bundled_demo_gene_sets"
+    if (input_kind == "gene_list") {
+      background <- unique(unlist(gene_sets, use.names = FALSE))
+      background <- trimws(as.character(background))
+      background <- unique(background[!is.na(background) & nzchar(background)])
+      background_source <- "gene_set_universe"
+    }
   } else {
     if (!file.exists(demo_path)) stop(sprintf("gene set GMT not found: %s", demo_path))
     gene_sets <- .rda_read_gmt(demo_path)
     source_label <- "bundled_demo_gene_sets"
     demo_genes <- unique(unlist(gene_sets, use.names = FALSE))
-    if (length(intersect(demo_genes, background)) < 2L) {
-      go_sets <- .rda_go_gene_sets(background, "BP", min_size, max_size)
-      if (!is.null(go_sets) && length(go_sets)) {
-        gene_sets <- go_sets
-        source_label <- "bundled_go_bp_gene_sets"
+    overlap_ref <- if (input_kind == "gene_list") selected else background
+    if (input_kind == "gene_list") {
+      background <- unique(demo_genes)
+      background <- trimws(as.character(background))
+      background <- unique(background[!is.na(background) & nzchar(background)])
+      background_source <- "gene_set_universe"
+    }
+    if (length(intersect(demo_genes, overlap_ref)) < 2L) {
+      if (input_kind == "gene_list") {
+        go_bg <- .rda_go_universe("BP")
+        go_sets <- if (length(go_bg)) {
+          .rda_go_gene_sets(go_bg, "BP", min_size, max_size)
+        } else NULL
+        if (!is.null(go_sets) && length(go_sets)) {
+          gene_sets <- go_sets
+          background <- go_bg
+          background_source <- "go_bp_universe"
+          source_label <- "bundled_go_bp_gene_sets"
+        }
+      } else {
+        go_sets <- .rda_go_gene_sets(background, "BP", min_size, max_size)
+        if (!is.null(go_sets) && length(go_sets)) {
+          gene_sets <- go_sets
+          source_label <- "bundled_go_bp_gene_sets"
+        }
       }
     }
   }
   if (!length(gene_sets)) stop("gene set file contained no valid GMT entries")
+
+  if (input_kind == "gene_list") {
+    if (!length(background)) {
+      stop("gene_list input requires a non-empty background universe")
+    }
+    missing_n <- sum(!selected %in% background)
+    if (missing_n > 0L) {
+      input_warnings <- c(input_warnings, sprintf(
+        "%d gene_list gene(s) are not present in the background universe (%d remain)",
+        missing_n, length(intersect(selected, background))
+      ))
+    }
+    selected <- intersect(selected, background)
+    if (!length(selected)) {
+      stop(sprintf(
+        "none of the %d gene_list genes overlap the background universe (%d genes)",
+        n_input_genes, length(background)
+      ))
+    }
+  }
 
   bg_env <- .rda_membership_env(background)
   sel_env <- .rda_membership_env(selected)
@@ -331,6 +497,17 @@ run_enrichment <- function(inputs, params, output_dir) {
       "zero-overlap gene-set mismatch: none of %d gene sets overlap the %d background genes",
       length(gene_sets), length(background)
     ))
+  }
+  if (input_kind == "gene_list" && explicit_gmt && length(gene_sets) > 0L) {
+    all_zero_selected <- all(vapply(
+      gene_sets, function(g) length(.rda_in_env(g, sel_env)) == 0L, logical(1)
+    ))
+    if (all_zero_selected) {
+      stop(sprintf(
+        "zero-overlap gene-set mismatch: none of %d gene sets overlap the %d gene_list genes",
+        length(gene_sets), length(selected)
+      ))
+    }
   }
   zero_selected_overlap_sets <- sort(as.character(names(gene_sets)[vapply(
     gene_sets,
@@ -375,7 +552,7 @@ run_enrichment <- function(inputs, params, output_dir) {
   n_sig_pathway <- sum(!is.na(res$padj) & res$padj < padj_cut)
   hit_idx <- which(res$n_overlap > 0)
   top_pathway <- if (length(hit_idx)) res$pathway[hit_idx[1]] else NA_character_
-  enrich_warnings <- character(0)
+  enrich_warnings <- input_warnings
   if (length(zero_background_overlap_sets)) {
     enrich_warnings <- c(enrich_warnings, sprintf(
       "zero-overlap gene sets (no overlap with background genes): %s",
@@ -383,19 +560,23 @@ run_enrichment <- function(inputs, params, output_dir) {
     ))
   }
   summary_obj <- list(
+    input_kind = input_kind,
     direction = direction,
+    direction_requested = direction_requested,
     gene_id_column = gene_column,
     gene_id_source = gene_source,
+    n_input_genes = as.integer(n_input_genes),
     n_selected_genes = n,
-    n_selected_up = as.integer(n_sel_up),
-    n_selected_down = as.integer(n_sel_down),
+    n_selected_up = if (input_kind == "gene_list") NA_integer_ else as.integer(n_sel_up),
+    n_selected_down = if (input_kind == "gene_list") NA_integer_ else as.integer(n_sel_down),
     n_background_genes = N,
+    background_source = background_source,
     n_gene_sets = length(gene_sets),
     n_pathways_tested = nrow(res),
     n_significant_pathways = as.integer(n_sig_pathway),
     top_pathway = top_pathway,
-    padj_cutoff = padj_cut,
-    lfc_cutoff = lfc_cut,
+    padj_cutoff = if (input_kind == "gene_list") NA_real_ else padj_cut,
+    lfc_cutoff = if (input_kind == "gene_list") NA_real_ else lfc_cut,
     gene_set_source = source_label,
     n_zero_background_overlap_sets = length(zero_background_overlap_sets),
     zero_background_overlap_sets = as.list(zero_background_overlap_sets),

@@ -11,6 +11,21 @@
 | 在 Widget `render()` / 后台线程直接 `os.write(stdout, escape)` | **禁止**：会被 Textual 后续差分刷新覆盖，滚动后残留/错位，退出后可能污染终端，tmux/SSH 下不可控（PoC `--native` 仅演示该风险）。 |
 | Path B：对话内 half-block 预览 + `/view` 全屏原生查看器 | v0.2.1 采用方案。预览与元数据（文件名/原图尺寸/文件大小）在 worker 线程渲染并缓存；`/view` 在支持协议的终端暂停 TUI 并全屏发送原始 PNG 字节（Kitty/iTerm2）或 Sixel，失败/不支持时回退 TUI 内半块/ASCII 模态查看器。 |
 
+### 对话内原生图 Spike（2026-12-29）
+
+`native_inline_spike.py` 原型验证了基于 Kitty TGP Unicode placeholders + Textual
+driver 输出队列的 `NativeInlineImage` Widget（零新依赖）：支持随对话滚动/裁剪、
+`set_image()` 原地样式更新、卸载/退出清理，并保留 halfblock 回退。协议字节、输出顺序与
+生命周期已通过无头及 PTY 自测；真实终端视觉验收仍待完成。
+
+```bash
+.venv/bin/python dev/terminal_image_poc/native_inline_spike.py --selftest
+.venv/bin/python dev/terminal_image_poc/native_inline_spike.py --pty-selftest
+BIOA_IMAGE_PROTOCOL=kitty .venv/bin/python dev/terminal_image_poc/native_inline_spike.py --show
+```
+
+完整结论与接入方案见 `dev/terminal_image_poc/NATIVE_INLINE_SPIKE.md`。
+
 ## 验证状态
 
 - 已在本环境验证：`--selftest`（半块渲染、原图元数据、缓存、协议检测）；

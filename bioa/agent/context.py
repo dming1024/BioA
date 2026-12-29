@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from bioa.db.models import ContextRevision, ScientificContext
 from bioa.execution.paths import path_is_allowed
+from bioa.skills.inline_inputs import alternative_groups
 from bioa.skills.contract import (
     ParamSpec,
     SkillContract,
@@ -159,6 +160,7 @@ def _value_ok(spec: ParamSpec, value: Any) -> bool:
 @dataclass(frozen=True)
 class Readiness:
     missing_inputs: list[str] = field(default_factory=list)
+    missing_any_inputs: list[list[str]] = field(default_factory=list)
     missing_params: list[str] = field(default_factory=list)
     inferred_required: list[str] = field(default_factory=list)
     inferred_values: dict[str, Any] = field(default_factory=dict)
@@ -169,7 +171,12 @@ class Readiness:
 
     @property
     def missing(self) -> list[str]:
-        return self.missing_inputs + self.missing_params + self.inferred_required
+        return (
+            self.missing_inputs
+            + ["|".join(group) for group in self.missing_any_inputs]
+            + self.missing_params
+            + self.inferred_required
+        )
 
     @property
     def ready(self) -> bool:
@@ -209,6 +216,14 @@ def compute_readiness(
         elif spec.required:
             missing_inputs.append(key)
 
+    missing_any_inputs: list[list[str]] = []
+    groups = alternative_groups(contract)
+    if groups:
+        satisfied_keys = set(inputs) | set(inferred_values)
+        for keys in groups:
+            if keys and not any(k in satisfied_keys for k in keys):
+                missing_any_inputs.append(keys)
+
     params: dict[str, Any] = {}
     missing_params: list[str] = []
     for key, spec in contract.params.items():
@@ -242,7 +257,12 @@ def compute_readiness(
     ]
 
     error = None
-    if not missing_inputs and not missing_params and not inferred_required:
+    if (
+        not missing_inputs
+        and not missing_any_inputs
+        and not missing_params
+        and not inferred_required
+    ):
         try:
             validate_params(contract, params)
         except SkillContractError as exc:
@@ -250,6 +270,7 @@ def compute_readiness(
 
     return Readiness(
         missing_inputs=missing_inputs,
+        missing_any_inputs=missing_any_inputs,
         missing_params=missing_params,
         inferred_required=inferred_required,
         inferred_values=inferred_values,

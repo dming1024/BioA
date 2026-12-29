@@ -64,6 +64,8 @@ def _schema_role(columns: list[str]) -> str | None:
         c in col_set for c in _GROUP_LIKE_COLUMNS
     ):
         return "group"
+    if len(cols) == 1 and cols[0] in _GENE_ID_COLUMNS:
+        return "gene_list"
     if len(cols) >= 3 and cols[0] in _GENE_ID_COLUMNS:
         if any(c in _DE_RESULT_COLUMNS for c in cols[1:]):
             return "de_result"
@@ -81,6 +83,12 @@ def _guess_role(name: str, suffix: str, columns: list[str] | None = None) -> str
         return "series_matrix"
     if any(token in lower for token in ("de_result", "de_result.csv", "_de.", "deg", "diff")):
         return "de_result"
+    stem = Path(lower).stem
+    if (
+        any(token in lower for token in ("gene_list", "genelist", "gene-list", "gene_names", "gene_symbols"))
+        or stem in {"gene", "genes", "genelist", "gene_list"}
+    ):
+        return "gene_list"
     schema_role = _schema_role(columns or [])
     if schema_role is not None:
         return schema_role
@@ -298,6 +306,11 @@ def _hints_for_input(contract: SkillContract, key: str) -> tuple[str, ...]:
         return ("count", "expr", "matrix", "tpm", "fpkm", "cpm")
     if key == "de_result":
         return ("de_result", "diff", "deg", "_de", "result")
+    if key == "gene_list":
+        return (
+            "gene_list", "genelist", "gene-list", "gene_names", "gene_symbols",
+            "genes", "symbols", "基因列表",
+        )
     if key == "gene_sets":
         return ("pathway", "geneset", "gene_set", "hallmark", "go")
     if key == "series_matrix":
@@ -379,6 +392,17 @@ def match_inputs_from_files(
                 cols = {c.lower() for c in item["columns"]}
                 if {"gene", "logfc", "padj"} <= cols:
                     score += 6
+            if input_key == "gene_list":
+                cols = [c.strip().lower() for c in (item["columns"] or []) if c and c.strip()]
+                if len(cols) == 1 and cols[0] in _GENE_ID_COLUMNS:
+                    score += 8
+                elif len(cols) > 1:
+                    # Multi-column tables are not the single-column gene_list input.
+                    score -= 4
+                if item.get("role") == "de_result":
+                    score -= 10
+                if item["suffix"] == ".gmt":
+                    score -= 10
             if input_key == "series_matrix" and "series_matrix" in name:
                 score += 6
             if input_key == "series_matrix" and item["role"] == "series_matrix":

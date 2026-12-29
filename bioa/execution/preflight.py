@@ -1215,6 +1215,110 @@ def profile_de_result_table(
     )
 
 
+# --- profile: gene_list ------------------------------------------------------
+
+
+def profile_gene_list(
+    path: str | Path, spec: InputSpec, *, sample_hints: list[str] | None = None
+) -> dict[str, Any]:
+    gene_aliases = {
+        "gene", "genes", "geneid", "gene_id", "genesymbol", "gene_symbol",
+        "symbol", "symbols", "feature", "id", "ensembl", "ensemblid",
+        "entrez", "entrezid", "基因", "基因名", "基因id",
+    }
+    normalized_aliases = {_norm(a) for a in gene_aliases}
+    p = Path(path)
+    headerless_single = False
+    lines: list[str] = []
+    if p.suffix.lower() not in (".xlsx", ".xlsm"):
+        try:
+            with _open_lines(p) as fh:
+                first = ""
+                for line in fh:
+                    if line.strip():
+                        first = line.rstrip("\r\n")
+                        break
+                if not first:
+                    return _result(
+                        profile="gene_list", path=path, observed={},
+                        issues=[_issue("empty_file", "block", "基因列表文件为空。")],
+                    )
+                if not any(sep in first for sep in ("\t", ",", ";")):
+                    lines.append(first.strip())
+                    for line in fh:
+                        if len(lines) >= 5001:
+                            break
+                        if line.strip():
+                            lines.append(line.strip())
+                    if _norm(first) not in normalized_aliases:
+                        headerless_single = True
+        except OSError as exc:
+            return _result(
+                profile="gene_list", path=path, observed={},
+                issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+            )
+    if headerless_single:
+        header = ["gene"]
+        rows = [[line] for line in lines]
+    else:
+        try:
+            header, rows, _sampled = read_table_sample(path, max_rows=5000)
+        except OSError as exc:
+            return _result(
+                profile="gene_list", path=path, observed={},
+                issues=[_issue("read_error", "block", f"无法读取文件：{exc}")],
+            )
+    rows = [r for r in rows if any(c.strip() for c in r)]
+    if not header or all(not str(c).strip() for c in header):
+        return _result(
+            profile="gene_list", path=path, observed={},
+            issues=[_issue("empty_file", "block", "基因列表文件为空。")],
+        )
+    gene_idx = next(
+        (i for i, h in enumerate(header) if _norm(h) in normalized_aliases),
+        None,
+    )
+    issues: list[dict[str, Any]] = []
+    plan: list[dict[str, Any]] = []
+    if gene_idx is None:
+        if len(header) == 1:
+            gene_idx = 0
+        else:
+            return _result(
+                profile="gene_list", path=path,
+                observed={"kind": "table", "columns": header[:20], "n_rows": len(rows)},
+                issues=[_issue(
+                    "missing_gene_column", "block",
+                    "基因列表缺少可识别的基因列（gene/gene_id/symbol）；"
+                    f"实际列名：{header[:20]}。",
+                )],
+            )
+    genes = []
+    for row in rows:
+        cell = str(row[gene_idx]).strip() if gene_idx < len(row) else ""
+        if cell and cell.upper() not in {"NA", "NAN", "NULL", "NONE"}:
+            genes.append(cell)
+    if not genes:
+        issues.append(_issue("no_genes", "block", "基因列表没有任何有效的基因标识。"))
+    if len(header) > 1:
+        issues.append(_issue(
+            "extra_columns", "warn",
+            f"基因列表包含多余列（{header[:10]}），仅使用 {header[gene_idx]!r} 列。",
+        ))
+    observed = {
+        "kind": "gene_list",
+        "columns": header[:20],
+        "gene_column": header[gene_idx],
+        "n_rows": len(rows),
+        "n_genes": len(genes),
+        "n_unique_genes": len(set(genes)),
+    }
+    return _result(
+        profile="gene_list", path=path, observed=observed,
+        issues=issues, plan=plan,
+    )
+
+
 # --- profile: ranked_gene_list ----------------------------------------------
 
 _RANKED_GENE_ALIASES = {
@@ -1588,6 +1692,7 @@ _PROFILES = {
     "counts_matrix": profile_counts_matrix,
     "sample_group_table": profile_sample_group_table,
     "de_result_table": profile_de_result_table,
+    "gene_list": profile_gene_list,
     "ranked_gene_list": profile_ranked_gene_list,
     "gmt": profile_gmt,
     "series_matrix": profile_series_matrix,

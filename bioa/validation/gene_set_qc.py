@@ -61,7 +61,13 @@ def read_genes_from_table(path: str | Path) -> list[str]:
             delim = _detect_delimiter(first)
             fh.seek(0)
             if delim is None:
-                return [line.strip() for line in fh if line.strip()]
+                lines = [line.strip() for line in fh if line.strip()]
+                if lines and lines[0].lower() in {
+                    "gene", "genes", "gene_id", "geneid", "symbol",
+                    "gene_symbol", "genesymbol", "id", "ensembl", "feature",
+                }:
+                    lines = lines[1:]
+                return lines
             reader = csv.reader(fh, delimiter=delim)
             header = next(reader, [])
             norm = [str(h).strip().lower() for h in header]
@@ -209,7 +215,7 @@ def gene_sets_input_key(contract: Any) -> str | None:
 
 def target_input_key(contract: Any) -> str | None:
     inputs = getattr(contract, "inputs", {})
-    for key in ("de_result", "ranked_genes", "ranked_gene_list"):
+    for key in ("de_result", "ranked_genes", "ranked_gene_list", "gene_list"):
         if key in inputs:
             return key
     return None
@@ -232,7 +238,7 @@ def gene_set_preflight_issues(
     except OSError:
         return [], []
     target_path = None
-    for key in ("de_result", "ranked_genes", "ranked_gene_list", *tuple(getattr(contract, "inputs", {}).keys())):
+    for key in ("de_result", "ranked_genes", "ranked_gene_list", "gene_list", *tuple(getattr(contract, "inputs", {}).keys())):
         val = inputs.get(key)
         if val and Path(str(val)).is_file():
             target_path = val

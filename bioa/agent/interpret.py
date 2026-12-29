@@ -63,12 +63,21 @@ def deterministic_summary(
             f"警告 {len(warnings) if isinstance(warnings, list) else 0} 条。"
         )
     elif skill == "enrichment_analysis":
-        text = (
-            f"富集分析完成（方向 {s.get('direction')}，基因集来源 {s.get('gene_set_source')}）："
-            f"选中 {s.get('n_selected_genes')} 个基因，背景 {s.get('n_background_genes')} 个基因，"
-            f"检验 {s.get('n_pathways_tested')} 个基因集，显著 "
-            f"{s.get('n_significant_pathways')} 个；最显著通路：{s.get('top_pathway')}。"
-        )
+        if s.get("input_kind") == "gene_list":
+            text = (
+                f"富集分析完成（输入基因列表，基因集来源 {s.get('gene_set_source')}，"
+                f"背景来源 {s.get('background_source')}）："
+                f"选中 {s.get('n_selected_genes')} 个基因，背景 {s.get('n_background_genes')} 个基因，"
+                f"检验 {s.get('n_pathways_tested')} 个基因集，显著 "
+                f"{s.get('n_significant_pathways')} 个；最显著通路：{s.get('top_pathway')}。"
+            )
+        else:
+            text = (
+                f"富集分析完成（方向 {s.get('direction')}，基因集来源 {s.get('gene_set_source')}）："
+                f"选中 {s.get('n_selected_genes')} 个基因，背景 {s.get('n_background_genes')} 个基因，"
+                f"检验 {s.get('n_pathways_tested')} 个基因集，显著 "
+                f"{s.get('n_significant_pathways')} 个；最显著通路：{s.get('top_pathway')}。"
+            )
     elif skill == "visualize_de":
         text = (
             f"差异结果可视化完成：共 {s.get('n_genes')} 个基因，显著 {s.get('n_significant')} 个"

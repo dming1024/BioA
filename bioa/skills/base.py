@@ -32,6 +32,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from bioa.core.errors import diagnose_failure
+from bioa.validation.verdict import build_verdict
 from bioa.skills.contract import (
     SkillContract,
     SkillContractError,
@@ -88,6 +90,7 @@ class SkillResult(BaseModel):
     duration_s: float | None = None
     lifecycle: list[dict[str, Any]] = Field(default_factory=list)
     constraint_verdict: dict[str, Any] = Field(default_factory=dict)
+    failure_guidance: dict[str, Any] = Field(default_factory=dict)
 
 
 @dataclass
@@ -466,12 +469,16 @@ class DeclarativeSkill(BaseSkill):
                 self.contract, params=resolved_params, inputs=context.inputs
             )
         if constraint_blockers:
-            verdict = {
-                "blockers": list(constraint_blockers),
-                "warnings": list(constraint_warnings),
-                "declared_constraints": list(self.contract.scientific_constraints),
-                "preconditions": dict(self.contract.preconditions),
-            }
+            verdict = build_verdict(
+                blockers=constraint_blockers,
+                warnings=constraint_warnings,
+                declared_constraints=self.contract.scientific_constraints,
+                preconditions=self.contract.preconditions,
+                stage="preflight",
+            ).to_dict()
+            guidance = diagnose_failure(
+                errors=constraint_blockers, stage="preflight"
+            ).to_dict()
             self._result = SkillResult(
                 status=SkillStatus.FAILED,
                 skill_name=self.contract.name,
@@ -480,10 +487,12 @@ class DeclarativeSkill(BaseSkill):
                 warnings=list(constraint_warnings),
                 params=resolved_params,
                 constraint_verdict=verdict,
+                failure_guidance=guidance,
                 provenance={
                     **self._provenance(context, resolved_params, started, None),
                     "constraint_verdict": verdict,
                     "scientific_constraints": list(self.contract.scientific_constraints),
+                    "failure_guidance": guidance,
                 },
             )
             return self._result
@@ -505,23 +514,35 @@ class DeclarativeSkill(BaseSkill):
         except SkillContractError as exc:
             # Contract/output validation failed after execution (e.g. missing
             # declared artifact) -> INVALID_RESULT, not a crash.
+            guidance = diagnose_failure(
+                exc, stage="output_validation"
+            ).to_dict()
             self._result = SkillResult(
                 status=SkillStatus.INVALID_RESULT,
                 skill_name=self.contract.name,
                 skill_version=self.contract.version,
                 errors=[str(exc)],
                 params=resolved_params,
-                provenance=self._provenance(context, resolved_params, started, None),
+                failure_guidance=guidance,
+                provenance={
+                    **self._provenance(context, resolved_params, started, None),
+                    "failure_guidance": guidance,
+                },
             )
             return self._result
         except Exception as exc:  # execution-level failure (timeout, missing R)
+            guidance = diagnose_failure(exc, stage="execution").to_dict()
             self._result = SkillResult(
                 status=SkillStatus.FAILED,
                 skill_name=self.contract.name,
                 skill_version=self.contract.version,
                 errors=[str(exc)],
                 params=resolved_params,
-                provenance=self._provenance(context, resolved_params, started, None),
+                failure_guidance=guidance,
+                provenance={
+                    **self._provenance(context, resolved_params, started, None),
+                    "failure_guidance": guidance,
+                },
             )
             return self._result
 
@@ -529,12 +550,13 @@ class DeclarativeSkill(BaseSkill):
             self.contract, params=resolved_params, inputs=context.inputs
         )
         warnings = list(dict.fromkeys(list(constraint_warnings) + list(warnings)))
-        verdict = {
-            "blockers": list(blockers),
-            "warnings": list(warnings),
-            "declared_constraints": list(self.contract.scientific_constraints),
-            "preconditions": dict(self.contract.preconditions),
-        }
+        verdict = build_verdict(
+            blockers=blockers,
+            warnings=warnings,
+            declared_constraints=self.contract.scientific_constraints,
+            preconditions=self.contract.preconditions,
+            stage="post_analysis",
+        ).to_dict()
         errors: list[str] = []
         if run_result.exit_code != 0:
             errors.append((run_result.stderr or run_result.stdout or "skill failed").strip()[-4000:])
@@ -606,6 +628,11 @@ class DeclarativeSkill(BaseSkill):
                 f"required output artifact(s) missing: {missing}"
             ]
             result.status = SkillStatus.INVALID_RESULT
+            guidance = diagnose_failure(
+                errors=result.errors, stage="output_validation"
+            ).to_dict()
+            result.failure_guidance = guidance
+            result.provenance["failure_guidance"] = guidance
         return result
 
     @staticmethod

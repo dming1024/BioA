@@ -178,7 +178,14 @@ def run_input_qc(
             )
         # Duplicate feature ids: strict BLOCKER by default; explicit annotated
         # aggregation policy (sum/mean + reliable gene_annotation) may downgrade.
-        if prof.duplicate_feature_ids > 0:
+        # Only feature-keyed inputs (expression matrices / gene lists) have a
+        # unique-feature invariant; edge lists and generic multi-column tables
+        # legitimately repeat genes on many rows.
+        feature_keyed = profile_def.kind == "matrix" or profile_def.name in {
+            "gene_list",
+            "ranked_gene_list",
+        }
+        if feature_keyed and prof.duplicate_feature_ids > 0:
             dup_policy = str(params.get("duplicate_gene_policy") or "error").strip().lower()
             skill_explicit = False
             if skill_name in {"geo_series_matrix_extract", "expression_import"}:

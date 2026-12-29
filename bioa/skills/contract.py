@@ -53,6 +53,7 @@ class InputSpec:
     format: str | None = None
     schema: dict[str, Any] = field(default_factory=dict)
     kind: str = "file"  # "file", "directory" or "path" (file or directory)
+    inline: dict[str, Any] | None = None  # declarative conversational inline input support
 
 
 INPUT_KINDS = ("file", "directory", "path")
@@ -491,6 +492,32 @@ def _parse_inputs(raw: Any) -> dict[str, InputSpec]:
             raise SkillContractError(
                 f"input {key!r} has unsupported type {kind!r}; expected {INPUT_KINDS}"
             )
+        inline_raw = spec.get("inline")
+        inline: dict[str, Any] | None = None
+        if inline_raw is not None:
+            if not isinstance(inline_raw, dict):
+                raise SkillContractError(f"input {key!r} inline must be a mapping")
+            inline = dict(inline_raw)
+            inline_kind = inline.get("kind")
+            if not isinstance(inline_kind, str) or not inline_kind.strip():
+                raise SkillContractError(
+                    f"input {key!r} inline requires a non-empty 'kind'"
+                )
+            inline["kind"] = inline_kind.strip()
+            for list_key in ("keywords", "labels", "request_patterns"):
+                if inline.get(list_key) is None:
+                    continue
+                inline[list_key] = list(
+                    _str_list(
+                        inline.get(list_key),
+                        f"input {key!r} inline.{list_key}",
+                    )
+                )
+            for text_key in ("direct_answer", "hint", "column"):
+                if text_key in inline and not isinstance(inline[text_key], str):
+                    raise SkillContractError(
+                        f"input {key!r} inline.{text_key} must be a string"
+                    )
         parsed[key] = InputSpec(
             key=key,
             required=key in required,
@@ -498,6 +525,7 @@ def _parse_inputs(raw: Any) -> dict[str, InputSpec]:
             format=fmt.strip() if isinstance(fmt, str) and fmt.strip() else None,
             schema=dict(schema),
             kind=kind,
+            inline=inline,
         )
     return parsed
 

@@ -19,6 +19,11 @@ from bioa.data.column_mapping import parse_column_mapping_text
 from bioa.execution.discovery import find_mentioned_file
 from bioa.execution.r_packages import detect_r_package_request
 from bioa.skills.contract import SkillContract, SkillContractError, check_param_value
+from bioa.skills.inline_inputs import (
+    find_inline_capability_request,
+    parse_inline_input,
+    tokens_look_structured,
+)
 from bioa.skills.registry import SkillRegistry
 
 SKILL_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -52,6 +57,15 @@ _DOWNLOAD_REQUEST_RE = re.compile(
 _EXTRACT_INTENT_RE = re.compile(
     r"(?:拆分|解析|拆表|提取表达|split|extract|preprocess)", re.IGNORECASE
 )
+
+def extract_inline_gene_list(content: str | None) -> list[str] | None:
+    """Backward-compatible wrapper around the generic identifier-list parser."""
+    return parse_inline_input("gene_list", content, None)
+
+
+def looks_like_gene_symbols(tokens: list[str]) -> bool:
+    """Backward-compatible alias for structured identifier-token detection."""
+    return tokens_look_structured(tokens)
 
 
 def _has_download_request(text: str) -> bool:
@@ -228,6 +242,9 @@ def detect_skill(content: str | None, registry: SkillRegistry) -> str | None:
             ex_match is None or dl_match.start() < ex_match.start()
         ):
             return "tcga_download"
+    inline_matches = find_inline_capability_request(raw, registry)
+    if inline_matches:
+        return inline_matches[0][0]
     preferred = list(SKILL_KEYWORDS)
     ordered = [name for name in preferred if name in registry]
     ordered += [name for name in registry.names() if name not in ordered]
@@ -321,14 +338,20 @@ _INFO_ACTION_CUES = (
 )
 
 
-def is_informational_question(content: str | None) -> bool:
+def is_informational_question(
+    content: str | None, registry: SkillRegistry | None = None
+) -> bool:
     """True for pure questions about existing results/data.
 
     Distinguishes ``富集分析最显著的前5条通路是什么？`` (question) from
     ``帮我做一下富集分析`` (run request) even though both contain ``分析``.
+    Requests that match a contract-declared inline input capability are
+    analysis intents, not informational questions.
     """
     text = (content or "").strip().lower()
     if not text:
+        return False
+    if registry is not None and find_inline_capability_request(content, registry):
         return False
     if not any(cue in text for cue in _INFO_QUESTION_CUES):
         return False
@@ -348,6 +371,10 @@ def classify_intent(
 ) -> tuple[str, str | None]:
     text = content or ""
     requested = detect_skill(text, registry)
+    if requested is not None and requested in registry:
+        inline_matches = find_inline_capability_request(text, registry)
+        if any(match[0] == requested for match in inline_matches):
+            return "run_analysis", requested
     howto = any(cue in text.lower() for cue in ("怎么", "如何", "怎样", "how to"))
     if (
         requested in ("geo_download", "tcga_download")
@@ -355,7 +382,7 @@ def classify_intent(
         and _has_download_request(text)
     ):
         return "run_analysis", requested
-    if is_informational_question(text):
+    if is_informational_question(text, registry=registry):
         return "question", pending["skill"] if pending else None
     question = has_question_marker(text)
     run_verb = has_run_verb(text)
@@ -403,6 +430,10 @@ def _match_input_key(
         "group": ("group", "sample", "design", "meta", "pheno"),
         "counts": ("count", "expr", "matrix", "tpm", "fpkm", "cpm"),
         "de_result": ("de_result", "diff", "deg", "_de", "result"),
+        "gene_list": (
+            "gene_list", "genelist", "gene-list", "gene_names", "gene_symbols",
+            "genes", "symbols", "基因列表", "基因名单",
+        ),
         "gene_sets": ("pathway", "geneset", "gene_set", "hallmark", "go"),
         "series_matrix": ("series_matrix", "series", "gse", "geo"),
         "annotation": ("annotation", "subtype", "group", "sample", "meta", "pheno"),
@@ -416,6 +447,9 @@ def _match_input_key(
     for key in contract.inputs:
         if key.lower() in name:
             return key
+    stem = path.stem.lower()
+    if "gene_list" in contract.inputs and stem in ("gene", "genes", "genelist", "gene_list"):
+        return "gene_list"
     return None
 
 

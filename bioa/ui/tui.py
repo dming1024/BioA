@@ -1220,11 +1220,14 @@ class BioAApp(App):
         self._ensure_subagent_card(job)
         await self._refresh_chrome(refresh_data=False)
         output_hint = f" 输出目录：{job.output_root}。" if job.output_root else ""
+        if job.status == "queued":
+            queue_hint = f"当前排队第 {job.queue_position or 1} 位，将按并发上限自动开始。"
+        else:
+            queue_hint = "界面保持可交互，可继续输入；/jobs 查看进度，/status 查看状态，"
         self._show_system(
             Text(
                 f"已转入后台执行（子代理 Subagent）：{skill or job.label}"
-                f"（{job.job_id}）。{output_hint}"
-                "界面保持可交互，可继续输入；/jobs 查看进度，/status 查看状态，"
+                f"（{job.job_id}）。{output_hint}{queue_hint}"
                 "/jobs cancel <id> 可取消。",
                 style=f"bold {R.INFO}",
             )

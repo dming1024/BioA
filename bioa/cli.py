@@ -375,6 +375,91 @@ def _run_skill_install(
     return 0
 
 
+def _run_audit_skills(
+    settings: Settings, console: Console, *, json_output: bool = False
+) -> int:
+    from bioa.validation.skill_capabilities import (
+        audit_skill_capabilities,
+        capability_summary,
+    )
+
+    try:
+        registry = discover(
+            settings.skills_dir,
+            extra_dirs=[getattr(settings, "community_skills_dir", "")],
+        )
+    except SkillContractError as exc:
+        if json_output:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+        else:
+            console.print(Text(f"无法加载技能库：{exc}", style=R.ERROR))
+        return 2
+    issues = audit_skill_capabilities(registry)
+    summaries = capability_summary(registry)
+    errors = [issue for issue in issues if issue.severity == "error"]
+    warnings = [issue for issue in issues if issue.severity != "error"]
+    if json_output:
+        print(
+            json.dumps(
+                {
+                    "ok": not errors,
+                    "n_skills": len(registry),
+                    "n_errors": len(errors),
+                    "n_warnings": len(warnings),
+                    "issues": [issue.to_dict() for issue in issues],
+                    "capabilities": [item.to_dict() for item in summaries],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0 if not errors else 1
+    table = Table(show_header=True, box=None, padding=(0, 2))
+    table.add_column("技能", style=f"bold {R.ACCENT_SOFT}", no_wrap=True)
+    table.add_column("必需输入")
+    table.add_column("备选输入")
+    table.add_column("对话内粘贴输入")
+    for item in summaries:
+        alternatives = "；".join(" / ".join(group) for group in item.input_alternatives)
+        inline_txt = "；".join(
+            f"{entry['input']}({entry.get('kind')})" for entry in item.inline_inputs
+        )
+        table.add_row(
+            item.skill,
+            ", ".join(item.required_inputs) or "（无）",
+            alternatives or "（无）",
+            inline_txt or "（无）",
+        )
+    console.print(table)
+    console.print()
+    if errors:
+        console.print(Text("能力契约错误：", style=f"bold {R.ERROR}"))
+        for issue in errors:
+            console.print(
+                Text(
+                    f"  ✖ [{issue.skill}] {issue.code}: {issue.message}",
+                    style=R.ERROR,
+                )
+            )
+    if warnings:
+        console.print(Text("能力契约提示：", style=f"bold {R.WARNING}"))
+        for issue in warnings:
+            console.print(
+                Text(
+                    f"  ⚠ [{issue.skill}] {issue.code}: {issue.message}",
+                    style=R.WARNING,
+                )
+            )
+    if not issues:
+        console.print(
+            Text(
+                f"✔ {len(registry)} 个技能契约能力声明通过审计。",
+                style=R.SUCCESS,
+            )
+        )
+    return 0 if not errors else 1
+
+
 def _run_doctor(settings: Settings, console: Console) -> int:
     problems: list[str] = []
     warnings: list[str] = []
@@ -411,6 +496,37 @@ def _run_doctor(settings: Settings, console: Console) -> int:
         registry = None
         add("技能库", "fail", str(exc))
         problems.append(f"技能库不可用: {exc}")
+
+    if registry is not None:
+        try:
+            from bioa.validation.skill_capabilities import audit_skill_capabilities
+
+            cap_issues = audit_skill_capabilities(registry)
+            cap_errors = [i for i in cap_issues if i.severity == "error"]
+            cap_warnings = [i for i in cap_issues if i.severity != "error"]
+            if cap_errors:
+                add(
+                    "技能能力契约",
+                    "fail",
+                    f"{len(cap_errors)} 个错误，{len(cap_warnings)} 个提示",
+                )
+                for issue in cap_errors[:5]:
+                    problems.append(
+                        f"技能能力契约 [{issue.skill}] {issue.code}: {issue.message}"
+                    )
+            elif cap_warnings:
+                add(
+                    "技能能力契约",
+                    "warn",
+                    f"{len(cap_warnings)} 个提示（可用 BioA --audit-skills 查看）",
+                )
+                warnings.append(
+                    f"技能能力契约有 {len(cap_warnings)} 个提示；可运行 BioA --audit-skills"
+                )
+            else:
+                add("技能能力契约", "ok", f"{len(registry)} 个技能通过能力审计")
+        except Exception as exc:  # audit must never crash doctor
+            add("技能能力契约", "warn", f"审计未执行：{exc}")
 
     data_dir = Path(settings.data_dir)
     if data_dir.is_dir() and os.access(data_dir, os.W_OK):
@@ -903,6 +1019,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-llm", action="store_true", help="本次运行强制使用规则模式")
     parser.add_argument("--doctor", action="store_true", help="检查 Python / R / 技能 / LLM 环境")
     parser.add_argument(
+        "--audit-skills",
+        action="store_true",
+        help="审计技能契约的输入能力声明（备选输入 / 对话内粘贴输入 / profile）并输出能力矩阵",
+    )
+    parser.add_argument(
         "--init",
         action="store_true",
         help="首次初始化：检测环境、生成 R 镜像配置与 Conda 建议脚本",
@@ -995,6 +1116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.attach
             or args.list_projects
             or args.doctor
+            or args.audit_skills
             or args.classic
             or args.tui
             or args.no_llm
@@ -1049,6 +1171,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.doctor:
         return _run_doctor(settings, console)
+
+    if args.audit_skills:
+        return _run_audit_skills(settings, console, json_output=bool(args.json))
 
     if args.install_r:
         return _run_install_r(settings, console, dry_run=args.dry_run)

@@ -27,6 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from bioa import __version__
+from bioa.core.errors import diagnose_failure
 from bioa.db.enums import INFERENCE_TYPES
 from bioa.db.models import (
     AnalysisPlan,
@@ -69,6 +70,7 @@ class ExecutionOutcome:
     skill_result: Any = None
     lifecycle: list[dict[str, Any]] = field(default_factory=list)
     constraint_verdict: dict[str, Any] = field(default_factory=dict)
+    failure_guidance: dict[str, Any] = field(default_factory=dict)
     manifest_path: str | None = None
     artifact_ids: list[str] = field(default_factory=list)
     execution_id: str | None = None
@@ -1358,6 +1360,25 @@ def execute_and_record(
     db.add(prov_record)
     db.flush()
 
+    failure_guidance: dict[str, Any] = {}
+    if status not in ("SUCCESS", "PARTIAL_SUCCESS"):
+        raw_guidance = dict(getattr(skill_result, "failure_guidance", None) or {})
+        if not raw_guidance:
+            failure_errors = [
+                *(getattr(skill_result, "errors", None) or []),
+                *(qc_errors or []),
+            ]
+            raw_guidance = diagnose_failure(
+                errors=failure_errors or result.stderr or result.stdout,
+                stage=(
+                    "output_validation"
+                    if status == "INVALID_RESULT"
+                    else "execution"
+                ),
+            ).to_dict()
+        failure_guidance = raw_guidance
+        payload["failure_guidance"] = failure_guidance
+
     return ExecutionOutcome(
         run_id=run_id,
         result=result,
@@ -1376,6 +1397,7 @@ def execute_and_record(
         skill_result=skill_result,
         lifecycle=lifecycle,
         constraint_verdict=constraint_verdict,
+        failure_guidance=failure_guidance,
         manifest_path=str(manifest_path),
         artifact_ids=[a["artifact_id"] for a in artifact_briefs],
         execution_id=execution_id,

@@ -218,6 +218,10 @@ _PROFILE_FORMAT_NOTES: dict[str, str] = {
         "差异分析结果表：至少包含 gene、logFC、pvalue、padj 列"
         "（有 genesymbol、entrezid 列更好）。"
     ),
+    "gene_list": (
+        "单列基因列表：每行一个基因符号或 Ensembl ID（列名 gene/gene_id/symbol 均可），"
+        "仅需基因名称即可做 ORA 富集分析。"
+    ),
     "ranked_gene_list": (
         "排序基因列表：包含 gene_id（或 gene）与 rank_metric 两列；"
         "正分表示上调、负分表示下调。"
@@ -249,6 +253,7 @@ _PROFILE_EXAMPLES: dict[str, str] = {
         "ENSG00000141510,TP53,2.31,0.00012,0.0012"
     ),
     "ranked_gene_list": "gene_id,rank_metric\nTP53,3.2\nEGFR,-2.5",
+    "gene_list": "gene\nTP53\nBRCA1\nEGFR\nCDKN1A",
     "survival_data": "sample,time,event,group\nS1,365,1,treated\nS2,182,0,control",
     "gmt": "HALLMARK_P53_PATHWAY\thallmark\tCDKN1A\tMDM2\tBAX",
 }
@@ -260,6 +265,7 @@ _COLUMN_HINTS: dict[str, str] = {
     "status": "事件状态（1=事件，0=删失）",
     "event": "事件状态（1=事件，0=删失）",
     "gene": "基因 ID",
+    "gene_symbol": "基因符号（如 TP53）",
     "gene_id": "基因 ID",
     "genea": "基因 A（互作对第一列）",
     "geneb": "基因 B（互作对第二列）",
@@ -288,6 +294,7 @@ _EXAMPLE_FILENAMES: dict[str, str] = {
     "expression": "expression.csv",
     "traits": "traits.csv",
     "de_result": "DE_result.csv",
+    "gene_list": "gene_list.csv",
     "gene_sets": "gene_sets.gmt",
     "gene_annotation": "gene_annotation.csv",
     "drug_response": "drug_response.csv",
@@ -475,11 +482,17 @@ def format_skill_guide(
         for key, spec in required_inputs:
             lines.append(f"- {key}（必需）：{_clean(spec.description, 300)}")
             lines.extend(_format_requirements(contract, key, spec))
+            if isinstance(spec.inline, dict):
+                hint = spec.inline.get("hint") or "支持在对话中直接粘贴输入"
+                lines.append(f"  · 对话内直接输入：{_clean(hint, 240)}")
     if optional_inputs:
         lines.append("可选输入：")
         for key, spec in optional_inputs:
             lines.append(f"- {key}（可选）：{_clean(spec.description, 300)}")
             lines.extend(_format_requirements(contract, key, spec))
+            if isinstance(spec.inline, dict):
+                hint = spec.inline.get("hint") or "支持在对话中直接粘贴输入"
+                lines.append(f"  · 对话内直接输入：{_clean(hint, 240)}")
     lines.append("")
 
     lines.append("二、主要参数")

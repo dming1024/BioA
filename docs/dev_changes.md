@@ -704,3 +704,65 @@
   `test_terminal_capabilities_v021.py`、`tests/performance/benchmark_tui_transcript.py`；新增
   `docs/engineering/TUI_AUDIT_v0.2.1.md`、`docs/engineering/TUI_TEST_MATRIX_v0.2.1.md`；版本号
   升至 0.2.1。
+
+
+### 11.24 契约驱动输入能力与仅基因列表 ORA 富集（2026-12-29）
+
+- **仅基因列表 ORA**：`enrichment_analysis` 契约新增可选输入 `gene_list` 与 `preconditions.require_any_input: [de_result, gene_list]`，
+  明确仅基因列表时不得回退读取历史 DE 结果；`skills/enrichment_analysis/lib/analysis.R` 支持单列/无表头基因列表、
+  符号或 Ensembl ID，并在 summary 记录 `input_kind`、`background_source`、`n_input_genes`。
+- **通用 inline 输入能力**：新增 `bioa/skills/inline_inputs.py`，技能契约可通过 `inputs.<key>.inline` 声明
+  对话内粘贴输入（解析器、列、触发模式、回答/提示文案）；粘贴内容统一物化为
+  `data_dir/workspaces/<project>/inputs/<input>_<hash>.csv`，并在使用简化输入时屏蔽同组历史 artifact 自动继承。
+- **能力审计**：新增 `bioa/validation/skill_capabilities.py` 与 `BioA --audit-skills [--json]`，审计 profile、
+  inline kind、`require_any_input`、空输入可被误判 ready、缺少触发线索/澄清文案；第三方技能安装时阻断 error；
+  `docs/SKILL_SPECIFICATION.md` 补充字段规范。
+- **测试**：新增 `tests/test_gene_list_enrichment.py`、`tests/test_skill_capability_engineering.py`；
+  覆盖“我只有基因名称”→粘贴基因→不得继承旧 DE→确认执行，以及新技能仅靠契约声明即继承 inline/备选输入能力。
+
+### 11.25 系统工程风险修复：统一决策、失败恢复与测试门禁（2026-12-29）
+
+- **能力解析抽离**：新增 `bioa/agent/capability_resolution.py`（inline 载荷归属、输入偏好、备选输入自动继承屏蔽），
+  从对话主流程中抽成可单测纯函数。
+- **统一科学决策 Verdict**：新增 `bioa/validation/verdict.py`（`DecisionVerdict`：allow/warn/block、结构化 items、
+  `merge_verdicts`，兼容旧 `blockers`/`warnings`），接入 `SkillResult`/执行器与提案 `decision_verdict`。
+- **统一失败归因与可恢复动作**：`bioa/core/errors.py` 新增 `RecoveryAction` / `FailureGuidance` / `diagnose_failure()`，
+  将失败确定性映射为 `ask_workdir` / `adapt_input` / `install_environment` / `clarify_parameter` / `fix_output` /
+  `retry_preserve_partial` / `check_logs`，并携带是否可重试、是否保留中间产物、是否阻断下游；
+  已接入 `SkillResult`、`SkillExecutor`、`DeclarativeSkill.validate_outputs`、`ExecutionOutcome`、对话错误消息与工作流失败 payload。
+- **能力矩阵与输入边界测试**：新增 `tests/test_skill_capability_matrix.py`（按 `SkillContract` 动态参数化）、
+  `tests/test_capability_resolution_and_verdict.py`、`tests/test_failure_recovery.py`、`tests/test_input_boundary_properties.py`
+  （随机矩阵/转置适配保真/无表头基因列表/重复基因/缺失值/非数值/旧 `.xls`/不静默改尺度/源文件不变）。
+- **本地/CI 门禁**：新增 `scripts/ci_check.sh`（技能能力审计 → 契约/能力回归 → 全量 pytest）；
+  `docs/ARCHITECTURE.md` 记录 Verdict 与 `FailureGuidance`。
+
+### 11.26 功能验证发现与修复（2026-12-29）
+
+- **画图请求路由**：`bioa/execution/image_view.py` 的 `_RUN_ACTION_RE` 增加“画…图”动作模式
+  （排除“画好的/画的/画完的”），修复“画差异基因热图，展示前 12 个显著基因”被误判为终端看图。
+- **多技能误拆分**：移除 `visualize_de` 过于宽泛的触发词“展示”（保留“展示差异/展示结果/可视化/画图”等），
+  修复“展示前 12 个显著基因”被独立识别为 `visualize_de` 导致拆成 `multi_analysis`。
+- **PPI 边列表误阻断**：`input_qc` 的重复特征严格阻断仅作用于 feature-keyed 输入
+  （`matrix` 类 profile、`gene_list`、`ranked_gene_list`），通用多列表（如 PPI 边表）不再误报重复基因。
+- **展示样式重绘一致性**：`bioa/presentation/rerender.py` 同步更新 `metadata.json` / `metadata_<skill>.json`；
+  响应 artifacts 合并“重绘后图 + 未变化的统计表/summary”；“取消标注”显式清除历史高亮基因。
+- **陈旧测试修正**：`test_phase5_step1_qc` 的配对设计测试数据改为同一受试者跨组重复（`S1/S3 -> P1`、`S2/S4 -> P2`），
+  与现行 `parse_group_table` 配对判定一致。
+- **验证**：内置 benchmark 8/8（各项 100%）；30/30 自然语言端到端批量用例通过（基础 15/15、可视化/多轮 15/15）；
+  全量 pytest 基线 720 passed + 修正用例复测通过；覆盖重绘/输入 QC/路由的 pytest 子集 65 passed；
+  CLI 仅基因列表 ORA 真实 R 执行冒烟通过。
+
+### 11.27 系统工程加固：资源调度、统一状态恢复与系统不变量（2026-12-29）
+
+- **资源调度与并发控制**：`bioa/core/config.py` 新增 `max_concurrent_jobs`（默认 2）与 `min_free_memory_mb`（默认 0）；
+  `bioa/jobs.py` 改为有界 FIFO 后台任务队列：超出并发上限任务保持 `queued` 并给出 `queue_position`，排队任务可取消且不执行，
+  运行中取消保持协作取消；新增 `system_resources()` 本地资源探针（psutil 可选、Linux 回退 `/proc/meminfo`），
+  低于内存阈值时在启动前明确拒绝；TUI 后台任务提示同步展示排队状态。
+- **统一项目状态视图与断点续跑**：新增 `bioa/agent/project_state.py`：`ProjectStateView` 聚合持久化的输入、参数、
+  待确认方案、工作流断点、最近技能/结果与产物（复用现有 SQLite 持久化，不新建存储）；`resume_decision` 明确
+  pending proposal > workflow checkpoint 优先级；`is_resume_request` 识别“继续/继续跑 PCA/恢复刚才的分析”等，
+  且后缀指向其他技能时不劫持新任务；已接入 `project_chat` 的确认与工作流续跑路径。
+- **错误建议补充**：样本名不匹配（`sample_name_mismatch` / partial mismatch）映射为 `adapt_input` 恢复动作。
+- **测试**：新增 `tests/test_system_invariants.py`（并发上限、FIFO、排队取消、内存准入拒绝、空文件/损坏 CSV/非 UTF-8/
+  恶意文件名、恢复 guidance 结构）与 `tests/test_project_state_resume.py`（恢复识别/优先级、侧问保留 pending、
+  “继续跑数据质控探索”真实 R 恢复执行）；相关 agent/工作流/后台任务回归 78 passed。

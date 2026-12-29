@@ -17,6 +17,7 @@ from typing import Any
 from bioa.core.config import Settings
 from bioa.skills.contract import SkillContractError, find_contract_file, load_contract
 from bioa.skills.registry import discover
+from bioa.validation.skill_capabilities import audit_contract
 
 
 def _find_skill_dirs(repo: Path) -> list[Path]:
@@ -87,6 +88,17 @@ def install_skill_from_git(
                 )
             if contract.name in seen_names:
                 raise SkillContractError(f"仓库内存在重复技能名：{contract.name}")
+            cap_errors = [
+                issue for issue in audit_contract(contract)
+                if issue.severity == "error"
+            ]
+            if cap_errors:
+                detail = "; ".join(
+                    f"{issue.code}: {issue.message}" for issue in cap_errors[:5]
+                )
+                raise SkillContractError(
+                    f"技能 {contract.name!r} 能力契约审计失败：{detail}"
+                )
             seen_names.add(contract.name)
             contracts.append((d, contract))
 

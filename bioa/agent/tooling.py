@@ -59,12 +59,21 @@ def skill_tool_schema(contract: SkillContract) -> dict[str, Any]:
     properties: dict[str, Any] = {}
     for key, spec in contract.inputs.items():
         desc = spec.description or f"Input file for {key}."
+        inline_note = ""
+        if isinstance(spec.inline, dict):
+            kind = str(spec.inline.get("kind") or "").strip()
+            keywords = ", ".join(str(k) for k in (spec.inline.get("keywords") or [])[:6])
+            inline_note = (
+                f" Supports inline pasted input in conversation (kind={kind or 'inline'}"
+                + (f"; e.g. {keywords}" if keywords else "")
+                + ")."
+            )
         properties[key] = {
             "type": "string",
             "description": (
-                f"{desc} Provide an absolute path, a filename/relative path from "
-                "the discovered project files, or 'latest:<artifact_name>' for an "
-                "upstream artifact."
+                f"{desc}{inline_note} Provide an absolute path, a filename/relative "
+                "path from the discovered project files, or 'latest:<artifact_name>' "
+                "for an upstream artifact."
             ),
         }
     for key, spec in contract.params.items():
@@ -232,6 +241,12 @@ TOOL_SYSTEM_PROMPT = (
     "input from its name, column headers and the user's message semantically; do "
     "not depend on a fixed filename keyword list. Fill the input when the mapping "
     "is clear.\n"
+    "- Inputs that declare inline/pasted support in their skill contract can be "
+    "supplied directly from conversation text (the runtime materializes them); "
+    "prefer that simpler alternative over an upstream artifact and never silently "
+    "reuse an older artifact when the user says they only have the simpler input. "
+    "For example, gene-list-only ORA uses enrichment_analysis input gene_list, not "
+    "a previous de_result.\n"
     "- If the user explicitly names a file (e.g. counts_with_missing.tsv), use "
     "exactly that file for the matching input; never substitute another file in "
     "the same project directory.\n"

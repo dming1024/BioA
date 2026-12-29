@@ -115,6 +115,17 @@ from bioa.agent.style import (
     parse_style_text,
 )
 from bioa.core.config import Settings
+from bioa.core.errors import diagnose_failure
+from bioa.agent.project_state import is_resume_request
+from bioa.agent.capability_resolution import (
+    INPUT_PREFERENCE_CONTEXT_KEY,
+    alternatives_to_clear,
+    present_alternatives,
+    preference_update,
+    resolve_inline_payload,
+    should_skip_auto_inheritance,
+)
+from bioa.skills.inline_inputs import materialize_inline_input
 from bioa.core.workflow import (
     WorkflowEngine,
     WorkflowPlan,
@@ -946,6 +957,29 @@ class ProjectChatResult:
 def _join_notes(*notes: str | None) -> str | None:
     items = [note for note in notes if note]
     return "; ".join(items) if items else None
+
+
+
+def _project_inline_inputs_dir(project: Project, settings: Settings) -> Path:
+    return (Path(settings.data_dir) / "workspaces" / project.id / "inputs").resolve()
+
+
+def _project_roots(
+    project: Project,
+    settings: Settings,
+    extra_roots: list[str] | None = None,
+) -> list[str]:
+    """Allowed roots for a project, including BioA's own inline-input store."""
+    extras = list(settings.allowed_root_list())
+    for raw in extra_roots or []:
+        if raw and raw not in extras:
+            extras.append(raw)
+    inline_dir = str(_project_inline_inputs_dir(project, settings))
+    if inline_dir not in extras:
+        extras.append(inline_dir)
+    return combined_roots(project.data_root, extras)
+
+
 
 
 def _param_ok(spec: ParamSpec, value: Any) -> bool:
@@ -2934,6 +2968,17 @@ def _proposal_from_context(
             ).render_card()
         except Exception:
             pass
+        try:
+            from bioa.validation.verdict import build_verdict
+
+            proposal["decision_verdict"] = build_verdict(
+                warnings=proposal.get("warnings") or [],
+                declared_constraints=contract.scientific_constraints,
+                preconditions=contract.preconditions,
+                stage="proposal",
+            ).to_dict()
+        except Exception:
+            pass
     return readiness, proposal, blocked_question
 
 
@@ -3403,9 +3448,20 @@ def _inherit_project_context(
 ) -> None:
     required = set(required_keys(contract))
     ctx_map = get_context_map(db, task.id)
+    pref_row = ctx_map.get(INPUT_PREFERENCE_CONTEXT_KEY)
+    pref_value = (pref_row.value_json or {}).get("value") if pref_row is not None else None
+    present = present_alternatives(contract, ctx_map)
 
     # inputs
     for key, spec in contract.inputs.items():
+        if should_skip_auto_inheritance(
+            key=key,
+            contract=contract,
+            ctx_map=ctx_map,
+            pref_value=pref_value,
+            present=present,
+        ):
+            continue
         existing = ctx_map.get(key)
         had_inferred = existing is not None and existing.status == "agent_inferred"
         if existing is not None and not had_inferred:
@@ -3441,6 +3497,7 @@ def _inherit_project_context(
                 inherited = True
                 notes.append(f"inherited input {key} from project context")
         if inherited:
+            present.add(key)
             continue
         if had_inferred:
             # Keep LLM-inferred inputs for explicit confirmation unless a
@@ -3460,6 +3517,7 @@ def _inherit_project_context(
                 is_required=key in required,
             )
             notes.append(f"using latest artifact {key} from previous task")
+            present.add(key)
             continue
         # c) directory/path inputs can bind directly to the confirmed data root
         # when it is a folder of per-sample expression files.
@@ -3498,6 +3556,7 @@ def _inherit_project_context(
                         f"auto-discovered input {key}: project data_root "
                         f"({root_candidate.name})"
                     )
+                    present.add(key)
                     continue
         # d) deterministic discovery from the project data directory
         if files:
@@ -3537,6 +3596,7 @@ def _inherit_project_context(
                     f"auto-discovered input {key}: "
                     f"{(found['rel_path'] if found else matched[key])}"
                 )
+                present.add(key)
                 continue
 
     # params from project memory (only valid against this contract)
@@ -4197,7 +4257,7 @@ def _prepare_skill_handoffs(
         str((outcome.workspace / artifact.path).resolve())
         for artifact in outcome.result.artifacts
     }
-    roots = combined_roots(project.data_root, settings.allowed_root_list())
+    roots = _project_roots(project, settings)
     summary = outcome.summary or {}
 
     def _artifact_present(name: str) -> bool:
@@ -4465,7 +4525,7 @@ def _prepare_skill_handoffs(
                 "会按你的指定执行并提示风险），会在提案参数中列出，确认前请留意。"
             )
         try:
-            roots = combined_roots(project.data_root, settings.allowed_root_list())
+            roots = _project_roots(project, settings)
             trusted, _ = _trusted_artifact_map(db, project.id)
             ctx_map = get_context_map(db, target_task.id)
             readiness = compute_readiness(
@@ -4795,7 +4855,7 @@ def _execute_task(
         f"准备执行分析：{contract.name}",
         detail="读取已批准的参数与输入",
     )
-    roots = combined_roots(project.data_root, settings.allowed_root_list())
+    roots = _project_roots(project, settings)
     trusted, artifact_by_path = _trusted_artifact_map(db, project.id)
     extra_notes: list[str] = []
     if approved_snapshot is not None:
@@ -5084,14 +5144,20 @@ def _execute_task(
         )
     except (SkillContractError, ExecutionError) as exc:
         task.state = "failed"
+        guidance = diagnose_failure(exc, stage="execution").to_dict()
         assistant = add_project_message(
             db,
             project_id=project.id,
             task_id=task.id,
             role="agent",
             message_type="error",
-            content=f"执行失败：{exc}",
-            payload={"task_id": task.id, "skill": contract.name},
+            content=f"执行失败：{exc}\n\n建议：{guidance['suggestion']}",
+            payload={
+                "task_id": task.id,
+                "skill": contract.name,
+                "error": "execution_failed",
+                "failure_guidance": guidance,
+            },
         )
         db.commit()
         return ProjectChatResult(
@@ -5226,6 +5292,22 @@ def _execute_task(
             getattr(outcome.analysis_result, "status", None)
             or getattr(outcome, "skill_status", "INVALID_RESULT")
         )
+        guidance = dict(getattr(outcome, "failure_guidance", None) or {})
+        if not guidance:
+            guidance = diagnose_failure(
+                errors=[
+                    *(getattr(getattr(outcome, "skill_result", None), "errors", None) or []),
+                    *(getattr(outcome, "qc_errors", None) or []),
+                ],
+                stage=(
+                    "output_validation"
+                    if analysis_status == "INVALID_RESULT"
+                    else "execution"
+                ),
+            ).to_dict()
+        guidance_line = (
+            f"\n\n建议：{guidance['suggestion']}" if guidance.get("suggestion") else ""
+        )
         assistant = add_project_message(
             db,
             project_id=project.id,
@@ -5234,7 +5316,7 @@ def _execute_task(
             message_type="error",
             content=(
                 f"执行结果状态为 {analysis_status}（任务未标记为完成，且不会触发 handoff）。"
-                "请检查输入/参数或输出校验后重试。"
+                "请检查输入/参数或输出校验后重试。" + guidance_line
             ),
             payload={
                 "task_id": task.id,
@@ -5242,6 +5324,7 @@ def _execute_task(
                 "error": "skill_result_invalid",
                 "skill_status": getattr(outcome, "skill_status", None),
                 "analysis_status": analysis_status,
+                "failure_guidance": guidance,
             },
         )
         db.commit()
@@ -7818,23 +7901,44 @@ def _execute_workflow_plan(
             else:
                 outcome, install_reports = _run(), []
         except (SkillContractError, ExecutionError) as exc:
-            return {"status": "failed", "error": str(exc)}
+            return {
+                "status": "failed",
+                "error": str(exc),
+                "failure_guidance": diagnose_failure(exc, stage="execution").to_dict(),
+            }
         except Exception as exc:  # contain step failure; downstream stops
             logger.exception("workflow step %s failed", step.step_id)
-            return {"status": "failed", "error": str(exc)}
+            return {
+                "status": "failed",
+                "error": str(exc),
+                "failure_guidance": diagnose_failure(exc, stage="execution").to_dict(),
+            }
 
         if not outcome.result.ok:
             detail = (outcome.result.stderr or outcome.result.stdout or "").strip()[-600:]
+            guidance = dict(getattr(outcome, "failure_guidance", None) or {})
+            if not guidance:
+                guidance = diagnose_failure(
+                    errors=detail or "skill execution failed", stage="execution"
+                ).to_dict()
             return {
                 "status": "failed",
                 "error": detail or f"step {step.skill} failed (exit_code={outcome.result.exit_code})",
                 "summary": outcome.summary or {},
+                "failure_guidance": guidance,
             }
         if getattr(outcome, "skill_status", "SUCCESS") not in ("SUCCESS", "PARTIAL_SUCCESS"):
+            guidance = dict(getattr(outcome, "failure_guidance", None) or {})
+            if not guidance:
+                guidance = diagnose_failure(
+                    errors=f"result status={getattr(outcome, 'skill_status', None)}",
+                    stage="output_validation",
+                ).to_dict()
             return {
                 "status": "failed",
                 "error": f"step {step.skill} result status={getattr(outcome, 'skill_status', None)}",
                 "summary": outcome.summary or {},
+                "failure_guidance": guidance,
             }
         _wf_qc_failed = bool(
             getattr(outcome, "qc_errors", None)
@@ -7851,6 +7955,9 @@ def _execute_workflow_plan(
                 "status": "failed",
                 "error": "scientific QC failed: " + "; ".join(issues),
                 "summary": outcome.summary or {},
+                "failure_guidance": diagnose_failure(
+                    errors=issues, stage="scientific_qc"
+                ).to_dict(),
             }
         artifacts_payload = _run_artifacts_payload(outcome)
         for _art_item in artifacts_payload:
@@ -9168,7 +9275,7 @@ def _maybe_advance_multi_plan(
         return result
 
     next_skill = plan["order"][next_idx]
-    roots = combined_roots(project.data_root, settings.allowed_root_list())
+    roots = _project_roots(project, settings)
     files = discover_project_files(db, project, roots)
     artifacts = artifact_catalog(db, project.id)
     files = _augment_files_with_artifacts(files, artifacts)
@@ -9375,7 +9482,7 @@ def _handle_project_chat_impl(
             candidate = Path(raw).expanduser()
             if candidate.is_file():
                 extra_roots.append(str(candidate.resolve()))
-    roots = combined_roots(project.data_root, extra_roots)
+    roots = _project_roots(project, settings, extra_roots)
     # Migrate legacy installation-workspace outputs into the project folder
     # before loading artifacts/memory so every downstream view sees new paths.
     legacy_outputs = Path(settings.data_dir) / "workspaces" / project.id / "outputs"
@@ -9737,7 +9844,7 @@ def _handle_project_chat_impl(
             resolved = _activate_data_root(
                 db, project, data_root_candidate.resolved, source="user_text"
             )
-            roots = combined_roots(project.data_root, settings.allowed_root_list())
+            roots = _project_roots(project, settings)
             files = discover_project_files(db, project, roots)
             files = _augment_files_with_artifacts(files, artifacts)
             memory = memory_snapshot(db, project.id)
@@ -9976,7 +10083,17 @@ def _handle_project_chat_impl(
         None if llm is None or isinstance(llm, DisabledProvider) else llm
     )
     if action == "message" and content and not attachments and explicit_skill is None:
-        if _is_workflow_resume_request(content):
+        last_workflow_status = get_project_value(db, project.id, "last_workflow_status")
+        if _is_workflow_resume_request(content) or (
+            pending is None
+            and is_resume_request(
+                content,
+                registry=registry,
+                workflow_status=last_workflow_status
+                if isinstance(last_workflow_status, str)
+                else None,
+            )
+        ):
             return _handle_workflow_resume(
                 db,
                 project=project,
@@ -10114,7 +10231,13 @@ def _handle_project_chat_impl(
     wants_confirm = action == "confirm" or (
         action == "message"
         and not attachments
-        and is_affirmative(content)
+        and (
+            is_affirmative(content)
+            or (
+                pending is not None
+                and is_resume_request(content, pending=pending, registry=registry)
+            )
+        )
     )
 
     if wants_confirm:
@@ -10692,6 +10815,60 @@ def _handle_project_chat_impl(
                 )
                 extraction = rule_extraction
 
+    # --- declarative inline input (pasted values in conversation) --------
+    inline_payload = None
+    if action == "message" and content and not attachments:
+        inline_payload = resolve_inline_payload(
+            content,
+            registry,
+            priority_skills=[
+                extraction.skill,
+                pending.get("skill") if isinstance(pending, dict) else None,
+                memory.get("last_skill"),
+            ],
+        )
+    if inline_payload is not None:
+        skill_name = inline_payload.skill
+        input_key = inline_payload.input_key
+        values = inline_payload.values
+        if extraction.skill is None:
+            extraction.skill = skill_name
+            extraction.note = _join_notes(
+                extraction.note,
+                f"detected inline {input_key} ({len(values)} values) for {skill_name}",
+            )
+        if extraction.skill == skill_name:
+            if extraction.intent in ("question", "unclear", ""):
+                extraction.intent = (
+                    "modify_analysis"
+                    if pending is not None and pending.get("skill") == skill_name
+                    else "run_analysis"
+                )
+            inline_path = materialize_inline_input(
+                data_dir=settings.data_dir,
+                project_id=project.id,
+                input_key=input_key,
+                spec=inline_payload.spec,
+                inline=inline_payload.inline,
+                values=values,
+            )
+            extraction.inputs = [
+                patch for patch in extraction.inputs if patch.key != input_key
+            ]
+            extraction.inputs.append(
+                FieldPatch(
+                    input_key,
+                    str(inline_path),
+                    "user_confirmed",
+                    "rule",
+                    f"inline {input_key} parsed from message ({len(values)} values)",
+                )
+            )
+            extraction.note = _join_notes(
+                extraction.note,
+                f"materialized inline {input_key} ({len(values)} values)",
+            )
+
     if mapping_followup_skill and extraction.skill:
         extraction.note = _join_notes(
             extraction.note,
@@ -11089,6 +11266,33 @@ def _handle_project_chat_impl(
                 degraded=extraction.degraded,
                 note=_join_notes(*notes, "presentation-only update failed"),
             )
+    explicit_keys = {patch.key for patch in extraction.inputs}
+    pref_update = preference_update(
+        contract,
+        explicit_input_keys=explicit_keys,
+        content=content,
+    )
+    if pref_update is not None:
+        preferred_key, pref_value = pref_update
+        upsert_field(
+            db,
+            task_id=task.id,
+            key=INPUT_PREFERENCE_CONTEXT_KEY,
+            value=pref_value,
+            status="user_confirmed",
+            source="user_text",
+            evidence=(
+                f"user supplies/requests inline input {preferred_key} "
+                f"for {contract.name}"
+            ),
+            is_required=False,
+        )
+        for other_key in alternatives_to_clear(
+            contract,
+            preferred_key=preferred_key,
+            explicit_input_keys=explicit_keys,
+        ):
+            delete_field(db, task_id=task.id, key=other_key)
     _apply_extraction(
         db,
         project=project,

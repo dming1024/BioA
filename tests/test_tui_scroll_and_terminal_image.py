@@ -53,6 +53,10 @@ def test_requests_terminal_image_view_detection():
     assert not requests_terminal_image_view("比较 treated 和 control 做差异分析并画图")
     assert not requests_terminal_image_view("重新画图")
     assert not requests_terminal_image_view("查看 counts.csv")
+    # A request to draw a figure must route to analysis, not display_image.
+    assert not requests_terminal_image_view("画差异基因热图，展示前 12 个显著基因")
+    assert not requests_terminal_image_view("帮我画一张火山图并展示显著基因")
+    assert requests_terminal_image_view("看看我画好的热图")
 
 
 def test_render_image_text_has_fixed_cell_box():

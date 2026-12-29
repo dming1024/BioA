@@ -49,7 +49,7 @@ BioA 的科学计算代码只能来自认证技能；以下性质是跨技能、
 bioa/ui/*, bioa/cli.py, (未来 Web)
   │ 仅调用 services 层；不含科学分析逻辑
   ▼ Layer 2 LLM Orchestration
-bioa/agent/{llm,planner,rules,extract,style,interpret,interview,retrieval,memory,project_chat}.py
+bioa/agent/{llm,planner,rules,extract,style,interpret,interview,retrieval,memory,project_chat,capability_resolution}.py
 bioa/core/{schemas,clarification,context,plan_card,orchestrator,state,workflow}.py   ← 新增
   │ LLM 仅选择已注册技能；输出经 Pydantic 校验；自然语言不直接进执行引擎
   ▼ Layer 3 Data Adapter
@@ -91,6 +91,9 @@ bioa/agent/style.py, bioa/execution/plot_style.R（既有 R 绘图样式，保�
 | `SkillContract` | `bioa/skills/contract.py` | `skill.md` 契约；新增 `preconditions`、`scientific_constraints`、`tier/species` |
 | `SkillResult` / `BaseSkill` / `SkillExecutor` | `bioa/skills/{base,executor}.py` | 统一结果与生命周期状态机 |
 | `QCReport` | `bioa/validation/models.py` | BLOCKER/WARNING/INFO 分级 QC |
+| `DecisionVerdict` | `bioa/validation/verdict.py` | 统一科学决策结构（allow/warn/block + 结构化 items + 兼容 blockers/warnings），供 proposal 与执行门禁共用 |
+| `FailureGuidance` / `diagnose_failure` | `bioa/core/errors.py` | 失败归因→固定恢复动作（ask_workdir/adapt_input/install_environment/clarify_parameter/fix_output/retry_preserve_partial/check_logs），失败结果统一携带 `failure_guidance` 且阻断下游 |
+| `InlinePayloadMatch` / 能力解析 | `bioa/agent/capability_resolution.py` | 契约驱动的 inline 输入匹配、输入偏好、备选输入继承隔离（纯函数、可单测） |
 | `AnalysisResult` / `ArtifactRecord` | `bioa/results/models.py` | 统一结果 ID、产物类型体系与溯源 |
 | `ArtifactStore` | `bioa/results/artifact_store.py` | 索引、按 ID 读取、lineage、校验 |
 | `StyleSpec` / `Renderer` / `RendererRegistry` | `bioa/presentation/` | 样式与渲染器注册表 |
@@ -105,6 +108,7 @@ bioa/agent/style.py, bioa/execution/plot_style.R（既有 R 绘图样式，保�
 project_chat.handle_project_chat
   → (Phase 6) TaskIntent 规则/LLM 校验、ClarificationManager 追问
   → _proposal_from_context：readiness → 数据子集预处理（preprocessing/selection）→ preflight/adapters → 环境/包预检 → proposal
+      + proposal["decision_verdict"]（统一决策：allow/warn/block + 结构化原因）
       + proposal["plan_card"]（Plan Card 文本，随提案展示）
   → execute_and_record（bioa/execution/service.py）
       → run_skill（固定 R 脚本）
@@ -125,6 +129,12 @@ project_chat.handle_project_chat
 `bioa/core/errors.py`：`ErrorCode`（11 类）、`BioAError`（code / user_message /
 technical_details / recovery_suggestion / retry_policy）、`classify_error()`。
 禁止无条件重试：仅超时、LLM 网络、存储类错误标记为可重试并给出有限次数。
+
+`diagnose_failure()` 将所有执行失败映射为确定性的 `FailureGuidance`：
+路径越界 → 询问工作目录；格式/列不匹配 → 输入适配；缺 R 包/环境 → 安装环境；
+参数冲突 → 参数澄清；输出缺失/损坏 → 标记 `INVALID_RESULT` 并阻断下游；
+超时/取消 → 保留中间产物并允许有限重试。`SkillResult`、`ExecutionOutcome`、
+对话错误消息与工作流失败 payload 均携带同一 `failure_guidance` 结构。
 
 ## 5. 测试五层体系
 

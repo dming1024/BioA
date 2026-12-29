@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from bioa.agent.progress import emit_progress
+from bioa.core.errors import diagnose_failure
 from bioa.skills.base import (
     BaseSkill,
     DeclarativeSkill,
@@ -28,6 +29,7 @@ from bioa.skills.base import (
     validate_contract,
 )
 from bioa.skills.contract import SkillContract, SkillContractError
+from bioa.validation.verdict import build_verdict
 
 
 def _now() -> str:
@@ -49,55 +51,54 @@ class SkillExecutor:
         transition(LifecycleStage.DISCOVERED)
         transition(LifecycleStage.REGISTERED)
 
-        errors = validate_contract(contract)
-        if errors:
-            transition(LifecycleStage.FAILED)
+        def _early_failure(
+            block_errors: list[str], *, stage: str, params: dict | None = None
+        ) -> SkillResult:
+            verdict = build_verdict(
+                blockers=block_errors,
+                declared_constraints=contract.scientific_constraints,
+                preconditions=contract.preconditions,
+                stage=stage,
+            ).to_dict()
+            guidance = diagnose_failure(
+                errors=block_errors, stage=stage
+            ).to_dict()
             return SkillResult(
                 status=SkillStatus.FAILED,
                 skill_name=contract.name,
                 skill_version=contract.version,
-                errors=errors,
+                errors=list(block_errors),
+                params=dict(params or {}),
+                constraint_verdict=verdict,
+                failure_guidance=guidance,
                 provenance={
                     "skill": contract.name,
                     "skill_version": contract.version,
                     "contract_sha256": contract_hash(contract),
+                    "constraint_verdict": verdict,
+                    "scientific_constraints": list(contract.scientific_constraints),
+                    "failure_guidance": guidance,
                     "lifecycle": transitions,
                 },
             )
+
+        errors = validate_contract(contract)
+        if errors:
+            transition(LifecycleStage.FAILED)
+            return _early_failure(errors, stage="contract_validation")
         transition(LifecycleStage.CONTRACT_VALIDATED)
 
         skill: BaseSkill = self._skill_factory(contract)
         input_errors = skill.validate_inputs(context)
         if input_errors:
             transition(LifecycleStage.FAILED)
-            return SkillResult(
-                status=SkillStatus.FAILED,
-                skill_name=contract.name,
-                skill_version=contract.version,
-                errors=list(input_errors),
-                provenance={
-                    "skill": contract.name,
-                    "skill_version": contract.version,
-                    "contract_sha256": contract_hash(contract),
-                    "lifecycle": transitions,
-                },
-            )
+            return _early_failure(input_errors, stage="input_validation")
         try:
             resolved_params = skill.validate_parameters(context.params)
         except SkillContractError as exc:
             transition(LifecycleStage.FAILED)
-            return SkillResult(
-                status=SkillStatus.FAILED,
-                skill_name=contract.name,
-                skill_version=contract.version,
-                errors=[str(exc)],
-                params=dict(context.params),
-                provenance={
-                    "skill": contract.name,
-                    "skill_version": contract.version,
-                    "contract_sha256": contract_hash(contract),
-                    "lifecycle": transitions,
-                },
+            return _early_failure(
+                [str(exc)], stage="parameter_validation", params=context.params
             )
         context.params = dict(resolved_params)
         # Deterministic pre-flight gate: preconditions, scientific constraints,
@@ -111,14 +112,18 @@ class SkillExecutor:
         pre_blockers, pre_warnings = preflight_blockers(
             contract, params=resolved_params, inputs=context.inputs
         )
-        verdict = {
-            "blockers": list(pre_blockers),
-            "warnings": list(pre_warnings),
-            "declared_constraints": list(contract.scientific_constraints),
-            "preconditions": dict(contract.preconditions),
-        }
+        verdict = build_verdict(
+            blockers=pre_blockers,
+            warnings=pre_warnings,
+            declared_constraints=contract.scientific_constraints,
+            preconditions=contract.preconditions,
+            stage="preflight",
+        ).to_dict()
         if pre_blockers:
             transition(LifecycleStage.FAILED)
+            guidance = diagnose_failure(
+                errors=pre_blockers, stage="preflight"
+            ).to_dict()
             result = SkillResult(
                 status=SkillStatus.FAILED,
                 skill_name=contract.name,
@@ -127,6 +132,7 @@ class SkillExecutor:
                 warnings=list(pre_warnings),
                 params=dict(resolved_params),
                 constraint_verdict=verdict,
+                failure_guidance=guidance,
                 provenance={
                     "skill": contract.name,
                     "skill_version": contract.version,
@@ -134,6 +140,7 @@ class SkillExecutor:
                     "params": dict(resolved_params),
                     "constraint_verdict": verdict,
                     "scientific_constraints": list(contract.scientific_constraints),
+                    "failure_guidance": guidance,
                     "lifecycle": transitions,
                 },
             )
@@ -184,8 +191,26 @@ class SkillExecutor:
                 result.constraint_verdict = {
                     **result.constraint_verdict,
                     "warnings": merged,
+                    "decision": (
+                        "block"
+                        if result.constraint_verdict.get("blockers")
+                        else ("warn" if merged else "allow")
+                    ),
                 }
                 result.provenance["constraint_verdict"] = result.constraint_verdict
+        if result.status in (SkillStatus.FAILED, SkillStatus.INVALID_RESULT):
+            if not result.failure_guidance:
+                stage = (
+                    "output_validation"
+                    if result.status == SkillStatus.INVALID_RESULT
+                    else "execution"
+                )
+                guidance = diagnose_failure(
+                    errors=result.errors or result.stderr or result.stdout,
+                    stage=stage,
+                ).to_dict()
+                result.failure_guidance = guidance
+                result.provenance["failure_guidance"] = guidance
         return result
 
     def run(

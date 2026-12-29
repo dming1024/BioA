@@ -143,8 +143,8 @@ def test_metadata_extra_columns_preserved_and_dataset_spec_design_fields(tmp_pat
         w.writerow(["sample_id", "condition", "batch", "patient_id"])
         w.writerow(["S1", "control", "B1", "P1"])
         w.writerow(["S2", "control", "B2", "P2"])
-        w.writerow(["S3", "treated", "B1", "P3"])
-        w.writerow(["S4", "treated", "B2", "P4"])
+        w.writerow(["S3", "treated", "B1", "P1"])
+        w.writerow(["S4", "treated", "B2", "P2"])
     out = prepare_input_adaptation(
         contract, {"counts": counts, "group": group}, tmp_path / "normalized",
         params={"contrast": "treated_vs_control"},

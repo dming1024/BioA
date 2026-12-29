@@ -14,14 +14,16 @@ finished history.
 from __future__ import annotations
 
 import inspect
+import os
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Callable
 
-ACTIVE_STATUSES = frozenset({"running", "cancelling"})
+ACTIVE_STATUSES = frozenset({"queued", "running", "cancelling"})
 FINISHED_STATUSES = frozenset({"completed", "failed", "cancelled"})
 _MAX_FINISHED_JOBS = 50
 
@@ -34,7 +36,8 @@ class JobInfo:
     skill: str | None = None
     action: str = "confirm"
     label: str = "后台分析"
-    status: str = "running"
+    status: str = "queued"
+    queue_position: int | None = None
     current_stage: str | None = None
     current_message: str | None = None
     detail: str | None = None
@@ -70,10 +73,47 @@ class _JobRecord:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     callbacks: list[Callable[[JobInfo], None]] = field(default_factory=list)
     done_callbacks: list[Callable[[JobInfo], None]] = field(default_factory=list)
+    max_concurrent: int = 2
+    work: Callable[[], None] | None = None
 
 
 _LOCK = threading.RLock()
 _JOBS: dict[str, _JobRecord] = {}
+_QUEUE: deque[str] = deque()
+_RUNNING: set[str] = set()
+
+
+def system_resources() -> dict[str, Any]:
+    """Best-effort local resource snapshot (never raises).
+
+    Uses ``psutil`` when installed and falls back to ``/proc/meminfo`` on
+    Linux; returns ``available_memory_mb=None`` when unknown.
+    """
+    cpu = os.cpu_count() or 1
+    available_mb: float | None = None
+    try:
+        import psutil  # type: ignore
+
+        available_mb = float(psutil.virtual_memory().available) / (1024 * 1024)
+    except Exception:
+        available_mb = None
+    if available_mb is None:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            available_mb = float(parts[1]) / 1024.0
+                        break
+        except OSError:
+            available_mb = None
+    return {
+        "cpu_count": cpu,
+        "available_memory_mb": round(available_mb, 1)
+        if available_mb is not None
+        else None,
+    }
 
 
 def _now_iso() -> str:
@@ -144,6 +184,44 @@ def _prune_locked() -> None:
         _JOBS.pop(rec.info.job_id, None)
 
 
+def _refresh_queue_positions_locked() -> None:
+    for pos, job_id in enumerate(_QUEUE, start=1):
+        rec = _JOBS.get(job_id)
+        if rec is not None and rec.info.status == "queued":
+            rec.info.queue_position = pos
+        elif rec is not None:
+            rec.info.queue_position = None
+
+
+def _dispatch_locked() -> None:
+    """Start queued jobs in FIFO order up to the configured concurrency cap."""
+    while _QUEUE:
+        job_id = _QUEUE[0]
+        record = _JOBS.get(job_id)
+        if record is None or record.info.finished:
+            _QUEUE.popleft()
+            continue
+        limit = max(1, int(record.max_concurrent or 1))
+        if len(_RUNNING) >= limit:
+            break
+        _QUEUE.popleft()
+        record.info.status = "running"
+        record.info.queue_position = None
+        _RUNNING.add(job_id)
+        _refresh_queue_positions_locked()
+        worker = record.work
+        if worker is None:
+            _RUNNING.discard(job_id)
+            continue
+        thread = threading.Thread(
+            target=worker,
+            name=f"bioa-{job_id}",
+            daemon=True,
+        )
+        thread.start()
+    _refresh_queue_positions_locked()
+
+
 def start_background_turn(
     project_id: str,
     *,
@@ -201,7 +279,7 @@ def start_background_turn(
         skill=resolved_skill,
         action=action,
         label=label or "后台执行分析",
-        status="running",
+        status="queued",
         started_at=started_at,
         started_monotonic=started,
         output_root=resolved_output,
@@ -211,9 +289,6 @@ def start_background_turn(
         record.callbacks.append(on_update)
     if on_done is not None:
         record.done_callbacks.append(on_done)
-    with _LOCK:
-        _prune_locked()
-        _JOBS[job_id] = record
 
     def _on_progress(event: dict[str, Any]) -> None:
         if event.get("type") in ("stream_start", "stream_delta", "stream_end", "usage"):
@@ -300,17 +375,33 @@ def start_background_turn(
             info.status = status
             info.ended_at = _now_iso()
             info.duration_s = max(0.0, time.monotonic() - started)
+            _RUNNING.discard(job_id)
+            _dispatch_locked()
         record.done.set()
         _notify(record, done=True)
         # Waiters may inspect final state through get_job/wait_for_job.
 
-    thread = threading.Thread(
-        target=_worker,
-        name=f"bioa-{job_id}",
-        daemon=True,
-    )
-    thread.start()
-    return _snapshot(info)
+    max_concurrent = max(1, int(getattr(cfg, "max_concurrent_jobs", 2) or 2))
+    min_free_mb = int(getattr(cfg, "min_free_memory_mb", 0) or 0)
+    if min_free_mb > 0:
+        resources = system_resources()
+        available_mb = resources.get("available_memory_mb")
+        if available_mb is not None and float(available_mb) < min_free_mb:
+            raise RuntimeError(
+                f"可用内存不足（{float(available_mb):.0f} MB < 阈值 {min_free_mb} MB），"
+                "已拒绝启动后台任务；请释放内存或降低并发后重试。"
+            )
+
+    record.max_concurrent = max_concurrent
+    record.work = _worker
+    with _LOCK:
+        _prune_locked()
+        _JOBS[job_id] = record
+        _QUEUE.append(job_id)
+        _refresh_queue_positions_locked()
+        _dispatch_locked()
+        snapshot = _snapshot(info)
+    return snapshot
 
 
 def get_job(job_id: str) -> JobInfo | None:
@@ -341,12 +432,27 @@ def active_jobs(project_id: str | None = None) -> list[JobInfo]:
 
 
 def cancel_job(job_id: str) -> bool:
-    """Request cooperative cancellation of a running background job."""
+    """Cancel a queued job or request cooperative cancellation of a running one."""
     with _LOCK:
         record = _JOBS.get(job_id)
         if record is None or not record.info.active:
             return False
         record.cancel_event.set()
+        if record.info.status == "queued":
+            try:
+                _QUEUE.remove(job_id)
+            except ValueError:
+                pass
+            record.info.status = "cancelled"
+            record.info.queue_position = None
+            record.info.ended_at = _now_iso()
+            record.info.duration_s = max(
+                0.0, time.monotonic() - record.info.started_monotonic
+            )
+            record.done.set()
+            _refresh_queue_positions_locked()
+            _notify(record, done=True)
+            return True
         record.info.status = "cancelling"
         record.info.current_message = record.info.current_message or "正在取消"
     _notify(record)

@@ -8,6 +8,7 @@ from typing import Any
 from bioa.agent.context import Readiness
 from bioa.execution.preflight import describe_group_candidates, describe_group_values
 from bioa.skills.contract import ParamSpec, SkillContract
+from bioa.skills.inline_inputs import inline_missing_question
 
 AFFIRMATIVE_WORDS = frozenset(
     {
@@ -188,6 +189,19 @@ def _contrast_group_context(group_path: str | None) -> tuple[str | None, str]:
 
 def next_question(contract: SkillContract, readiness: Readiness) -> str:
     """Ask one thing at a time, in the spec's priority order."""
+    if getattr(readiness, "missing_any_inputs", None):
+        inline_question = inline_missing_question(
+            contract, readiness.missing_any_inputs
+        )
+        if inline_question:
+            return inline_question
+        groups = readiness.missing_any_inputs[0]
+        parts = []
+        for key in groups:
+            spec = contract.inputs.get(key)
+            desc = spec.description if spec is not None and spec.description else ""
+            parts.append(f"{key}（{desc}）" if desc else key)
+        return "请提供以下输入之一：" + " 或 ".join(parts) + " 的绝对路径。"
     if readiness.missing_inputs:
         key = readiness.missing_inputs[0]
         description = contract.inputs[key].description
