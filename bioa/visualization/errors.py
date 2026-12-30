@@ -8,6 +8,7 @@ __all__ = [
     "VisualizationError",
     "VisualizationNotFoundError",
     "VisualizationOwnershipError",
+    "VisualizationPatchError",
     "VisualizationStaleError",
     "VisualizationValidationError",
     "VisualizationVersionConflictError",
@@ -32,6 +33,10 @@ class VisualizationOwnershipError(VisualizationValidationError):
 
 class VisualizationDataIntegrityError(VisualizationValidationError):
     """Raised when visualization data is missing, corrupt, or inconsistent."""
+
+
+class VisualizationPatchError(VisualizationValidationError):
+    """Raised when a visualization spec patch is disallowed or invalid."""
 
 
 class VisualizationStaleError(VisualizationDataIntegrityError):

@@ -83,6 +83,78 @@ class VisualizationFilters(BaseModel):
         return value
 
 
+class ReferenceLines(BaseModel):
+    """Visual threshold guide lines; never hides points or changes results."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    padj_threshold: float | None = None
+    logfc_threshold: float | None = None
+
+    @field_validator("padj_threshold", "logfc_threshold", mode="before")
+    @classmethod
+    def _number_or_none(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("reference line thresholds must be numeric or None")
+        return float(value)
+
+    @field_validator("padj_threshold")
+    @classmethod
+    def _padj_range(cls, value: float | None) -> float | None:
+        if value is not None and not (0.0 <= value <= 1.0):
+            raise ValueError("reference_lines.padj_threshold must be within [0, 1]")
+        return value
+
+    @field_validator("logfc_threshold")
+    @classmethod
+    def _logfc_range(cls, value: float | None) -> float | None:
+        if value is not None and not (value >= 0.0):
+            raise ValueError("reference_lines.logfc_threshold must be >= 0")
+        return value
+
+
+class VisualizationAnnotations(BaseModel):
+    """Structured annotations for a visualization spec."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    highlight_genes: list[str] = Field(default_factory=list)
+    top_n_up: int | None = None
+    top_n_down: int | None = None
+    reference_lines: ReferenceLines | None = None
+
+    @field_validator("highlight_genes", mode="before")
+    @classmethod
+    def _highlight_genes(cls, value: Any) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("highlight_genes must be a list of non-empty strings")
+        out: list[str] = []
+        seen: set[str] = set()
+        for token in value:
+            if not isinstance(token, str):
+                raise ValueError("highlight_genes entries must be strings")
+            gene = token.strip()
+            if not gene:
+                raise ValueError("highlight_genes entries must be non-empty")
+            if gene not in seen:
+                seen.add(gene)
+                out.append(gene)
+        return out
+
+    @field_validator("top_n_up", "top_n_down", mode="before")
+    @classmethod
+    def _top_n(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("top_n values must be integers or None")
+        if value < 0:
+            raise ValueError("top_n values must be >= 0")
+        return value
+
+
 class RendererConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

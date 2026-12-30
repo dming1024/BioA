@@ -11,6 +11,7 @@ from bioa.visualization.errors import VisualizationDataIntegrityError
 from bioa.visualization.models import (
     SUPPORTED_CHART_TYPES,
     VISUALIZATION_SPEC_SCHEMA_VERSION,
+    VisualizationAnnotations,
     VisualizationSpec,
 )
 
@@ -82,6 +83,10 @@ def spec_issues(spec: VisualizationSpec) -> list[str]:
         issues.append("analysis_result_id is required")
     if not spec.data_ref.artifact_id.strip():
         issues.append("data_ref.artifact_id is required")
+    try:
+        VisualizationAnnotations.model_validate(spec.annotations or {})
+    except ValidationError as exc:
+        issues.append(f"invalid annotations: {exc}")
     for key, value in spec.filters.display_only.items():
         if key in ("min_abs_logfc", "max_padj") and not isinstance(value, (int, float)):
             issues.append(f"filters.display_only.{key} must be numeric")
