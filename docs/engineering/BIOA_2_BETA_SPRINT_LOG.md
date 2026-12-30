@@ -82,3 +82,15 @@
   - Group B clean run: **428 passed / 8 failed** in 571.50s (09:31, EXIT=1) — all 8 are known local Windows R/UNC GEO/TCGA environment failures (4 `test_geo_download.py`, 4 `test_tcga_download.py`; `test_download_analysis_flow.py` passed this run). Initial Group B run had 2 extra failures from a session-created gitignored `envs/bioa-base` conda env; it was moved reversibly to `/tmp/bioa_env_backup_beta/`, the 2 affected tests re-passed, and Group B was rerun clean.
   - Total: **1044 passed / 8 failed** (1052 tests); no new regressions.
 - Documentation: `ADR-006-data-understanding-and-beta-integration.md` added; ADR-002 WP2-C3/WP2-D section added; `BIOA_2_BETA_COMPLETION_REPORT.md` + memo §13 updated and committed.
+
+## Milestone 4 — Follow-up P1 completions D1/D2/D3 (2026-12-31 follow-up window)
+
+- **D2 `/viz` slash commands** (`bb31123`): pure translator `bioa.services.translate_visualization_slash_command`, TUI COMMAND_SPECS/dispatch, classic help/completion/_run_message, `tests/test_viz_commands.py` (48 tests). Review **Approved** (no Critical/Important; minor selector/scroll/test-gap polish deferred).
+- **D1 PCA/enrichment create routing + enrichment intent** (`7643bd1`, fix `b13dbfd`): PCA create from normalized matrix artifact or provenance `input:<key>` fallback with allowed-root/ownership checks and confirmed-group semantics; enrichment dotplot create from enrichment_result artifact with cross-chart isolation; enrichment-only deterministic top_n/min_gene_count/padj/highlight_terms/clear parsing; image-view guard fix; tests extended (~1000 lines). Review 3 Important fixed (`b13dbfd`) → re-review **Approved**.
+- **D3 legacy compatibility DB dual-write** (`9acddec`): DB Artifact row (id=version.id, lineage, visualization/version IDs, rerender_version), `presentation_update` ProvenanceRecord, `latest_artifact:volcano`, presentation metadata sidecars for migrated DE style/highlight turns with task/ownership gating, idempotency, OSError isolation; source/AnalysisResult/scientific counts/latest_run untouched; `tests/test_compat_dualwrite.py` (6 tests). Review **Approved** (no Critical/Important).
+- Controller isolated focused after D1/D2/D3 (HEAD `9acddec`, 11 files): **276 passed in 102.81s**; audit-skills 27/0/0 exit 0; benchmark 8/8 exit 0.
+- **Final full suite (103 files; A=57/B=46, isolated sanitized env at `9acddec`)**:
+  - Group A: **681 passed / 1 failed** in 662.74s (11:02, EXIT=1) — known local Windows R/UNC GEO environment failure (`tests/test_download_analysis_flow.py::test_geo_download_chains_to_extract_and_de`).
+  - Group B: **428 passed / 8 failed** in 587.62s (09:47, EXIT=1) — 4 `test_geo_download.py` + 4 `test_tcga_download.py` known local Windows R/UNC environment failures.
+  - Total: **1109 passed / 9 failed** (1118 tests); no new regressions; none of the 9 counted as passing. `envs/bioa-base` did not reappear; real `data/bioa.db` untouched (mtime 2026-12-29 22:45:12, size 16,244,736).
+- Follow-up reviews: D2 Approved; D1 3 Important fixed in `b13dbfd` → re-review Approved; D3 Approved (no Critical/Important). Documentation updated and committed with final results.

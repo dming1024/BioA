@@ -659,10 +659,23 @@ source artifacts, `AnalysisResult`, DB schema/migrations or invoking R.
   remains legacy); DataUnderstanding summary/proposal/group confirmation
   audit, missing-group mapping/attachment validation + design metadata
   preservation; `tests/test_beta_e2e.py`.
-- **Known limits:** full legacy DB `Artifact`/`presentation_update` provenance
-  dual-write is not exhaustive; PCA create and enrichment dotplot create are
-  available through service/API paths but not yet through WP2-D natural
-  language create routing; `/viz` slash commands are not implemented;
-  cross-chart conversion remains deferred (`COMPATIBLE_CHART_CONVERSIONS={}`).
+- **Follow-ups (2026-12-31):** D1 (`7643bd1`, fix `b13dbfd`) adds WP2-D PCA
+  and enrichment dotplot create routing (matrix artifact/`input:<key>` and
+  `enrichment_result`; cross-chart creates new visualization) and
+  enrichment deterministic intent (`top_n`/`min_gene_count`/`highlight_terms`
+  including combined `top_n`+`padj`), with image-view guard regressions fixed.
+  D2 (`bb31123`) adds TUI/classic `/viz history|list|restore|export` commands
+  via `bioa.services.translate_visualization_slash_command` delegating to the
+  normal turn pipeline. D3 (`9acddec`) completes legacy DB compatibility
+  dual-write for migrated DE style/highlight turns (Artifact row,
+  `presentation_update` ProvenanceRecord, `latest_artifact:volcano`,
+  `metadata.json`/`metadata_differential_expression.json` sidecars) while
+  preserving WP2 version authority, AnalysisResult/source immutability and
+  scientific summary/latest_run.
+- **Remaining limits:** cross-chart in-place conversion remains deferred
+  (`COMPATIBLE_CHART_CONVERSIONS={}`); enrichment highlight conjunction
+  splitting/mixed-request clarification wording are conservative; `/viz`
+  minor selector/scroll polish is deferred; non-SVG export depends on optional
+  external converters; unmigrated legacy charts keep legacy presentation.
   See `ADR-006-data-understanding-and-beta-integration.md` and
   `BIOA_2_BETA_COMPLETION_REPORT.md`.
