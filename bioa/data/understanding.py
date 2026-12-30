@@ -596,10 +596,25 @@ def _normalize_rankings(
     return [entry for _, entry in indexed]
 
 
+def _group_distinct_count(parsed_group: dict[str, Any] | None) -> int | None:
+    if parsed_group is None:
+        return None
+    groups = parsed_group.get("groups")
+    if isinstance(groups, dict) and groups:
+        return len(groups)
+    selected = parsed_group.get("group_column")
+    for profile in parsed_group.get("column_profiles") or []:
+        if isinstance(profile, dict) and profile.get("name") == selected:
+            n_unique = profile.get("n_unique")
+            if isinstance(n_unique, int):
+                return n_unique
+    return None
+
+
 def _assess_group_columns(
     parsed_group: dict[str, Any] | None,
     group_rankings: list[Any] | None,
-) -> tuple[str | None, list[dict[str, Any]], Confidence, bool]:
+) -> tuple[str | None, list[dict[str, Any]], Confidence, bool, bool]:
     raw_rankings = group_rankings
     if raw_rankings is None and parsed_group is not None:
         raw_rankings = (
@@ -708,7 +723,21 @@ def _assess_group_columns(
                         f"(margin {margin} over runner-up {ranked[1]['column']!r})"
                     ),
                 )
-    return selected, ranked, confidence, ambiguous
+    single_level = False
+    distinct = _group_distinct_count(parsed_group)
+    if distinct is not None and distinct < 2 and selected is not None:
+        single_level = True
+        base_reason = confidence.reason
+        confidence = Confidence(
+            score=0.25,
+            level="LOW",
+            reason=(
+                f"group column {selected!r} has only {distinct} distinct level(s); "
+                "cannot define experimental groups; confirmation required"
+                + (f" (scoring: {base_reason})" if base_reason else "")
+            ),
+        )
+    return selected, ranked, confidence, ambiguous, single_level
 
 
 def _required_confirmations(
@@ -716,6 +745,7 @@ def _required_confirmations(
     profile_result: ProfileResult,
     expression_confidence: Confidence,
     group_ambiguous: bool,
+    group_single_level: bool = False,
 ) -> list[str]:
     required = list(spec.requires_confirmation())
     matrix = profile_result.orientation in _MATRIX_ORIENTATIONS
@@ -736,7 +766,11 @@ def _required_confirmations(
             and "experimental_design" not in required
         ):
             required.append("experimental_design")
-    if group_ambiguous and "group_column" not in required:
+    if group_single_level:
+        for key in ("group_column", "experimental_design"):
+            if key not in required:
+                required.append(key)
+    elif group_ambiguous and "group_column" not in required:
         required.append("group_column")
     return list(dict.fromkeys(required))
 
@@ -1013,6 +1047,7 @@ def _build_files(
                 "truncated": profile_result.truncated,
                 "n_rows_sampled": profile_result.n_rows_sampled,
                 "exact": not profile_result.truncated,
+                "observed": True,
             }
             header = list(profile_result.header or [])
             column_profiles = [dict(c) for c in (profile_result.column_profiles or [])]
@@ -1028,17 +1063,22 @@ def _build_files(
                 "truncated": truncated,
                 "n_rows_sampled": int(n_rows or 0),
                 "exact": not truncated,
+                "observed": True,
             }
             column_profiles = [
                 dict(c) for c in (parsed_group.get("column_profiles") or [])
             ]
         else:
+            # This input file was supplied but not inspected (e.g. optional
+            # gene_annotation).  Report unknown dimensions honestly instead
+            # of claiming a 0 x 0 empty table.
             dimensions = {
-                "n_rows": 0,
-                "n_cols": 0,
-                "truncated": False,
-                "n_rows_sampled": 0,
+                "n_rows": None,
+                "n_cols": None,
+                "truncated": None,
+                "n_rows_sampled": None,
                 "exact": None,
+                "observed": False,
             }
         result.append(FileUnderstanding(
             file_id=_file_id(dataset_file.role, dataset_file.sha256, dataset_file.path),
@@ -1078,18 +1118,34 @@ def build_data_understanding(
     gene_col, gene_conf, sample_cols, sample_conf = _assess_gene_sample(
         profile_result
     )
-    selected_group, ranked_groups, group_conf, group_ambiguous = _assess_group_columns(
-        parsed_group, group_rankings
-    )
+    (
+        selected_group,
+        ranked_groups,
+        group_conf,
+        group_ambiguous,
+        group_single_level,
+    ) = _assess_group_columns(parsed_group, group_rankings)
     required = _required_confirmations(
-        spec, profile_result, expression_confidence, group_ambiguous
+        spec,
+        profile_result,
+        expression_confidence,
+        group_ambiguous,
+        group_single_level,
     )
 
     warnings: list[str] = []
     for warning in list(profile_result.warnings or []) + list(spec.warnings or []):
         if warning and warning not in warnings:
             warnings.append(warning)
-    if group_ambiguous:
+    if group_single_level:
+        distinct = _group_distinct_count(parsed_group)
+        single_level_warning = (
+            f"分组列 {selected_group!r} 仅有一个取值（{distinct} 个分组），"
+            "无法构成实验分组对比，需要用户确认分组列与实验设计"
+        )
+        if single_level_warning not in warnings:
+            warnings.append(single_level_warning)
+    if group_ambiguous and len(ranked_groups) >= 2:
         ambiguity_warning = (
             f"分组列候选接近：{ranked_groups[0]['column']!r} 与 "
             f"{ranked_groups[1]['column']!r} 分数差 {ranked_groups[0]['score'] - ranked_groups[1]['score']:.3f}，"

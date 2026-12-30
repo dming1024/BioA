@@ -432,3 +432,158 @@ def test_dataset_flow_persists_understanding_and_keeps_existing_behavior(tmp_pat
     assert flow.matrix_input == "counts" and flow.group_input == "group"
     assert any("dataset_spec" in n for n in flow.notes)
     assert any("understanding" in n for n in flow.notes)
+
+
+def test_uninspected_extra_file_dimensions_are_unknown_not_zero(tmp_path):
+    contract = discover(SKILLS_DIR).get("differential_expression")
+    counts = _write(tmp_path / "counts.csv", COUNTS_HEADER, COUNTS_ROWS)
+    ann = _write(
+        tmp_path / "gene_annotation.tsv",
+        ["gene_id", "description"],
+        [["TP53", "tumor protein p53"], ["EGFR", "epidermal growth factor receptor"]],
+        delimiter="\t",
+    )
+    flow = build_dataset_flow(
+        {"counts": counts, "gene_annotation": ann},
+        contract=contract,
+        param_values={"expression_type": "counts"},
+        param_statuses={"expression_type": "user_confirmed"},
+        allow_questions=False,
+    )
+    assert flow is not None and flow.understanding is not None
+    by_path = {f.path: f for f in flow.understanding.files}
+    ann_uf = by_path[str(ann.resolve())]
+    assert ann_uf.dimensions["n_rows"] is None
+    assert ann_uf.dimensions["n_cols"] is None
+    assert ann_uf.dimensions["truncated"] is None
+    assert ann_uf.dimensions["n_rows_sampled"] is None
+    assert ann_uf.dimensions["exact"] is None
+    assert ann_uf.dimensions["observed"] is False
+    assert ann_uf.header == []
+    # The profiled matrix still reports observed exact dimensions.
+    counts_uf = by_path[str(counts.resolve())]
+    assert counts_uf.dimensions["n_rows"] == 4
+    assert counts_uf.dimensions["n_cols"] == 5
+    assert counts_uf.dimensions["observed"] is True
+
+
+def test_single_level_group_table_downgrades_confidence_and_requires_confirmation(tmp_path):
+    contract = discover(SKILLS_DIR).get("differential_expression")
+    counts = _write(tmp_path / "counts.csv", COUNTS_HEADER, COUNTS_ROWS)
+    meta = _write(
+        tmp_path / "single_level_meta.csv",
+        ["sample", "condition"],
+        [["S1", "control"], ["S2", "control"], ["S3", "control"], ["S4", "control"]],
+    )
+    parsed = parse_group_table(meta)
+    assert parsed is not None
+    assert parsed["group_column"] == "condition"
+    assert list(parsed["groups"]) == ["control"]
+
+    flow = build_dataset_flow(
+        {"counts": counts, "group": meta},
+        contract=contract,
+        param_values={"expression_type": "counts"},
+        param_statuses={"expression_type": "user_confirmed"},
+        allow_questions=False,
+    )
+    assert flow is not None and flow.understanding is not None
+    u = flow.understanding
+    assert u.candidate_group_column == "condition"
+    assert u.group_column_confidence.level in {"LOW", "MEDIUM"}
+    assert u.group_column_confidence.level != "HIGH"
+    assert u.group_column_confidence.score is not None
+    assert u.group_column_confidence.score < 0.5
+    assert any(
+        "仅有一个取值" in w or "single" in w.lower()
+        for w in u.warnings
+    )
+    assert "group_column" in u.required_user_confirmations
+    assert "experimental_design" in u.required_user_confirmations
+    # DatasetSpec status/behavior remains unchanged.
+    assert flow.spec.field_status("experimental_design") == FieldStatus.USER_PROVIDED
+    assert flow.spec.experimental_design["groups"] == {
+        "control": ["S1", "S2", "S3", "S4"]
+    }
+    assert u.fields["experimental_design"]["status"] == "user_provided"
+    assert u.fields["experimental_design"]["requires_confirmation"] is True
+
+
+def test_dataset_flow_records_diagnostic_when_understanding_build_fails(tmp_path, monkeypatch):
+    contract = discover(SKILLS_DIR).get("differential_expression")
+    counts = _write(tmp_path / "counts.csv", COUNTS_HEADER, COUNTS_ROWS)
+    meta = _write(
+        tmp_path / "meta.csv", ["sample", "condition"],
+        [["S1", "control"], ["S2", "control"], ["S3", "treated"], ["S4", "treated"]],
+    )
+
+    def boom_build(**kwargs):
+        raise RuntimeError("boom build")
+
+    monkeypatch.setattr("bioa.agent.dataset_flow.build_data_understanding", boom_build)
+    flow = build_dataset_flow(
+        {"counts": counts, "group": meta},
+        contract=contract,
+        param_values={"expression_type": "counts"},
+        param_statuses={"expression_type": "user_confirmed"},
+        save_dir=tmp_path / "out",
+        allow_questions=False,
+    )
+    assert flow is not None
+    assert flow.understanding is None
+    assert flow.understanding_path is None
+    assert flow.question is None
+    assert flow.saved_path and Path(flow.saved_path).is_file()
+    assert any(
+        "data_understanding build failed" in n and "boom build" in n
+        for n in flow.notes
+    )
+    assert any(
+        "data_understanding build failed" in w and "boom build" in w
+        for w in flow.spec.warnings
+    )
+    saved = DatasetSpec.loads(Path(flow.saved_path).read_text(encoding="utf-8"))
+    assert saved.dataset_id == flow.spec.dataset_id
+    assert any("boom build" in w for w in saved.warnings)
+
+
+def test_dataset_flow_records_diagnostic_when_understanding_save_fails(tmp_path, monkeypatch):
+    contract = discover(SKILLS_DIR).get("differential_expression")
+    counts = _write(tmp_path / "counts.csv", COUNTS_HEADER, COUNTS_ROWS)
+    meta = _write(
+        tmp_path / "meta.csv", ["sample", "condition"],
+        [["S1", "control"], ["S2", "control"], ["S3", "treated"], ["S4", "treated"]],
+    )
+
+    def boom_save(self, path):
+        raise RuntimeError("boom save")
+
+    monkeypatch.setattr(DataUnderstandingResult, "save", boom_save)
+    flow = build_dataset_flow(
+        {"counts": counts, "group": meta},
+        contract=contract,
+        param_values={"expression_type": "counts"},
+        param_statuses={"expression_type": "user_confirmed"},
+        save_dir=tmp_path / "out",
+        allow_questions=False,
+    )
+    assert flow is not None
+    assert flow.understanding is not None
+    assert flow.understanding_path is None
+    assert flow.saved_path and Path(flow.saved_path).is_file()
+    under_path = (
+        Path(flow.saved_path).parent
+        / f"{flow.spec.dataset_id}.understanding.json"
+    )
+    assert not under_path.exists()
+    assert any(
+        "data_understanding save failed" in n and "boom save" in n
+        for n in flow.notes
+    )
+    assert any(
+        "data_understanding save failed" in w and "boom save" in w
+        for w in flow.spec.warnings
+    )
+    saved = DatasetSpec.loads(Path(flow.saved_path).read_text(encoding="utf-8"))
+    assert "understanding_path" not in saved.source_information
+    assert any("boom save" in w for w in saved.warnings)

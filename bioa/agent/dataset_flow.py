@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +25,8 @@ from bioa.data.table_io import TableIOError, read_any_table
 from bioa.data.understanding import DataUnderstandingResult, build_data_understanding
 from bioa.execution.adapters import sha256_file
 from bioa.execution.preflight import resolve_profile
+
+logger = logging.getLogger(__name__)
 
 _MATRIX_PROFILES = {"counts_matrix", "expression_matrix"}
 _GROUP_PROFILES = {"sample_group_table", "sample_metadata"}
@@ -469,6 +472,7 @@ def build_dataset_flow(
     question = interviewer.next_question() if allow_questions else None
 
     understanding: DataUnderstandingResult | None = None
+    understanding_diagnostics: list[str] = []
     try:
         understanding = build_data_understanding(
             dataset_id=spec.dataset_id,
@@ -477,8 +481,16 @@ def build_dataset_flow(
             spec=spec,
             parsed_group=parsed_group,
         )
-    except Exception:  # understanding must never block the main flow
+    except Exception as exc:  # understanding must never block the main flow
         understanding = None
+        diagnostic = (
+            f"data_understanding build failed for {spec.dataset_id}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        understanding_diagnostics.append(diagnostic)
+        logger.warning(diagnostic)
+        if diagnostic not in spec.warnings:
+            spec.warnings.append(diagnostic)
 
     saved_path: str | None = None
     understanding_path: str | None = None
@@ -494,8 +506,17 @@ def build_dataset_flow(
                     understanding.save(under_target)
                     understanding_path = str(under_target.resolve())
                     spec.source_information["understanding_path"] = understanding_path
-                except OSError:
+                except Exception as exc:
                     understanding_path = None
+                    spec.source_information.pop("understanding_path", None)
+                    diagnostic = (
+                        f"data_understanding save failed for {spec.dataset_id}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    understanding_diagnostics.append(diagnostic)
+                    logger.warning(diagnostic)
+                    if diagnostic not in spec.warnings:
+                        spec.warnings.append(diagnostic)
             spec.save(target)
         except OSError:
             saved_path = None
@@ -514,6 +535,7 @@ def build_dataset_flow(
         )
     if understanding_path:
         notes.append(f"data_understanding saved: {understanding_path}")
+    notes.extend(understanding_diagnostics)
     return DatasetFlowResult(
         spec=spec,
         interviewer=interviewer,
