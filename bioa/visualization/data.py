@@ -8,14 +8,16 @@ reference lines are visual thresholds that never hide points.
 
 from __future__ import annotations
 
+import csv
+import gzip
+import io
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar, Protocol
 
-from bioa.data.table_io import read_any_table
 from bioa.visualization.errors import VisualizationDataIntegrityError
 from bioa.visualization.models import VisualizationSpec
 
@@ -121,6 +123,76 @@ def _parse_cell(value: str) -> float | None:
     except (ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _decode_table_bytes(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeError:
+            pass
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1", errors="replace")
+
+
+def _detect_delimiter(first_line: str, suffix: str) -> str:
+    if suffix in {".tsv", ".tab"}:
+        return "\t"
+    counts = {
+        "\t": first_line.count("\t"),
+        ",": first_line.count(","),
+        ";": first_line.count(";"),
+    }
+    best = max(counts, key=lambda char: counts[char])
+    if counts[best] == 0:
+        return "," if suffix == ".csv" else "\t"
+    return best
+
+
+def _read_local_table(path: Path) -> tuple[list[str], list[list[str]]]:
+    """Read a delimited text table locally with the standard library only."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"file not found: {p}")
+    suffix = p.suffix.lower()
+    if suffix == ".gz":
+        with gzip.open(p, "rb") as handle:
+            raw = handle.read()
+        suffix = Path(p.stem).suffix.lower()
+    else:
+        raw = p.read_bytes()
+    text = _decode_table_bytes(raw)
+    if not text.strip():
+        return [], []
+    first_line = next(
+        (line for line in text.splitlines() if line.strip()), ""
+    )
+    delimiter = _detect_delimiter(first_line, suffix)
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    header: list[str] | None = None
+    rows: list[list[str]] = []
+    for row in reader:
+        if not row or all(not cell.strip() for cell in row):
+            continue
+        if header is None:
+            header = [cell.strip().strip('"') for cell in row]
+            continue
+        rows.append([cell.strip() for cell in row])
+    if header is None:
+        return [], []
+    width = len(header)
+    normalized: list[list[str]] = []
+    for row in rows:
+        if len(row) < width:
+            row = row + [""] * (width - len(row))
+        elif len(row) > width:
+            row = row[:width]
+        normalized.append(row)
+    return header, normalized
 
 
 def _mapping_container(result: Any, name: str) -> Mapping[str, Any] | None:
@@ -240,8 +312,8 @@ class VolcanoAdapter(ChartAdapter):
     def _inspect(self, source: ResultArtifactSource) -> _InspectedTable:
         artifact_path = Path(source.artifact_path)
         try:
-            raw_header, raw_rows = read_any_table(artifact_path)
-        except (OSError, ValueError) as exc:
+            raw_header, raw_rows = _read_local_table(artifact_path)
+        except (OSError, ValueError, UnicodeError, csv.Error) as exc:
             return _InspectedTable(
                 header=(),
                 gene_idx=None,
@@ -385,9 +457,320 @@ class VolcanoAdapter(ChartAdapter):
         }
 
 
+_PCA_GROUP_STATUSES = ("confirmed", "unconfirmed", "absent", "invalid")
+_EMPTY_GROUP_METADATA: dict[str, Any] = {
+    "status": "absent",
+    "source_path": None,
+    "source_sha256": None,
+    "sample_column": None,
+    "group_column": None,
+    "dataset_id": None,
+    "field_status": None,
+    "assignments": {},
+    "reason": None,
+}
+
+
+def _source_pca_metadata(source: ResultArtifactSource) -> Mapping[str, Any]:
+    metadata = getattr(source, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return {}
+    pca = metadata.get("pca")
+    if isinstance(pca, Mapping):
+        return pca
+    if "group" in metadata or "matrix_origin" in metadata:
+        return metadata
+    return {}
+
+
+def _optional_str(raw: Mapping[str, Any], key: str) -> str | None:
+    value = raw.get(key)
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _normalize_group_metadata(source: ResultArtifactSource) -> dict[str, Any]:
+    pca_metadata = _source_pca_metadata(source)
+    raw = pca_metadata.get("group") if isinstance(pca_metadata, Mapping) else None
+    if not isinstance(raw, Mapping):
+        return {
+            **{
+                key: (dict(value) if isinstance(value, dict) else value)
+                for key, value in _EMPTY_GROUP_METADATA.items()
+            }
+        }
+    raw_status = raw.get("status")
+    status = raw_status if isinstance(raw_status, str) else ""
+    reason = _optional_str(raw, "reason")
+    if status not in _PCA_GROUP_STATUSES:
+        status = "invalid"
+        if reason is None:
+            reason = f"invalid group status metadata: {raw_status!r}"
+    assignments: dict[str, str] = {}
+    if status == "confirmed":
+        raw_assignments = raw.get("assignments")
+        if not isinstance(raw_assignments, Mapping):
+            status = "invalid"
+            reason = reason or "invalid group assignments metadata"
+        else:
+            invalid = False
+            for sample, group in raw_assignments.items():
+                if (
+                    not isinstance(sample, str)
+                    or not sample.strip()
+                    or not isinstance(group, str)
+                    or not group.strip()
+                ):
+                    invalid = True
+                    break
+                assignments[sample] = group
+            if invalid:
+                status = "invalid"
+                assignments = {}
+                reason = reason or "invalid group assignments metadata"
+    return {
+        "status": status,
+        "source_path": _optional_str(raw, "source_path"),
+        "source_sha256": _optional_str(raw, "source_sha256"),
+        "sample_column": _optional_str(raw, "sample_column"),
+        "group_column": _optional_str(raw, "group_column"),
+        "dataset_id": _optional_str(raw, "dataset_id"),
+        "field_status": _optional_str(raw, "field_status"),
+        "assignments": assignments,
+        "reason": reason,
+    }
+
+
+@dataclass(frozen=True)
+class _InspectedPca:
+    header: tuple[str, ...]
+    valid_rows: tuple[tuple[str, ...], ...]
+    n_invalid_rows_skipped: int
+    group: dict[str, Any]
+    display_filters: dict[str, Any]
+    issues: tuple[str, ...]
+
+
+class PcaAdapter(ChartAdapter):
+    """Adapter for sample x feature PCA matrices with confirmed group metadata."""
+
+    chart_type = "pca"
+    adapter_version = ADAPTER_VERSION
+
+    def validate(
+        self, source: ResultArtifactSource, spec: VisualizationSpec
+    ) -> list[str]:
+        return list(self._inspect(source, spec).issues)
+
+    def load(
+        self, source: ResultArtifactSource, spec: VisualizationSpec
+    ) -> VisualizationData:
+        inspected = self._inspect(source, spec)
+        if inspected.issues:
+            raise VisualizationDataIntegrityError(
+                "source data is invalid for visualization: "
+                + "; ".join(inspected.issues)
+            )
+        header = inspected.header
+        samples = list(header[1:])
+        group = dict(inspected.group)
+        group["assignments"] = (
+            dict(group.get("assignments") or {})
+            if group.get("status") == "confirmed"
+            else {}
+        )
+        display_filters = dict(inspected.display_filters)
+        selected_groups = display_filters.get("groups")
+        if selected_groups:
+            selected = set(selected_groups)
+            visible_indices = [
+                index
+                for index, sample in enumerate(samples)
+                if group["assignments"].get(sample) in selected
+            ]
+        else:
+            visible_indices = list(range(len(samples)))
+
+        visible_header = (header[0],) + tuple(
+            samples[index] for index in visible_indices
+        )
+        visible_rows = tuple(
+            (cells[0],) + tuple(cells[index + 1] for index in visible_indices)
+            for cells in inspected.valid_rows
+        )
+        n_total = len(samples)
+        n_visible = len(visible_indices)
+        pca_metadata = _source_pca_metadata(source)
+        matrix_origin = pca_metadata.get("matrix_origin")
+        if not isinstance(matrix_origin, str) or not matrix_origin.strip():
+            artifact_id = str(
+                getattr(getattr(source, "artifact", None), "artifact_id", "") or ""
+            )
+            matrix_origin = (
+                artifact_id if artifact_id.startswith("input:") else "artifact"
+            )
+        metadata: dict[str, Any] = {
+            "adapter_version": self.adapter_version,
+            "source_sha256": getattr(source, "sha256", None),
+            "source_path": str(Path(source.artifact_path)),
+            "display_filters": display_filters,
+            "n_total": n_total,
+            "n_visible": n_visible,
+            "n_filtered_out": n_total - n_visible,
+            "n_features": len(inspected.valid_rows),
+            "n_invalid_rows_skipped": inspected.n_invalid_rows_skipped,
+            "sample_columns": [samples[index] for index in visible_indices],
+            "matrix_origin": matrix_origin,
+            "group": group,
+        }
+        return VisualizationData(
+            chart_type=self.chart_type,
+            adapter_version=self.adapter_version,
+            header=visible_header,
+            rows=visible_rows,
+            metadata=metadata,
+        )
+
+    def _extract_groups_filter(
+        self, spec: VisualizationSpec
+    ) -> tuple[bool, list[str] | None, list[str]]:
+        filters = getattr(spec, "filters", None)
+        display_only = getattr(filters, "display_only", None)
+        if not isinstance(display_only, Mapping) or "groups" not in display_only:
+            return False, None, []
+        raw = display_only["groups"]
+        if not isinstance(raw, list):
+            return (
+                True,
+                None,
+                ["filters.display_only.groups must be a list of non-empty strings"],
+            )
+        if not raw:
+            return (
+                True,
+                None,
+                ["filters.display_only.groups must contain at least one group"],
+            )
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in raw:
+            if not isinstance(item, str):
+                return (
+                    True,
+                    None,
+                    ["filters.display_only.groups entries must be strings"],
+                )
+            label = item.strip()
+            if not label:
+                return (
+                    True,
+                    None,
+                    ["filters.display_only.groups entries must be non-empty"],
+                )
+            if label not in seen:
+                seen.add(label)
+                normalized.append(label)
+        return True, normalized, []
+
+    def _inspect(
+        self, source: ResultArtifactSource, spec: VisualizationSpec
+    ) -> _InspectedPca:
+        artifact_path = Path(source.artifact_path)
+        group = _normalize_group_metadata(source)
+        requested_present, requested_groups, filter_issues = (
+            self._extract_groups_filter(spec)
+        )
+        issues: list[str] = list(filter_issues)
+        try:
+            raw_header, raw_rows = _read_local_table(artifact_path)
+        except (OSError, ValueError, UnicodeError, csv.Error) as exc:
+            return _InspectedPca(
+                header=(),
+                valid_rows=(),
+                n_invalid_rows_skipped=0,
+                group=group,
+                display_filters={},
+                issues=tuple(
+                    issues + [f"unable to read PCA matrix table: {exc}"]
+                ),
+            )
+        header = tuple(str(cell) for cell in raw_header)
+        width = len(header)
+        if width < 3:
+            issues.append("pca requires at least 2 sample columns")
+        valid_rows: list[tuple[str, ...]] = []
+        n_invalid_rows_skipped = 0
+        if width >= 2:
+            for raw_row in raw_rows:
+                cells = tuple(str(cell) for cell in raw_row)
+                if len(cells) < width:
+                    cells = cells + ("",) * (width - len(cells))
+                elif len(cells) > width:
+                    cells = cells[:width]
+                values = [_parse_cell(cells[index]) for index in range(1, width)]
+                if any(value is None for value in values):
+                    n_invalid_rows_skipped += 1
+                    continue
+                valid_rows.append(cells)
+        elif raw_rows:
+            n_invalid_rows_skipped = len(raw_rows)
+        if len(valid_rows) < 2:
+            issues.append("pca requires at least 2 numeric feature rows")
+
+        samples = [str(sample) for sample in header[1:]] if width >= 2 else []
+        assignments = group["assignments"] if group["status"] == "confirmed" else {}
+        if group["status"] == "confirmed" and width >= 3:
+            missing = [sample for sample in samples if sample not in assignments]
+            if not assignments or missing:
+                issues.append(
+                    "confirmed group assignments do not cover all matrix samples"
+                )
+
+        display_filters: dict[str, Any] = {}
+        if requested_present and not filter_issues:
+            assert requested_groups is not None
+            if group["status"] != "confirmed":
+                issues.append(
+                    "group filter requires confirmed group metadata "
+                    f"(group status is {group['status']})"
+                )
+            else:
+                known_groups = set(assignments.values())
+                unknown = [
+                    label
+                    for label in requested_groups
+                    if label not in known_groups
+                ]
+                if unknown:
+                    issues.append(
+                        "unknown group labels in filter: " + ", ".join(unknown)
+                    )
+                elif width >= 3:
+                    selected = set(requested_groups)
+                    visible_samples = [
+                        sample
+                        for sample in samples
+                        if assignments.get(sample) in selected
+                    ]
+                    if not visible_samples:
+                        issues.append("group filter excludes all samples")
+                    else:
+                        display_filters = {"groups": list(requested_groups)}
+        return _InspectedPca(
+            header=header,
+            valid_rows=tuple(valid_rows),
+            n_invalid_rows_skipped=n_invalid_rows_skipped,
+            group=group,
+            display_filters=display_filters,
+            issues=tuple(issues),
+        )
+
+
 __all__ = [
     "ADAPTER_VERSION",
     "ChartAdapter",
+    "PcaAdapter",
     "ResultArtifactSource",
     "VisualizationData",
     "VolcanoAdapter",

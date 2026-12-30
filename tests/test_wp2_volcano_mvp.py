@@ -36,6 +36,7 @@ from bioa.visualization import (
 from bioa.visualization.data import (
     ADAPTER_VERSION,
     ChartAdapter,
+    PcaAdapter,
     VisualizationData,
     VolcanoAdapter,
 )
@@ -364,12 +365,17 @@ def test_chart_registry_registers_volcano_and_rejects_unknown_chart():
     assert isinstance(registration.adapter, VolcanoAdapter)
     assert registration.adapter.chart_type == "volcano"
 
-    with pytest.raises(VisualizationValidationError):
-        get_chart_registration("pca")
+    pca_registration = get_chart_registration("pca")
+    assert pca_registration.chart_type == "pca"
+    assert pca_registration.renderer_name == "pca"
+    assert pca_registration.adapter_version == ADAPTER_VERSION
+    assert isinstance(pca_registration.adapter, PcaAdapter)
+    assert pca_registration.adapter.chart_type == "pca"
+
     with pytest.raises(VisualizationValidationError):
         get_chart_registration("does_not_exist")
 
-    assert supported_visualization_charts() == ("volcano",)
+    assert supported_visualization_charts() == ("pca", "volcano")
 
     with pytest.raises(VisualizationValidationError):
         register_chart("not-a-registration")  # type: ignore[arg-type]
@@ -393,7 +399,7 @@ def test_chart_registry_registers_volcano_and_rejects_unknown_chart():
                 adapter_version=ADAPTER_VERSION,
             )
         )
-    assert supported_visualization_charts() == ("volcano",)
+    assert supported_visualization_charts() == ("pca", "volcano")
 
 
 def _volcano_table(rows, header=("gene", "logFC", "pvalue", "padj")):
@@ -1246,7 +1252,7 @@ def test_apply_intent_rejects_stale_source_and_unknown_chart_without_new_version
             project_id="p1",
             store_root=env2.store_root,
             output_root=env2.output_root,
-            chart_type="pca",
+            chart_type="heatmap",
             data_ref=_flow_data_ref(env2),
         )
     assert flow_db.query(Visualization).count() == viz_count

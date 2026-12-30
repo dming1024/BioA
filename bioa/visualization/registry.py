@@ -8,7 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from bioa.visualization.data import ADAPTER_VERSION, ChartAdapter, VolcanoAdapter
+from bioa.visualization.data import (
+    ADAPTER_VERSION,
+    ChartAdapter,
+    PcaAdapter,
+    VolcanoAdapter,
+)
 from bioa.visualization.errors import VisualizationValidationError
 
 __all__ = [
@@ -87,6 +92,15 @@ register_chart(
         chart_type=VolcanoAdapter.chart_type,
         adapter=VolcanoAdapter(),
         renderer_name="volcano",
+        adapter_version=ADAPTER_VERSION,
+    )
+)
+
+register_chart(
+    ChartRegistration(
+        chart_type=PcaAdapter.chart_type,
+        adapter=PcaAdapter(),
+        renderer_name="pca",
         adapter_version=ADAPTER_VERSION,
     )
 )

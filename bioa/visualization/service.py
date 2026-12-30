@@ -8,16 +8,26 @@ visualization rows are persisted.
 
 from __future__ import annotations
 
+import csv
+import gzip
 import hashlib
-from collections.abc import Sequence
+import io
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from bioa.db.models import Project, Visualization, VisualizationVersion
+from bioa.db.models import (
+    Project,
+    ProjectContext,
+    Visualization,
+    VisualizationVersion,
+)
 from bioa.results.artifact_store import ArtifactStore
 from bioa.results.models import AnalysisResult, ArtifactRecord
 from bioa.visualization import versioning
@@ -59,6 +69,7 @@ class ValidatedResultArtifact:
     artifact: ArtifactRecord
     artifact_path: Path
     sha256: str
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -260,6 +271,676 @@ def load_and_validate_result_artifact(
         artifact=artifact,
         artifact_path=artifact_path,
         sha256=actual,
+    )
+
+
+_GROUP_PROVENANCE_KEYS = ("group", "metadata", "sample_metadata")
+_CONFIRMED_DATASET_STATUSES = ("user_provided", "user_confirmed")
+_DATASET_DESIGN_FIELDS = ("experimental_design", "sample_metadata")
+_GROUP_SAMPLE_ALIASES = ("sample", "sample_id", "样本")
+_GROUP_COLUMN_ALIASES = ("group", "group_name", "condition", "分组")
+
+
+def _decode_table_bytes(raw: bytes) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeError:
+            pass
+    for encoding in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1", errors="replace")
+
+
+def _detect_delimiter(first_line: str, suffix: str) -> str:
+    if suffix in {".tsv", ".tab"}:
+        return "\t"
+    counts = {
+        "\t": first_line.count("\t"),
+        ",": first_line.count(","),
+        ";": first_line.count(";"),
+    }
+    best = max(counts, key=lambda char: counts[char])
+    if counts[best] == 0:
+        return "," if suffix == ".csv" else "\t"
+    return best
+
+
+def _read_local_table(path: Path) -> tuple[list[str], list[list[str]]]:
+    """Read a delimited group/matrix table locally with the stdlib only."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"file not found: {p}")
+    suffix = p.suffix.lower()
+    if suffix == ".gz":
+        with gzip.open(p, "rb") as handle:
+            raw = handle.read()
+        suffix = Path(p.stem).suffix.lower()
+    else:
+        raw = p.read_bytes()
+    text = _decode_table_bytes(raw)
+    if not text.strip():
+        return [], []
+    first_line = next(
+        (line for line in text.splitlines() if line.strip()), ""
+    )
+    delimiter = _detect_delimiter(first_line, suffix)
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    header: list[str] | None = None
+    rows: list[list[str]] = []
+    for row in reader:
+        if not row or all(not cell.strip() for cell in row):
+            continue
+        if header is None:
+            header = [cell.strip().strip('"') for cell in row]
+            continue
+        rows.append([cell.strip() for cell in row])
+    if header is None:
+        return [], []
+    width = len(header)
+    normalized: list[list[str]] = []
+    for row in rows:
+        if len(row) < width:
+            row = row + [""] * (width - len(row))
+        elif len(row) > width:
+            row = row[:width]
+        normalized.append(row)
+    return header, normalized
+
+
+def _normalize_column_token(value: Any) -> str:
+    return (
+        str(value or "")
+        .strip()
+        .lower()
+        .replace(" ", "")
+        .replace("_", "")
+        .replace("-", "")
+    )
+
+
+def _resolve_group_column(
+    header: Sequence[str],
+    requested: str | None,
+    aliases: Sequence[str],
+) -> str | None:
+    if requested is not None and str(requested).strip():
+        requested_text = str(requested).strip()
+        for name in header:
+            if str(name).strip() == requested_text:
+                return str(name)
+        normalized = _normalize_column_token(requested_text)
+        if normalized:
+            for name in header:
+                if _normalize_column_token(name) == normalized:
+                    return str(name)
+        return None
+    lookup: dict[str, str] = {}
+    for name in header:
+        token = _normalize_column_token(name)
+        if token:
+            lookup.setdefault(token, str(name))
+    for alias in aliases:
+        token = _normalize_column_token(alias)
+        if token in lookup:
+            return lookup[token]
+    return None
+
+
+def _base_group_metadata(*, dataset_id: str | None) -> dict[str, Any]:
+    return {
+        "status": "absent",
+        "source_path": None,
+        "source_sha256": None,
+        "sample_column": None,
+        "group_column": None,
+        "dataset_id": dataset_id,
+        "field_status": None,
+        "assignments": {},
+        "reason": None,
+    }
+
+
+def _load_dataset_spec_for_skill(
+    db: Session, *, project_id: str, skill_name: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    field_key = f"dataset_spec:{skill_name}"
+    row = db.execute(
+        select(ProjectContext).where(
+            ProjectContext.project_id == project_id,
+            ProjectContext.field_key == field_key,
+        )
+    ).scalar_one_or_none()
+    if row is None or not isinstance(row.value_json, Mapping):
+        return None, f"no DatasetSpec context recorded for {field_key}"
+    value = row.value_json.get("value")
+    if not isinstance(value, Mapping):
+        return None, f"DatasetSpec context {field_key} has no value object"
+    raw_path = value.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None, f"DatasetSpec context {field_key} has no path"
+    try:
+        resolved = Path(raw_path).resolve()
+    except OSError as exc:
+        return None, f"unable to resolve DatasetSpec path {raw_path}: {exc}"
+    if not resolved.is_file():
+        return None, f"DatasetSpec file not found: {raw_path}"
+    try:
+        payload = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        return None, f"unable to read DatasetSpec JSON {raw_path}: {exc}"
+    if not isinstance(payload, Mapping):
+        return None, f"DatasetSpec JSON {raw_path} is not an object"
+    schema = payload.get("schema_version")
+    if isinstance(schema, str) and schema and schema != "bioa.dataset_spec/v1":
+        return None, f"unsupported DatasetSpec schema_version {schema!r}"
+    return dict(payload), None
+
+
+def _confirmed_dataset_field(
+    payload: Mapping[str, Any],
+) -> tuple[str | None, str | None, Mapping[str, Any] | None]:
+    fields = payload.get("fields")
+    observed_status: str | None = None
+    for field_name in _DATASET_DESIGN_FIELDS:
+        record = fields.get(field_name) if isinstance(fields, Mapping) else None
+        status: str | None = None
+        value_obj: Any = None
+        if isinstance(record, Mapping):
+            raw_status = record.get("status")
+            if isinstance(raw_status, str) and raw_status.strip():
+                status = raw_status.strip()
+                if observed_status is None:
+                    observed_status = status
+            value_obj = record.get("value")
+        if status in _CONFIRMED_DATASET_STATUSES:
+            if not isinstance(value_obj, Mapping):
+                top_level = payload.get(field_name)
+                value_obj = top_level if isinstance(top_level, Mapping) else {}
+            return field_name, status, value_obj
+    return None, observed_status, None
+
+
+def _design_setting(
+    payload: Mapping[str, Any],
+    field_name: str,
+    value_obj: Mapping[str, Any] | None,
+    key: str,
+) -> Any:
+    if isinstance(value_obj, Mapping):
+        value = value_obj.get(key)
+        if value is not None and str(value).strip():
+            return value
+    top_level = payload.get(field_name)
+    if isinstance(top_level, Mapping):
+        value = top_level.get(key)
+        if value is not None and str(value).strip():
+            return value
+    return None
+
+
+def _source_file_matches(
+    raw_source_file: str,
+    *,
+    group_resolved: Path,
+    group_sha: str,
+    roots: Sequence[Path],
+) -> bool:
+    try:
+        source_resolved = Path(raw_source_file).resolve()
+    except OSError:
+        return False
+    if source_resolved == group_resolved:
+        return True
+    if not any(source_resolved.is_relative_to(root) for root in roots):
+        return False
+    if not source_resolved.is_file():
+        return False
+    try:
+        return _file_sha256(source_resolved) == group_sha
+    except VisualizationDataIntegrityError:
+        return False
+
+
+def _resolve_group_provenance(
+    db: Session,
+    *,
+    project_id: str,
+    result: AnalysisResult,
+    matrix_path: Path,
+    roots: Sequence[Path],
+) -> dict[str, Any]:
+    result_dataset_id = (
+        result.dataset_id
+        if isinstance(result.dataset_id, str) and result.dataset_id.strip()
+        else None
+    )
+    provenance = result.provenance if isinstance(result.provenance, Mapping) else {}
+    input_paths = provenance.get("input_paths")
+    if not isinstance(input_paths, Mapping):
+        return {
+            **_base_group_metadata(dataset_id=result_dataset_id),
+            "status": "absent",
+            "reason": "result provenance has no input_paths for group metadata",
+        }
+    group_key = next(
+        (key for key in _GROUP_PROVENANCE_KEYS if key in input_paths), None
+    )
+    if group_key is None:
+        return {
+            **_base_group_metadata(dataset_id=result_dataset_id),
+            "status": "absent",
+            "reason": "no group metadata recorded in result provenance",
+        }
+    raw_path = input_paths.get(group_key)
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return {
+            **_base_group_metadata(dataset_id=result_dataset_id),
+            "status": "invalid",
+            "reason": f"group provenance entry {group_key!r} has no path",
+        }
+    try:
+        resolved = Path(raw_path).resolve()
+    except OSError as exc:
+        return {
+            **_base_group_metadata(dataset_id=result_dataset_id),
+            "status": "invalid",
+            "reason": f"unable to resolve group metadata path {raw_path}: {exc}",
+        }
+    if not any(resolved.is_relative_to(root) for root in roots):
+        return {
+            **_base_group_metadata(dataset_id=result_dataset_id),
+            "status": "invalid",
+            "reason": f"group metadata path {raw_path} is outside allowed project roots",
+        }
+    if not resolved.is_file():
+        return {
+            **_base_group_metadata(dataset_id=result_dataset_id),
+            "status": "invalid",
+            "reason": f"group metadata file is missing: {raw_path}",
+        }
+    try:
+        group_sha = _file_sha256(resolved)
+    except VisualizationDataIntegrityError as exc:
+        return {
+            **_base_group_metadata(dataset_id=result_dataset_id),
+            "status": "invalid",
+            "reason": f"unable to read group metadata file: {exc}",
+        }
+    meta = _base_group_metadata(dataset_id=result_dataset_id)
+    meta["source_path"] = str(resolved)
+    meta["source_sha256"] = group_sha
+    input_hashes = provenance.get("input_hashes")
+    if (
+        isinstance(input_hashes, Mapping)
+        and group_key in input_hashes
+        and input_hashes.get(group_key) not in (None, "")
+    ):
+        try:
+            recorded = normalize_sha256(input_hashes.get(group_key))
+        except VisualizationDataIntegrityError as exc:
+            return {
+                **meta,
+                "status": "invalid",
+                "reason": f"recorded group metadata hash is invalid: {exc}",
+            }
+        if recorded is not None and recorded != group_sha:
+            return {
+                **meta,
+                "status": "invalid",
+                "reason": (
+                    f"group metadata file sha256 {group_sha} does not match "
+                    f"recorded input hash {recorded}"
+                ),
+            }
+
+    spec_payload, spec_error = _load_dataset_spec_for_skill(
+        db, project_id=project_id, skill_name=result.skill_name
+    )
+    if spec_payload is None:
+        return {
+            **meta,
+            "status": "unconfirmed",
+            "reason": spec_error,
+        }
+    dataset_id_value = spec_payload.get("dataset_id")
+    if isinstance(dataset_id_value, str) and dataset_id_value.strip():
+        meta["dataset_id"] = dataset_id_value
+    field_name, field_status, value_obj = _confirmed_dataset_field(spec_payload)
+    if field_name is None:
+        if field_status:
+            reason = (
+                f"DatasetSpec field status {field_status!r} is not "
+                "user_provided/user_confirmed"
+            )
+        else:
+            reason = (
+                "DatasetSpec has no confirmed experimental_design or "
+                "sample_metadata field"
+            )
+        return {
+            **meta,
+            "status": "unconfirmed",
+            "field_status": field_status,
+            "reason": reason,
+        }
+    meta["field_status"] = field_status
+    source_file = _design_setting(
+        spec_payload, field_name, value_obj, "source_file"
+    )
+    if source_file is not None and not _source_file_matches(
+        str(source_file),
+        group_resolved=resolved,
+        group_sha=group_sha,
+        roots=roots,
+    ):
+        return {
+            **meta,
+            "status": "unconfirmed",
+            "reason": "DatasetSpec source_file does not match group metadata file",
+        }
+
+    try:
+        group_header, group_rows = _read_local_table(resolved)
+    except (OSError, ValueError, UnicodeError, csv.Error) as exc:
+        return {
+            **meta,
+            "status": "invalid",
+            "reason": f"unable to read group metadata table: {exc}",
+        }
+    if not group_header:
+        return {
+            **meta,
+            "status": "invalid",
+            "reason": "group metadata table is empty",
+        }
+    requested_sample_col = _design_setting(
+        spec_payload, field_name, value_obj, "sample_column"
+    )
+    requested_group_col = _design_setting(
+        spec_payload, field_name, value_obj, "group_column"
+    )
+    sample_col = _resolve_group_column(
+        group_header, requested_sample_col, _GROUP_SAMPLE_ALIASES
+    )
+    if sample_col is None:
+        reason = (
+            f"sample column {requested_sample_col!r} not found in group "
+            "metadata table"
+            if requested_sample_col is not None
+            else "missing sample column in group metadata table"
+        )
+        return {**meta, "status": "invalid", "reason": reason}
+    group_col = _resolve_group_column(
+        group_header, requested_group_col, _GROUP_COLUMN_ALIASES
+    )
+    if group_col is None:
+        reason = (
+            f"group column {requested_group_col!r} not found in group "
+            "metadata table"
+            if requested_group_col is not None
+            else "missing group column in group metadata table"
+        )
+        return {
+            **meta,
+            "status": "invalid",
+            "sample_column": sample_col,
+            "reason": reason,
+        }
+    meta["sample_column"] = sample_col
+    meta["group_column"] = group_col
+    sample_index = group_header.index(sample_col)
+    group_index = group_header.index(group_col)
+    width = len(group_header)
+    assignments: dict[str, str] = {}
+    for raw_row in group_rows:
+        cells = [str(cell) for cell in raw_row]
+        if len(cells) < width:
+            cells = cells + [""] * (width - len(cells))
+        sample = cells[sample_index].strip()
+        group = cells[group_index].strip()
+        if not sample or not group:
+            continue
+        assignments[sample] = group
+    if not assignments:
+        return {
+            **meta,
+            "status": "invalid",
+            "reason": "group metadata table has no sample/group assignments",
+        }
+    try:
+        matrix_header, _matrix_rows = _read_local_table(Path(matrix_path))
+    except (OSError, ValueError, UnicodeError, csv.Error) as exc:
+        return {
+            **meta,
+            "status": "invalid",
+            "reason": f"unable to read matrix header for group coverage check: {exc}",
+        }
+    if len(matrix_header) < 2:
+        return {
+            **meta,
+            "status": "invalid",
+            "reason": "matrix has no sample columns for group coverage check",
+        }
+    matrix_samples = [str(sample) for sample in matrix_header[1:]]
+    missing = [sample for sample in matrix_samples if sample not in assignments]
+    if missing:
+        return {
+            **meta,
+            "status": "invalid",
+            "reason": (
+                "group metadata does not cover all matrix samples: "
+                + ", ".join(missing)
+            ),
+        }
+    return {
+        **meta,
+        "status": "confirmed",
+        "assignments": assignments,
+        "reason": None,
+    }
+
+
+def _load_project_and_result(
+    db: Session,
+    *,
+    project_id: str,
+    analysis_result_id: str,
+    store_root: str | Path,
+) -> tuple[Project, AnalysisResult]:
+    project = db.get(Project, project_id)
+    if project is None:
+        raise VisualizationOwnershipError(f"project not found: {project_id}")
+    store = ArtifactStore(store_root)
+    try:
+        result = store.load_result(analysis_result_id)
+    except FileNotFoundError as exc:
+        raise VisualizationOwnershipError(
+            f"analysis result not found: {analysis_result_id}"
+        ) from exc
+    except (OSError, ValueError) as exc:
+        raise VisualizationDataIntegrityError(
+            f"unable to load analysis result {analysis_result_id}: {exc}"
+        ) from exc
+    if result.project_id and result.project_id != project_id:
+        raise VisualizationOwnershipError(
+            f"analysis result {analysis_result_id!r} belongs to project "
+            f"{result.project_id!r}, not {project_id!r}"
+        )
+    return project, result
+
+
+def load_and_validate_pca_source(
+    db: Session,
+    *,
+    project_id: str,
+    analysis_result_id: str,
+    data_ref: VisualizationDataRef | dict[str, Any],
+    store_root: str | Path,
+    allowed_roots: Sequence[str | Path] | None = None,
+) -> ValidatedResultArtifact:
+    """Load a PCA matrix source (artifact or ``input:<key>``) with group gate."""
+    ref = _coerce_data_ref(data_ref)
+    if ref.artifact_id.startswith("input:"):
+        key = ref.artifact_id[len("input:") :]
+        if not key.strip():
+            raise VisualizationOwnershipError(
+                f"invalid input reference {ref.artifact_id!r}"
+            )
+        project, result = _load_project_and_result(
+            db,
+            project_id=project_id,
+            analysis_result_id=analysis_result_id,
+            store_root=store_root,
+        )
+        roots = _allowed_artifact_roots(
+            store_root=store_root,
+            project=project,
+            allowed_roots=allowed_roots,
+        )
+        provenance = result.provenance if isinstance(result.provenance, Mapping) else None
+        if not isinstance(provenance, Mapping):
+            raise VisualizationOwnershipError(
+                f"analysis result {analysis_result_id!r} has no provenance for "
+                f"input reference {ref.artifact_id!r}"
+            )
+        input_paths = provenance.get("input_paths")
+        if not isinstance(input_paths, Mapping) or key not in input_paths:
+            raise VisualizationOwnershipError(
+                f"input reference {ref.artifact_id!r} not found in analysis "
+                f"result {analysis_result_id!r} provenance input_paths"
+            )
+        raw_path = input_paths.get(key)
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise VisualizationOwnershipError(
+                f"input reference {ref.artifact_id!r} has no recorded path"
+            )
+        try:
+            resolved = Path(raw_path).resolve()
+        except OSError as exc:
+            raise VisualizationDataIntegrityError(
+                f"unable to resolve input reference path {raw_path}: {exc}"
+            ) from exc
+        if not any(resolved.is_relative_to(root) for root in roots):
+            raise VisualizationOwnershipError(
+                f"input reference {ref.artifact_id!r} file path {raw_path} is "
+                "outside the allowed project roots"
+            )
+        if not resolved.is_file():
+            raise VisualizationDataIntegrityError(
+                f"input reference {ref.artifact_id!r} file is missing or not a "
+                f"regular file: {raw_path}"
+            )
+        actual = _file_sha256(resolved)
+        input_hashes = provenance.get("input_hashes")
+        if (
+            not isinstance(input_hashes, Mapping)
+            or key not in input_hashes
+            or input_hashes.get(key) in (None, "")
+        ):
+            raise VisualizationDataIntegrityError(
+                f"input reference {ref.artifact_id!r} has no recorded input hash"
+            )
+        recorded_input = normalize_sha256(input_hashes.get(key))
+        if recorded_input is None:
+            raise VisualizationDataIntegrityError(
+                f"input reference {ref.artifact_id!r} has no recorded input hash"
+            )
+        if recorded_input != actual:
+            raise VisualizationStaleError(
+                f"input reference {ref.artifact_id!r} recorded input hash "
+                f"{recorded_input} does not match actual sha256 {actual}"
+            )
+        ref_hash = normalize_sha256(ref.content_hash)
+        if ref_hash is not None and ref_hash != actual:
+            raise VisualizationStaleError(
+                f"data_ref.content_hash {ref_hash} does not match input "
+                f"{ref.artifact_id!r} actual sha256 {actual}"
+            )
+        artifact = ArtifactRecord(
+            artifact_id=ref.artifact_id,
+            name=key,
+            file_path=str(resolved),
+            checksum=actual,
+        )
+        validated = ValidatedResultArtifact(
+            result=result,
+            artifact=artifact,
+            artifact_path=resolved,
+            sha256=actual,
+        )
+        matrix_path = resolved
+        matrix_origin = ref.artifact_id
+    else:
+        validated = load_and_validate_result_artifact(
+            db,
+            project_id=project_id,
+            analysis_result_id=analysis_result_id,
+            data_ref=ref,
+            store_root=store_root,
+            allowed_roots=allowed_roots,
+        )
+        project = db.get(Project, project_id)
+        if project is None:
+            raise VisualizationOwnershipError(f"project not found: {project_id}")
+        roots = _allowed_artifact_roots(
+            store_root=store_root,
+            project=project,
+            allowed_roots=allowed_roots,
+        )
+        matrix_path = validated.artifact_path
+        matrix_origin = "artifact"
+    group = _resolve_group_provenance(
+        db,
+        project_id=project.id,
+        result=validated.result,
+        matrix_path=matrix_path,
+        roots=roots,
+    )
+    return ValidatedResultArtifact(
+        result=validated.result,
+        artifact=validated.artifact,
+        artifact_path=validated.artifact_path,
+        sha256=validated.sha256,
+        metadata={
+            "pca": {
+                "matrix_origin": matrix_origin,
+                "group": group,
+            }
+        },
+    )
+
+
+def load_and_validate_visualization_source(
+    db: Session,
+    *,
+    project_id: str,
+    chart_type: str,
+    analysis_result_id: str,
+    data_ref: VisualizationDataRef | dict[str, Any],
+    store_root: str | Path,
+    allowed_roots: Sequence[str | Path] | None = None,
+) -> ValidatedResultArtifact:
+    """Load chart source data; PCA resolves matrix/group provenance."""
+    if str(chart_type or "").strip() == "pca":
+        return load_and_validate_pca_source(
+            db,
+            project_id=project_id,
+            analysis_result_id=analysis_result_id,
+            data_ref=data_ref,
+            store_root=store_root,
+            allowed_roots=allowed_roots,
+        )
+    return load_and_validate_result_artifact(
+        db,
+        project_id=project_id,
+        analysis_result_id=analysis_result_id,
+        data_ref=data_ref,
+        store_root=store_root,
+        allowed_roots=allowed_roots,
     )
 
 
