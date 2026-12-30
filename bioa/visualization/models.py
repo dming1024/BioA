@@ -7,6 +7,7 @@ persistence service; those belong to later work packages.
 
 from __future__ import annotations
 
+import math
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -98,7 +99,15 @@ class ReferenceLines(BaseModel):
             return None
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("reference line thresholds must be numeric or None")
-        return float(value)
+        try:
+            number = float(value)
+        except OverflowError as exc:
+            raise ValueError(
+                "reference line thresholds must be finite numbers"
+            ) from exc
+        if not math.isfinite(number):
+            raise ValueError("reference line thresholds must be finite numbers")
+        return number
 
     @field_validator("padj_threshold")
     @classmethod

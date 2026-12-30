@@ -1,4 +1,5 @@
-"""WP2-B Task 1-2: annotation schema, operation taxonomy, patch allowlist."""
+"""WP2-B Tasks 1-4: annotation schema, operation taxonomy, patch allowlist,
+intent schema/parser, and apply-intent integration."""
 
 from __future__ import annotations
 
@@ -1894,4 +1895,231 @@ def test_wp0_style_spec_and_model_copy_annotations_remain_compatible():
     assert ref_applied.filters.display_only == {
         "min_abs_logfc": 0.5,
         "max_padj": 0.01,
+    }
+
+
+# --- Final review fix-wave regression tests ---
+
+
+def test_threshold_from_to_phrases_pick_new_value():
+    cases = [
+        (
+            "把阈值线从 0.05 改成 0.01",
+            VisualizationOperation.ANNOTATION_UPDATE,
+            {"annotations.reference_lines.padj_threshold": 0.01},
+        ),
+        (
+            "只显示 padj 从 0.05 改为 0.01 的点",
+            VisualizationOperation.DISPLAY_FILTER,
+            {"filters.display_only.max_padj": 0.01},
+        ),
+        (
+            "参考线 logFC 从 2 改成 1.5",
+            VisualizationOperation.ANNOTATION_UPDATE,
+            {"annotations.reference_lines.logfc_threshold": 1.5},
+        ),
+        (
+            "只显示 |logFC| 从 2 调到 1.5 的点",
+            VisualizationOperation.DISPLAY_FILTER,
+            {"filters.display_only.min_abs_logfc": 1.5},
+        ),
+    ]
+    for text, operation, patch in cases:
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.operation is operation, text
+        assert intent.needs_clarification is False, text
+        assert intent.patch == patch, text
+
+
+def test_title_payload_does_not_trigger_style_detection():
+    cases = {
+        "把标题改成 Cell": "Cell",
+        "把标题改成 Nature": "Nature",
+        "把标题改成 Dark": "Dark",
+        "标题改成 Minimal": "Minimal",
+    }
+    for text, title in cases.items():
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.operation is VisualizationOperation.STYLE_UPDATE, text
+        assert intent.patch == {"style.title": title}, text
+
+    assert parse_visualization_intent(
+        "换个 nature 风格", chart_type="volcano"
+    ).patch == {"style.theme": "nature", "style.palette": "npg"}
+    for text in ("cell 风格", "cell 主题"):
+        assert parse_visualization_intent(text, chart_type="volcano").patch == {
+            "style.theme": "cell"
+        }, text
+    assert parse_visualization_intent(
+        "深色背景", chart_type="volcano"
+    ).patch == {"style.theme": "dark", "style.background": "dark"}
+    assert parse_visualization_intent(
+        "viridis 配色", chart_type="volcano"
+    ).patch == {"style.palette": "viridis"}
+    assert parse_visualization_intent(
+        "lancet 风格", chart_type="volcano"
+    ).patch == {"style.theme": "lancet", "style.palette": "lancet"}
+
+
+def test_control_selectors_require_restore_verb_and_do_not_preempt_list_export():
+    list_versions = parse_visualization_intent(
+        "查看版本 2", chart_type="volcano"
+    )
+    assert list_versions.control is VisualizationControl.LIST_VERSIONS
+    assert list_versions.operation is None
+    assert list_versions.control_args == {}
+
+    exported = parse_visualization_intent("导出 v2 图表", chart_type="volcano")
+    assert exported.control is VisualizationControl.EXPORT
+    assert exported.operation is None
+    assert exported.control_args == {"format": "svg"}
+
+    for text in ("查看第2版", "版本 2"):
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.control is not VisualizationControl.RESTORE_VERSION, text
+        assert intent.patch == {}, text
+        assert "version_number" not in intent.control_args, text
+        assert intent.control in (None, VisualizationControl.LIST_VERSIONS), text
+
+    for text in ("撤销", "恢复到上一个版本", "上一个版本", "上一版"):
+        restore = parse_visualization_intent(text, chart_type="volcano")
+        assert restore.control is VisualizationControl.RESTORE_VERSION, text
+        assert restore.control_args == {"previous": True}, text
+        assert restore.patch == {}, text
+
+
+def test_grid_and_rotation_negations_handle_both_word_orders():
+    for text in (
+        "不显示网格",
+        "取消网格",
+        "不要网格",
+        "网格不显示",
+        "网格不要显示",
+        "no grid",
+        "remove grid",
+    ):
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.operation is VisualizationOperation.STYLE_UPDATE, text
+        assert intent.patch.get("style.show_grid") is False, text
+
+    for text in (
+        "标签不旋转",
+        "标签不要旋转",
+        "不要旋转标签",
+        "不旋转",
+        "no rotation",
+        "horizontal labels",
+    ):
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.operation is VisualizationOperation.STYLE_UPDATE, text
+        assert intent.patch.get("style.label_rotation") is False, text
+
+    for text in ("显示网格", "旋转标签", "label_rotation true"):
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.operation is VisualizationOperation.STYLE_UPDATE, text
+        if "网格" in text:
+            assert intent.patch.get("style.show_grid") is True, text
+        else:
+            assert intent.patch.get("style.label_rotation") is True, text
+
+
+def test_reference_lines_reject_non_finite_and_huge_int():
+    for bad in (float("inf"), float("-inf"), float("nan"), 10**400, -(10**400)):
+        with pytest.raises(ValidationError):
+            ReferenceLines(padj_threshold=bad)
+        with pytest.raises(ValidationError):
+            ReferenceLines(logfc_threshold=bad)
+        with pytest.raises(ValidationError):
+            VisualizationAnnotations.model_validate(
+                {"reference_lines": {"padj_threshold": bad}}
+            )
+
+
+def test_validate_intent_and_parse_metadata_errors_raise_patch_error():
+    intent = VisualizationIntent(
+        operation="STYLE_UPDATE",
+        patch={"style.title": "ok"},
+        confidence=0.5,
+        target_visualization_id="viz-1",
+    )
+    for bad in (
+        intent.model_copy(update={"confidence": 1.5}),
+        intent.model_copy(update={"confidence": float("nan")}),
+        intent.model_copy(update={"target_visualization_id": "   "}),
+        intent.model_copy(
+            update={"needs_clarification": True, "clarification_question": None}
+        ),
+    ):
+        with pytest.raises(VisualizationPatchError):
+            validate_intent(bad, chart_type="volcano")
+        with pytest.raises(VisualizationPatchError):
+            apply_intent(_valid_spec(), bad)
+
+    for kwargs in (
+        {"confidence": 1.5},
+        {"confidence": float("nan")},
+        {"target_visualization_id": "   "},
+    ):
+        with pytest.raises(VisualizationPatchError):
+            parse_visualization_intent(
+                "把标题改成测试", chart_type="volcano", **kwargs
+            )
+
+
+def test_spec_issues_rejects_bool_and_non_finite_display_only():
+    for key in ("max_padj", "min_abs_logfc"):
+        for bad in (
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            10**400,
+        ):
+            spec = _valid_spec(filters={"display_only": {key: bad}})
+            assert spec_issues(spec), (key, bad)
+            with pytest.raises(VisualizationSpecError):
+                validate_visualization_spec(spec)
+    assert (
+        spec_issues(
+            _valid_spec(
+                filters={"display_only": {"max_padj": 0.05, "min_abs_logfc": 1}}
+            )
+        )
+        == []
+    )
+
+
+def test_cancel_highlight_scientific_notation_and_shared_threshold_value():
+    cleared = parse_visualization_intent("取消 highlight", chart_type="volcano")
+    assert cleared.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert cleared.patch == {"annotations.highlight_genes": []}
+
+    for text, value in (
+        ("只显示 padj < 1e-5 的点", 1e-5),
+        ("只显示 padj < 2.5e-3 的点", 2.5e-3),
+    ):
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert intent.patch == {"filters.display_only.max_padj": value}, text
+
+    for text in (
+        "把 padj 和 logFC 阈值都改成 0.05",
+        "把参考线 padj 和 logFC 阈值都改成 0.05",
+        "只显示 padj 和 logFC 阈值都改成 0.05 的点",
+    ):
+        shared = parse_visualization_intent(text, chart_type="volcano")
+        assert shared.needs_clarification is True, text
+        assert shared.operation is None, text
+        assert shared.control is None, text
+        assert shared.patch == {}, text
+        assert shared.clarification_question, text
+
+    separate = parse_visualization_intent(
+        "把参考线 padj 改成 0.01，logFC 阈值改成 2", chart_type="volcano"
+    )
+    assert separate.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert separate.patch == {
+        "annotations.reference_lines.padj_threshold": 0.01,
+        "annotations.reference_lines.logfc_threshold": 2.0,
     }

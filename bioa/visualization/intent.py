@@ -26,6 +26,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -276,7 +277,14 @@ def validate_intent(
         raise VisualizationPatchError(
             f"intent must be a VisualizationIntent, got {type(intent).__name__}"
         )
-    validated = VisualizationIntent.model_validate(intent.model_dump(mode="python"))
+    try:
+        validated = VisualizationIntent.model_validate(
+            intent.model_dump(mode="python")
+        )
+    except ValidationError as exc:
+        raise VisualizationPatchError(
+            f"invalid visualization intent: {exc}"
+        ) from exc
     op = validated.operation
     if op in EXECUTABLE_OPERATIONS:
         if validated.needs_clarification:
@@ -352,7 +360,12 @@ _CLARIFICATION_MIXED = "你是想调整图表样式还是基因标注？请每�
 
 
 def _intent_with_meta(meta: dict[str, Any], **kwargs: Any) -> VisualizationIntent:
-    return VisualizationIntent(**kwargs, **meta)
+    try:
+        return VisualizationIntent(**kwargs, **meta)
+    except ValidationError as exc:
+        raise VisualizationPatchError(
+            f"invalid visualization intent metadata: {exc}"
+        ) from exc
 
 
 # --- control intents -------------------------------------------------------
@@ -363,20 +376,24 @@ _LIST_VERSIONS_RE = re.compile(
     re.IGNORECASE,
 )
 _RESTORE_PREVIOUS_RE = re.compile(
-    r"恢复到?\s*上一版(?:本)?|回到\s*上一版(?:本)?|撤销上一步|"
+    r"(?:恢复(?:到)?|还原(?:到)?|回到)\s*(?:上)?一(?:个)?版(?:本)?|"
+    r"上一(?:个)?版(?:本)?|"
+    r"撤销\s*(?:上一步|上一次|上一个版本|上一版)|"
+    r"撤销\s*(?=$|[。.!！?？])|"
     r"(?<![a-z])undo(?![a-z])|"
     r"restore\s+(?:the\s+)?(?:previous|last)(?:\s+version)?",
     re.IGNORECASE,
 )
 _RESTORE_VERSION_ID_RE = re.compile(
-    r"(?:恢复(?:到)?|restore(?:\s+to)?)\s*(vviz-[0-9a-fA-F]+)",
+    r"(?:恢复(?:到)?|还原(?:到)?|回到|restore(?:\s+to)?)\s*"
+    r"(vviz-[0-9a-fA-F]+)",
     re.IGNORECASE,
 )
 _RESTORE_VERSION_NUMBER_RE = re.compile(
-    r"恢复(?:到)?\s*第?\s*(\d+)\s*版|"
-    r"(?<![a-z])versions?\s*(\d+)(?![0-9])|"
-    r"版本\s*(\d+)|"
-    r"(?<![a-z0-9])v(\d+)(?![0-9a-z])",
+    r"(?:恢复(?:到)?|还原(?:到)?|回到)\s*"
+    r"(?:第\s*(\d+)\s*版(?:本)?|版本\s*(\d+)|v(\d+)(?![0-9a-z]))|"
+    r"(?<![a-z])restore(?![a-z])(?:\s+to)?\s*"
+    r"(?:version\s+)?v?(\d+)(?![0-9a-z])",
     re.IGNORECASE,
 )
 _EXPORT_VERB_RE = re.compile(r"导出|(?<![a-z])export(?![a-z])", re.IGNORECASE)
@@ -418,18 +435,6 @@ def _parse_control_intent(
             control=VisualizationControl.RESTORE_VERSION,
             control_args={"previous": True},
         )
-    version_number_match = _RESTORE_VERSION_NUMBER_RE.search(raw)
-    if version_number_match is not None:
-        number = next(
-            int(group)
-            for group in version_number_match.groups()
-            if group is not None
-        )
-        return _intent_with_meta(
-            meta,
-            control=VisualizationControl.RESTORE_VERSION,
-            control_args={"version_number": number},
-        )
     if _LIST_VERSIONS_RE.search(raw):
         return _intent_with_meta(
             meta, control=VisualizationControl.LIST_VERSIONS
@@ -444,6 +449,18 @@ def _parse_control_intent(
             meta,
             control=VisualizationControl.EXPORT,
             control_args={"format": fmt},
+        )
+    version_number_match = _RESTORE_VERSION_NUMBER_RE.search(raw)
+    if version_number_match is not None:
+        number = next(
+            int(group)
+            for group in version_number_match.groups()
+            if group is not None
+        )
+        return _intent_with_meta(
+            meta,
+            control=VisualizationControl.RESTORE_VERSION,
+            control_args={"version_number": number},
         )
     if _CREATE_VERB_RE.search(raw) and not _CREATE_EXCLUDE_RE.search(lowered):
         for chart_type, pattern in _CHART_TARGET_PATTERNS:
@@ -543,9 +560,27 @@ _DISPLAY_FILTER_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 _NUMBER_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])-?(?:\d+(?:\.\d+)?|\.\d+)(?![A-Za-z0-9_])"
+    r"(?<![A-Za-z0-9_.])-?(?:\d+(?:\.\d+)?|\.\d+)"
+    r"(?:[eE][+-]?\d+)?(?![A-Za-z0-9_])"
 )
 _PERCENT_AFTER_RE = re.compile(r"\s*%")
+_FROM_PREFIX_RE = re.compile(
+    r"(?:从|(?<![a-z])from(?![a-z]))\s*$", re.IGNORECASE
+)
+_CHANGE_PREFIX_RE = re.compile(
+    r"(?:改成|改为|调成|调到|设为|设成|调整到|调整成|修改为|修改成|"
+    r"换为|换成|变更为|变成|到|为|(?<![a-z])to(?![a-z]))\s*$",
+    re.IGNORECASE,
+)
+
+
+def _number_rank(lowered: str, num_start: int) -> int:
+    prefix = lowered[max(0, num_start - 16) : num_start]
+    if _FROM_PREFIX_RE.search(prefix):
+        return 2
+    if _CHANGE_PREFIX_RE.search(prefix):
+        return 0
+    return 1
 
 
 def _find_numbers(text: str) -> list[tuple[float, int, int]]:
@@ -610,6 +645,17 @@ def _nearest_cue(
     return kind, distance
 
 
+def _preferred_number(
+    lowered: str, numbers: list[tuple[float, int, int]]
+) -> float:
+    # Prefer the target of a change phrase over an old value after 从/from;
+    # ties keep the first occurrence.
+    best = min(
+        numbers, key=lambda item: _number_rank(lowered, item[1])
+    )
+    return best[0]
+
+
 def _extract_threshold_values(lowered: str) -> dict[str, float]:
     numbers = _find_numbers(lowered)
     if not numbers:
@@ -617,13 +663,14 @@ def _extract_threshold_values(lowered: str) -> dict[str, float]:
     padj_cues = [(m.start(), m.end()) for m in _PADJ_CUE_RE.finditer(lowered)]
     logfc_cues = [(m.start(), m.end()) for m in _LOGFC_CUE_RE.finditer(lowered)]
     if not padj_cues and not logfc_cues:
-        value = numbers[0][0]
+        value = _preferred_number(lowered, numbers)
         return {_generic_threshold_key(lowered, value): value}
 
     cues = [("padj", start, end) for start, end in padj_cues]
     cues.extend(("logfc", start, end) for start, end in logfc_cues)
-    best: dict[str, tuple[int, float]] = {}
+    best: dict[str, tuple[int, int, float]] = {}
     for value, num_start, num_end in numbers:
+        rank = _number_rank(lowered, num_start)
         clause_start, clause_end = _clause_bounds(lowered, num_start, num_end)
         clause_cues = [
             cue
@@ -633,8 +680,12 @@ def _extract_threshold_values(lowered: str) -> dict[str, float]:
         if not clause_cues:
             clause_text = lowered[clause_start:clause_end]
             generic_key = _generic_threshold_key(clause_text, value)
-            if generic_key not in best:
-                best[generic_key] = (0, value)
+            current_generic = best.get(generic_key)
+            if current_generic is None or (rank, 0) < (
+                current_generic[0],
+                current_generic[1],
+            ):
+                best[generic_key] = (rank, 0, value)
             continue
         # Prefer the cue that precedes the number (the usual phrasing
         # "padj < 0.05", "logFC > 2"); fall back to a following cue.
@@ -669,13 +720,14 @@ def _extract_threshold_values(lowered: str) -> dict[str, float]:
         ):
             continue
         current = best.get(nearest_kind)
-        if current is None or nearest_distance < current[0]:
-            best[nearest_kind] = (nearest_distance, value)
+        candidate = (rank, nearest_distance, value)
+        if current is None or candidate[:2] < current[:2]:
+            best[nearest_kind] = candidate
     if best:
-        return {kind: value for kind, (_distance, value) in best.items()}
+        return {kind: value for kind, (_rank, _distance, value) in best.items()}
 
     # Explicit cue present but no number within the proximity window.
-    value = numbers[0][0]
+    value = _preferred_number(lowered, numbers)
     if padj_cues and not logfc_cues:
         return {"padj": value}
     if logfc_cues and not padj_cues:
@@ -712,6 +764,18 @@ def _parse_threshold_intent(
         )
     values = _extract_threshold_values(lowered)
     if not values:
+        return _intent_with_meta(
+            meta,
+            needs_clarification=True,
+            clarification_question=_CLARIFICATION_THRESHOLD,
+        )
+    if (
+        _PADJ_CUE_RE.search(lowered)
+        and _LOGFC_CUE_RE.search(lowered)
+        and len(values) < 2
+    ):
+        # e.g. "把 padj 和 logFC 阈值都改成 0.05": one shared value for two
+        # keys must not silently drop one key.
         return _intent_with_meta(
             meta,
             needs_clarification=True,
@@ -831,6 +895,13 @@ _ROLE_COLOR_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 
+_TITLE_RE = re.compile(
+    r"(?:标题|(?<![a-z])title(?![a-z]))\s*"
+    r"(?:改成|改为|设为|设置为|换成|为|[:：=])\s*([^，,;；。\n]+)",
+    re.IGNORECASE,
+)
+
+
 def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
@@ -859,9 +930,7 @@ def _detect_palette(
         alias_match = bool(alias and re.search(alias, lowered))
         if not (name_match or alias_match):
             continue
-        if name == "heat" and not palette_cue and not alias_match:
-            continue
-        if name in STYLE_THEMES and not palette_cue and theme == name:
+        if name_match and not alias_match and not palette_cue:
             continue
         return name
     return None
@@ -899,6 +968,23 @@ def _extract_style_patch(
         else StyleSpec()
     )
 
+    # Extract the title first and mask its span so title text such as
+    # "Cell", "Nature", "Dark" or "Minimal" never triggers style detection.
+    title_match = _TITLE_RE.search(raw)
+    title_value: str | None = None
+    masked_raw = raw
+    if title_match is not None:
+        candidate = title_match.group(1).strip().strip("\"'“”‘’「」")
+        if candidate:
+            title_value = candidate
+        masked_raw = (
+            raw[: title_match.start()]
+            + " " * (title_match.end() - title_match.start())
+            + raw[title_match.end() :]
+        )
+    masked_lowered = masked_raw.lower()
+    lowered = masked_lowered
+
     # --- theme / palette -------------------------------------------------
     theme = _detect_theme(lowered)
     palette_cue = bool(
@@ -914,7 +1000,7 @@ def _extract_style_patch(
             re.IGNORECASE,
         )
     )
-    if theme is not None and (theme_cue or palette is None):
+    if theme is not None and theme_cue:
         patch["style.theme"] = theme
         if theme == "dark":
             patch["style.background"] = "dark"
@@ -1026,6 +1112,8 @@ def _extract_style_patch(
     # --- label rotation --------------------------------------------------
     if re.search(
         r"(?:不要|不用|取消|去掉|关闭)\s*(?:旋转|倾斜)|"
+        r"不(?:要|用)?\s*(?:旋转|倾斜)|"
+        r"(?:标签|标注).{0,3}不(?:要|用)?\s*(?:旋转|倾斜)|"
         r"(?:no|without)\s+rotat|horizontal\s+labels",
         lowered,
     ):
@@ -1037,8 +1125,10 @@ def _extract_style_patch(
 
     # --- grid ------------------------------------------------------------
     if re.search(
-        r"(?:不要|去掉|关闭|隐藏|无|移除)\s*(?:显示)?\s*网格|"
-        r"网格\s*(?:去掉|关闭|隐藏|移除)|"
+        r"(?:不要|不用|不显示|不|取消|去掉|关闭|隐藏|无|移除)"
+        r"\s*(?:显示)?\s*网格|"
+        r"网格\s*(?:不(?:显示|要|用)|取消|去掉|关闭|隐藏|移除)|"
+        r"(?:网格|grid).{0,2}不(?:显示|要|用)|"
         r"(?:no|without|remove)\s+grid|grid\s*off",
         lowered,
     ):
@@ -1083,16 +1173,8 @@ def _extract_style_patch(
         )
 
     # --- title -----------------------------------------------------------
-    m = re.search(
-        r"(?:标题|(?<![a-z])title(?![a-z]))\s*"
-        r"(?:改成|改为|设为|设置为|换成|为|[:：=])\s*([^，,;；。\n]+)",
-        raw,
-        re.IGNORECASE,
-    )
-    if m:
-        title = m.group(1).strip().strip("\"'“”‘’「」")
-        if title:
-            patch["style.title"] = title
+    if title_value:
+        patch["style.title"] = title_value
 
     # --- clutter ---------------------------------------------------------
     if re.search(
@@ -1104,14 +1186,14 @@ def _extract_style_patch(
         patch["style.label_rotation"] = True
 
     # --- role colors -----------------------------------------------------
-    patch.update(_extract_role_colors(raw))
+    patch.update(_extract_role_colors(masked_raw))
     return patch
 
 
 # --- annotation highlights -------------------------------------------------
 
 _CLEAR_HIGHLIGHT_RE = re.compile(
-    r"(?:取消|去掉|不要|清除|移除|停止)\s*(?:标注|标记|高亮|标出)|"
+    r"(?:取消|去掉|不要|清除|移除|停止)\s*(?:标注|标记|高亮|标出|highlight)|"
     r"unhighlight|clear\s+highlights?|no\s+highlights?",
     re.IGNORECASE,
 )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -88,14 +89,24 @@ def spec_issues(spec: VisualizationSpec) -> list[str]:
     except ValidationError as exc:
         issues.append(f"invalid annotations: {exc}")
     for key, value in spec.filters.display_only.items():
-        if key in ("min_abs_logfc", "max_padj") and not isinstance(value, (int, float)):
+        if key not in ("min_abs_logfc", "max_padj"):
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             issues.append(f"filters.display_only.{key} must be numeric")
-        elif key == "max_padj" and isinstance(value, (int, float)):
-            if not (0.0 <= float(value) <= 1.0):
-                issues.append("filters.display_only.max_padj must be within [0, 1]")
-        elif key == "min_abs_logfc" and isinstance(value, (int, float)):
-            if float(value) < 0.0:
-                issues.append("filters.display_only.min_abs_logfc must be >= 0")
+            continue
+        try:
+            number = float(value)
+        except OverflowError:
+            issues.append(
+                f"filters.display_only.{key} must be a finite number"
+            )
+            continue
+        if not math.isfinite(number):
+            issues.append(f"filters.display_only.{key} must be a finite number")
+        elif key == "max_padj" and not (0.0 <= number <= 1.0):
+            issues.append("filters.display_only.max_padj must be within [0, 1]")
+        elif key == "min_abs_logfc" and number < 0.0:
+            issues.append("filters.display_only.min_abs_logfc must be >= 0")
     return issues
 
 
