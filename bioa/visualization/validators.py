@@ -2,15 +2,43 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from pydantic import ValidationError
 
+from bioa.visualization.errors import VisualizationDataIntegrityError
 from bioa.visualization.models import (
     SUPPORTED_CHART_TYPES,
     VISUALIZATION_SPEC_SCHEMA_VERSION,
     VisualizationSpec,
 )
+
+_SHA256_PREFIX = "sha256:"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def normalize_sha256(value: str | None) -> str | None:
+    """Normalize a SHA-256 digest to lowercase ``sha256:<hex>``.
+
+    ``None`` and ``""`` mean "absent" and return ``None``.  Bare 64-character
+    hex digests and ``sha256:``-prefixed digests are accepted.  Any other
+    non-empty value raises :class:`VisualizationDataIntegrityError`.
+    """
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise VisualizationDataIntegrityError(
+            f"sha256 digest must be a string or None, got {type(value).__name__}"
+        )
+    digest = value
+    if digest[: len(_SHA256_PREFIX)].lower() == _SHA256_PREFIX:
+        digest = digest[len(_SHA256_PREFIX) :]
+    elif ":" in digest:
+        raise VisualizationDataIntegrityError(f"malformed sha256 digest: {value!r}")
+    if not _SHA256_HEX_RE.fullmatch(digest):
+        raise VisualizationDataIntegrityError(f"malformed sha256 digest: {value!r}")
+    return _SHA256_PREFIX + digest.lower()
 
 
 class VisualizationSpecError(ValueError):

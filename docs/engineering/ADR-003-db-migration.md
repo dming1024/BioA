@@ -12,8 +12,11 @@
    additive changes.
 2. Schema versions are described by explicit **frozen snapshots** in
    `SCHEMA_SNAPSHOTS: dict[int, dict[str, tuple[str, ...]]]` (version → frozen
-   table/column schema). Each version owns an independent copy; older snapshots
-   are never rewritten when ORM models grow.
+   table/column schema). Snapshots are versioned dictionaries of immutable
+   column tuples; a new version shallow-copies the previous mapping and adds
+   or overrides entries (v2 is `{**BASELINE_SCHEMA, ...}`, so unchanged tables
+   share tuple objects with v1). Older snapshot entries are never rewritten
+   when ORM models grow.
    - **v1** (`BASELINE_SCHEMA`, 17 tables) is the original baseline:
      `projects`, `project_files`, `tasks`, `conversation_messages`,
      `scientific_contexts`, `context_revisions`, `data_inspections`, `skills`,
@@ -36,10 +39,12 @@
    columns cannot make an existing v1/v2 database fail validation before its
    migrations run.
 4. Snapshot coverage is validated at the start of every `migrate_database()`
-   call (`_validate_snapshot_coverage()`): snapshots must cover every version
-   `1..CURRENT_SCHEMA_VERSION`, and exactly one migration must be registered
-   for each target version `2..CURRENT_SCHEMA_VERSION`. Missing or duplicate
-   migrations/snapshots raise `SchemaMigrationError`.
+   call (`_validate_snapshot_coverage()`): a snapshot entry must exist for
+   every version `1..CURRENT_SCHEMA_VERSION`, and exactly one migration must be
+   registered for each target version `2..CURRENT_SCHEMA_VERSION`. Missing
+   snapshot entries and missing or duplicate migrations raise
+   `SchemaMigrationError` (duplicate snapshot keys cannot occur in a Python
+   dict literal and are not separately detected).
 5. Initialization/migration behavior in `init_runtime()`:
    - **Fresh DB** (no user tables): create the frozen v1 `BASELINE_DDL`
      baseline and set `user_version = 1`, then apply every registered migration

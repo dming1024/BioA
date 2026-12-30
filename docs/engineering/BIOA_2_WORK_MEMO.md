@@ -21,7 +21,7 @@
 - **Task B AnalysisResult 不可变：** `ArtifactStore.save_result` 写一次保护；旧结果兼容读取；`rerender` 不再修改 AnalysisResult。
 - **Task C 可视化领域基础：** `bioa/visualization/` 最小 `VisualizationSpec` + 校验 + 旧 `bioa.visual_metadata/v1` reader。
 - **Task D 数据库迁移基础：** `PRAGMA user_version` + 有序迁移 runner；fresh/legacy 分离；不修改真实 `data/bioa.db`。
-- **Task E 兼容性测试：** 24 个新增测试覆盖全部 10 项要求。
+- **Task E 兼容性测试：** 25 个新增测试覆盖全部 10 项要求。
 
 ### Session C — WP1 Scientific Validation Framework（已完成）
 - **验证级别模型：** `bioa/validation/validation_levels.py` 定义 L0–L4（Prototype/Functional/Statistical/External dataset/Expert reviewed）及有效状态 `VALID` / `STALE` / `FAILED` / `NOT_VALIDATED`；`parse_level` / `level_rank` / `level_at_least` / `levels_up_to`。
@@ -46,7 +46,7 @@
   - 新增并发测试：同 `result_id` 多线程（独立 store 实例）仅一个成功、其余抛 `ResultImmutabilityError`；不同 `result_id` 多线程全部成功且 index 不丢失；直接 `AnalysisResult.save` 竞态独占；多进程同/不同 `result_id`；index 写入失败回滚且重试成功；硬链接不支持时的 `O_EXCL` 回退。
 - **Blocker 2 — 版本化迁移**：
   - `bioa/db/migrations.py` 定义显式冻结的 v1 baseline：`BASELINE_SCHEMA`（17 表列清单）与 `BASELINE_DDL`（17 表 DDL）；`BASELINE_SCHEMA_VERSION = 1`。
-  - `validate_schema(engine, version=...)` 按实际/目标版本校验：v0/v1 用冻结 baseline，>1 用当前 ORM metadata（兼容未来新增 ORM 表/列）；legacy v0 先按 v1 baseline 校验再标记 1；迁移前按当前版本校验、迁移后再校验目标版本。
+  - `validate_schema(engine, version=...)` 按实际/目标版本校验：v0/v1 用冻结 baseline，>1 原本用当前 ORM metadata（已在 WP2-A 改为版本化冻结快照 `SCHEMA_SNAPSHOTS`，见 Session WP2-A）；legacy v0 先按 v1 baseline 校验再标记 1；迁移前按当前版本校验、迁移后再校验目标版本。
   - fresh DB 用 `BASELINE_DDL` 建 v1 baseline 并写 `user_version=1`，再按序执行已注册迁移（每个迁移在同一事务内更新 `user_version`），不再 `create_all()` 最新 metadata 直接跳到 `CURRENT_SCHEMA_VERSION`。
   - 新增测试：显式 baseline schema 与 fresh v1 DB 一致；v1 DB + 未来 ORM 表 + migration v2 成功迁移且数据保留；legacy v0 + 未来 ORM 表；fresh DB 多版本迁移按序执行/幂等/基线先创建。
 - **WP1 改进**：
@@ -78,7 +78,13 @@
 - **Task 4 — ownership/integrity 校验与初始 v1 publisher gate**（`449ea34`）：
   - `bioa/visualization/service.py`：`load_and_validate_result_artifact` 校验 project 存在、result 属于 project、artifact 属于 result、文件存在且为普通文件、分块计算 SHA-256；recorded checksum 与 `data_ref.content_hash` 同时缺失或 recorded 不匹配抛 `VisualizationDataIntegrityError`，`data_ref.content_hash` 不匹配抛 `VisualizationStaleError`，所有权失败抛 `VisualizationOwnershipError`；`normalize_sha256` 接受裸 hex / `sha256:` 前缀并规范为小写。
   - `create_initial_visualization`：先校验 ownership/integrity 与 spec，预生成 `version_id`，在**任何 DB 写入之前**调用注入的 `publisher(PublicationRequest)`；publisher 异常原样传播，返回类型/字段非法抛 `VisualizationValidationError`，均不留 DB 行且可重试；成功后以同一 `version_id` 持久化 visualization 与不可变 v1。未提供 `analysis_result_id` 时从 `data_ref.artifact_id` 推断（未知/歧义抛 `VisualizationOwnershipError`）。
-- **文件改动（WP2-A）：** `bioa/db/migrations.py`、`bioa/db/models.py`、`bioa/visualization/{errors.py,versioning.py,service.py,models.py,__init__.py}`、`tests/test_db_migrations.py`、`tests/test_wp2_{persistence,concurrency,service}.py`、`docs/engineering/{ADR-002,ADR-003,BIOA_2_WORK_MEMO}.md`。
+- **文件改动（WP2-A）：** `bioa/db/migrations.py`、`bioa/db/models.py`、`bioa/visualization/{errors.py,versioning.py,service.py,validators.py,models.py,__init__.py}`、`tests/test_db_migrations.py`、`tests/test_wp2_{persistence,concurrency,service}.py`、`docs/engineering/{ADR-002,ADR-003,BIOA_2_WORK_MEMO}.md`。
+- **Final review fix wave（2026-12-30）：**
+  - Ownership 路径 containment：`load_and_validate_result_artifact` 在解析 symlink 后要求 artifact 路径位于 `store_root`、项目 `data_root` 或显式 `allowed_roots` 之内（拒绝跨项目路径、`../` 与 symlink escape）；`load_and_validate_result_artifact` / `create_initial_visualization` 新增向后兼容的可选 `allowed_roots` 参数。
+  - `data_ref.content_hash` 持久化规范化：service 与 repository 写路径均将合法 bare/uppercase hash 规范为小写 `sha256:<hex>` 并返回副本（不修改调用方 spec）。
+  - 推断路径的损坏 artifact metadata/index 读取错误包装为 `VisualizationDataIntegrityError`；未知或歧义 artifact 仍抛 `VisualizationOwnershipError`。
+  - 新增并发测试：`create_visualization` + `create_version` 竞争无孤儿版本/错误 current 指针；并发重复 `create_visualization` 仅一个成功、其余验证错误且无孤儿行。
+  - 新增测试后聚焦计数更新为 83（迁移 17 + WP0 兼容 25 + WP2 持久化 18 + 并发 8 + service 15）。
 - **限制（WP2-A 范围外）：** 真实渲染器与 staged filesystem publication（唯一 staging 渲染 → hash/校验 → 提交、孤儿清理）属于 **WP2-C1**；operation/intent taxonomy 与 spec patch 属于 WP2-B；agent/TUI/历史/导出路由属于 WP2-D；`bioa/presentation/rerender.py` 行为未改。WP2-B/C/D 尚未开始，真实 `data/bioa.db` 未被读取或修改。
 
 ---
@@ -290,7 +296,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 .venv/bin/python -m pytest -q --tb=short \
   tests/test_db_migrations.py tests/test_wp0_compatibility.py \
   tests/test_wp2_persistence.py tests/test_wp2_concurrency.py tests/test_wp2_service.py
-# 75 passed in 10.80s
+# 83 passed in 12.46s
 
 .venv/bin/python -m bioa.cli --audit-skills --json
 # exit 0: ok=true, n_skills=27, n_errors=0, n_warnings=0
@@ -299,7 +305,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 # exit 0: total=8, passed=8, all metrics 1.0
 ```
 
-- 聚焦测试实际计数：迁移 17 + WP0 兼容 24 + WP2 持久化 17 + 并发 6 + service 10（合计 75，0 failed）。
+- 聚焦测试实际计数：迁移 17 + WP0 兼容 25 + WP2 持久化 18 + 并发 8 + service 15（合计 83，0 failed；含 final review fix wave 新增测试）。
 - 未在本 subagent 执行：全量测试、`tests/test_phase5_step3_execution.py`、R 依赖测试；本地已知 9 个 GEO/TCGA 下载测试仍受 Windows R 路径限制（见上文），不得记为通过。
 
 ---

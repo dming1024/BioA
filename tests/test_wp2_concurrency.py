@@ -15,9 +15,10 @@ from sqlalchemy.orm import sessionmaker
 
 import bioa.db.models  # noqa: F401
 from bioa.db.migrations import migrate_database
-from bioa.db.models import Project, VisualizationVersion
+from bioa.db.models import Project, Visualization, VisualizationVersion
 from bioa.visualization import (
     VisualizationDataRef,
+    VisualizationNotFoundError,
     VisualizationSpec,
     VisualizationValidationError,
     VisualizationVersionConflictError,
@@ -495,3 +496,185 @@ def test_multiprocess_concurrent_create_version_uses_cross_process_lock(tmp_path
         )
         assert get_current_version(db, viz_id).version_number == 5
     assert (tmp_path / f".viz_{viz_id}.lock").exists()
+
+
+def _version_count(db, visualization_id):
+    db.expire_all()
+    return (
+        db.query(VisualizationVersion)
+        .filter(VisualizationVersion.visualization_id == visualization_id)
+        .count()
+    )
+
+
+def test_concurrent_create_visualization_and_create_version_no_orphans(tmp_path):
+    db_path = _init_db(tmp_path)
+    lock_root = tmp_path
+
+    for iteration in range(4):
+        viz_id = f"viz-create-race-{iteration:04d}"
+        outcomes = []
+        guard = threading.Lock()
+
+        def worker(idx, viz_id=viz_id, outcomes=outcomes, guard=guard):
+            with _session(db_path) as db:
+                if idx == 0:
+                    try:
+                        viz, version = create_visualization(
+                            db,
+                            project_id="p1",
+                            spec=_spec(viz_id=viz_id),
+                            lock_root=lock_root,
+                        )
+                    except Exception as exc:
+                        with guard:
+                            outcomes.append(
+                                ("create", "error", type(exc).__name__, str(exc))
+                            )
+                    else:
+                        with guard:
+                            outcomes.append(
+                                (
+                                    "create",
+                                    "ok",
+                                    version.id,
+                                    version.version_number,
+                                    version.parent_version_id,
+                                )
+                            )
+                else:
+                    try:
+                        version = create_version(
+                            db,
+                            visualization_id=viz_id,
+                            spec=_spec(viz_id=viz_id),
+                            operation="UPDATE",
+                            user_request="early update",
+                            lock_root=lock_root,
+                        )
+                    except VisualizationNotFoundError as exc:
+                        with guard:
+                            outcomes.append(("version", "not-found", str(exc)))
+                    except Exception as exc:
+                        with guard:
+                            outcomes.append(
+                                ("version", "error", type(exc).__name__, str(exc))
+                            )
+                    else:
+                        with guard:
+                            outcomes.append(
+                                (
+                                    "version",
+                                    "ok",
+                                    version.id,
+                                    version.version_number,
+                                    version.parent_version_id,
+                                )
+                            )
+
+        errors = _run_threads(2, worker)
+        assert errors == [], [repr(error) for error in errors]
+        create_outcomes = [item for item in outcomes if item[0] == "create"]
+        version_outcomes = [item for item in outcomes if item[0] == "version"]
+        assert len(create_outcomes) == 1, outcomes
+        assert len(version_outcomes) == 1, outcomes
+        assert create_outcomes[0][1] == "ok", outcomes
+        assert create_outcomes[0][3] == 1
+        assert create_outcomes[0][4] is None
+        v1_id = create_outcomes[0][2]
+        assert version_outcomes[0][1] in ("ok", "not-found"), outcomes
+        version_succeeded = version_outcomes[0][1] == "ok"
+        if version_succeeded:
+            version_id, version_number, parent_id = version_outcomes[0][2:5]
+            assert version_number == 2
+            assert parent_id == v1_id
+        else:
+            version_id = None
+
+        with _session(db_path) as db:
+            viz_row = get_visualization(db, viz_id)
+            versions = list_versions(db, viz_id)
+            expected_numbers = [1, 2] if version_succeeded else [1]
+            assert [v.version_number for v in versions] == expected_numbers
+            expected_count = 2 if version_succeeded else 1
+            assert _version_count(db, viz_id) == expected_count
+            top_version = versions[-1]
+            assert viz_row.current_version_number == top_version.version_number
+            assert viz_row.current_version_id == top_version.id
+            assert get_current_version(db, viz_id).id == top_version.id
+            if version_succeeded:
+                assert version_id == top_version.id
+                assert top_version.parent_version_id == v1_id
+            else:
+                assert top_version.id == v1_id
+                assert top_version.parent_version_id is None
+            for row in versions:
+                assert row.visualization_id == viz_id
+                if row.version_number > 1:
+                    parent = db.get(VisualizationVersion, row.parent_version_id)
+                    assert parent is not None
+                    assert parent.visualization_id == viz_id
+                    assert parent.version_number < row.version_number
+
+
+def test_concurrent_duplicate_create_visualization_single_winner(tmp_path):
+    db_path = _init_db(tmp_path)
+    lock_root = tmp_path
+    viz_id = "viz-duplicate-create"
+    worker_count = 8
+    successes = []
+    failures = []
+    guard = threading.Lock()
+
+    def worker(idx):
+        with _session(db_path) as db:
+            try:
+                viz, version = create_visualization(
+                    db,
+                    project_id="p1",
+                    spec=_spec(viz_id=viz_id),
+                    operation="CREATE",
+                    user_request=f"create {idx}",
+                    lock_root=lock_root,
+                )
+            except VisualizationValidationError as exc:
+                with guard:
+                    failures.append(exc)
+            else:
+                with guard:
+                    successes.append(
+                        (
+                            viz.id,
+                            version.id,
+                            version.version_number,
+                            version.parent_version_id,
+                        )
+                    )
+
+    errors = _run_threads(worker_count, worker)
+    assert errors == [], [repr(error) for error in errors]
+    assert len(successes) == 1, successes
+    assert len(failures) == worker_count - 1
+    assert {exc.__class__ for exc in failures} == {VisualizationValidationError}
+    for exc in failures:
+        assert viz_id in str(exc)
+        assert "already exists" in str(exc)
+
+    winner_viz_id, winner_version_id, version_number, parent_id = successes[0]
+    assert winner_viz_id == viz_id
+    assert version_number == 1
+    assert parent_id is None
+
+    with _session(db_path) as db:
+        db.expire_all()
+        assert db.query(Visualization).count() == 1
+        assert db.query(VisualizationVersion).count() == 1
+        viz_row = get_visualization(db, viz_id)
+        assert viz_row.current_version_id == winner_version_id
+        assert viz_row.current_version_number == 1
+        versions = list_versions(db, viz_id)
+        assert len(versions) == 1
+        assert versions[0].id == winner_version_id
+        assert versions[0].version_number == 1
+        assert versions[0].parent_version_id is None
+        assert get_current_version(db, viz_id).id == winner_version_id

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -601,3 +602,399 @@ def test_create_initial_visualization_fills_missing_spec_content_hash(db, tmp_pa
     assert viz.id == spec.visualization_id
     assert version.renderer_metadata_json == {}
     assert version.output_artifact_refs_json == []
+
+
+def _save_custom_result(
+    store_root: Path,
+    *,
+    result_id: str,
+    artifact_path: Path,
+    project_id: str = "p1",
+    file_path_value: str | None = None,
+) -> tuple[AnalysisResult, ArtifactRecord]:
+    artifact = ArtifactRecord.from_file("de_result", artifact_path)
+    if file_path_value is not None:
+        artifact = artifact.model_copy(update={"file_path": file_path_value})
+    result = AnalysisResult(
+        result_id=result_id,
+        project_id=project_id,
+        skill_name="demo",
+        artifacts=[artifact],
+    )
+    ArtifactStore(store_root).save_result(result)
+    return result, artifact
+
+
+def test_validation_rejects_artifact_paths_outside_allowed_roots(db, tmp_path):
+    store_root = tmp_path / "ws"
+    other_store_root = tmp_path / "ws-other"
+    other_data_root = tmp_path / "data-other"
+    db.add(Project(id="p2", name="P2", data_root=str(other_data_root)))
+    db.commit()
+
+    other_store_file = other_store_root / "source" / "de_result.csv"
+    other_store_file.parent.mkdir(parents=True)
+    other_store_file.write_bytes(b"gene,logfc\nTP53,2.0\n")
+    other_store_result, other_store_artifact = _save_custom_result(
+        store_root,
+        result_id="res-other-store-root",
+        artifact_path=other_store_file,
+    )
+    with pytest.raises(VisualizationOwnershipError):
+        load_and_validate_result_artifact(
+            db,
+            project_id="p1",
+            analysis_result_id=other_store_result.result_id,
+            data_ref=VisualizationDataRef(
+                artifact_id=other_store_artifact.artifact_id,
+                content_hash=other_store_artifact.checksum,
+            ),
+            store_root=store_root,
+        )
+
+    other_data_file = other_data_root / "BioA_results" / "de_result.csv"
+    other_data_file.parent.mkdir(parents=True)
+    other_data_file.write_bytes(b"gene,logfc\nBRCA1,-1.5\n")
+    other_data_result, other_data_artifact = _save_custom_result(
+        store_root,
+        result_id="res-other-data-root",
+        artifact_path=other_data_file,
+    )
+    with pytest.raises(VisualizationOwnershipError):
+        load_and_validate_result_artifact(
+            db,
+            project_id="p1",
+            analysis_result_id=other_data_result.result_id,
+            data_ref=VisualizationDataRef(
+                artifact_id=other_data_artifact.artifact_id,
+                content_hash=other_data_artifact.checksum,
+            ),
+            store_root=store_root,
+        )
+
+    outside_file = tmp_path / "outside.csv"
+    outside_file.write_bytes(b"gene,logfc\nMYC,3.0\n")
+    (store_root / "source").mkdir(parents=True, exist_ok=True)
+    traversal_value = str(store_root / "source" / ".." / ".." / "outside.csv")
+    traversal_result, traversal_artifact = _save_custom_result(
+        store_root,
+        result_id="res-traversal",
+        artifact_path=outside_file,
+        file_path_value=traversal_value,
+    )
+    with pytest.raises(VisualizationOwnershipError):
+        load_and_validate_result_artifact(
+            db,
+            project_id="p1",
+            analysis_result_id=traversal_result.result_id,
+            data_ref=VisualizationDataRef(
+                artifact_id=traversal_artifact.artifact_id,
+                content_hash=traversal_artifact.checksum,
+            ),
+            store_root=store_root,
+        )
+
+    symlink_path = store_root / "source" / "link.csv"
+    try:
+        symlink_path.symlink_to(outside_file)
+    except OSError as exc:  # pragma: no cover - platform dependent
+        pytest.skip(f"symlinks unavailable: {exc}")
+    symlink_result, symlink_artifact = _save_custom_result(
+        store_root,
+        result_id="res-symlink",
+        artifact_path=symlink_path,
+    )
+    with pytest.raises(VisualizationOwnershipError):
+        load_and_validate_result_artifact(
+            db,
+            project_id="p1",
+            analysis_result_id=symlink_result.result_id,
+            data_ref=VisualizationDataRef(
+                artifact_id=symlink_artifact.artifact_id,
+                content_hash=symlink_artifact.checksum,
+            ),
+            store_root=store_root,
+        )
+
+
+def test_validation_allows_project_data_root_and_explicit_allowed_roots(db, tmp_path):
+    project = db.get(Project, "p1")
+    p1_data_root = tmp_path / "p1-data"
+    project.data_root = str(p1_data_root)
+    db.commit()
+
+    data_file = p1_data_root / "BioA_results" / "de_result.csv"
+    data_file.parent.mkdir(parents=True)
+    data_file.write_bytes(b"gene,logfc\nTP53,1.5\n")
+    store_root = tmp_path / "ws-p1"
+    result, artifact = _save_custom_result(
+        store_root,
+        result_id="res-project-data-root",
+        artifact_path=data_file,
+    )
+    validated = load_and_validate_result_artifact(
+        db,
+        project_id="p1",
+        analysis_result_id=result.result_id,
+        data_ref=VisualizationDataRef(
+            artifact_id=artifact.artifact_id,
+            content_hash=artifact.checksum,
+        ),
+        store_root=store_root,
+    )
+    assert validated.artifact_path == data_file
+    assert validated.sha256 == normalize_sha256(artifact.checksum)
+
+    trusted_root = tmp_path / "trusted-results"
+    trusted_file = trusted_root / "de_result.csv"
+    trusted_file.parent.mkdir(parents=True)
+    trusted_file.write_bytes(b"gene,logfc\nBRCA1,-2.0\n")
+    trusted_store = tmp_path / "ws-trusted"
+    trusted_result, trusted_artifact = _save_custom_result(
+        trusted_store,
+        result_id="res-trusted",
+        artifact_path=trusted_file,
+    )
+    trusted_ref = VisualizationDataRef(
+        artifact_id=trusted_artifact.artifact_id,
+        content_hash=trusted_artifact.checksum,
+    )
+    with pytest.raises(VisualizationOwnershipError):
+        load_and_validate_result_artifact(
+            db,
+            project_id="p1",
+            analysis_result_id=trusted_result.result_id,
+            data_ref=trusted_ref,
+            store_root=trusted_store,
+        )
+    validated_trusted = load_and_validate_result_artifact(
+        db,
+        project_id="p1",
+        analysis_result_id=trusted_result.result_id,
+        data_ref=trusted_ref,
+        store_root=trusted_store,
+        allowed_roots=[trusted_root],
+    )
+    assert validated_trusted.artifact_path == trusted_file
+
+    calls: list[PublicationRequest] = []
+
+    def publisher(request: PublicationRequest) -> PublishedArtifacts:
+        calls.append(request)
+        return PublishedArtifacts()
+
+    spec = VisualizationSpec(
+        visualization_id="viz-trusted-root",
+        analysis_result_id=trusted_result.result_id,
+        chart_type="volcano",
+        data_ref=trusted_ref,
+    )
+    with pytest.raises(VisualizationOwnershipError):
+        create_initial_visualization(
+            db,
+            project_id="p1",
+            store_root=trusted_store,
+            chart_type="volcano",
+            data_ref=trusted_ref,
+            publisher=publisher,
+            spec=spec,
+        )
+    assert calls == []
+    assert db.query(Visualization).count() == 0
+    assert db.query(VisualizationVersion).count() == 0
+
+    viz, version = create_initial_visualization(
+        db,
+        project_id="p1",
+        store_root=trusted_store,
+        chart_type="volcano",
+        data_ref=trusted_ref,
+        publisher=publisher,
+        spec=spec,
+        allowed_roots=(str(trusted_root),),
+    )
+    assert len(calls) == 1
+    assert calls[0].spec.data_ref.content_hash == normalize_sha256(
+        trusted_artifact.checksum
+    )
+    assert viz.id == "viz-trusted-root"
+    assert version.version_number == 1
+    assert db.query(Visualization).count() == 1
+    assert db.query(VisualizationVersion).count() == 1
+
+
+def test_create_initial_visualization_persists_canonical_content_hash(db, tmp_path):
+    env = _make_env(tmp_path, root_name="ws-canonical")
+    bare_upper = env.sha256.removeprefix("sha256:").upper()
+    spec = _spec(env, content_hash=bare_upper)
+    requests: list[PublicationRequest] = []
+
+    def publisher(request: PublicationRequest) -> PublishedArtifacts:
+        requests.append(request)
+        return PublishedArtifacts()
+
+    viz, version = create_initial_visualization(
+        db,
+        project_id="p1",
+        analysis_result_id=env.result.result_id,
+        store_root=env.store_root,
+        chart_type="volcano",
+        data_ref=_data_ref(env),
+        spec=spec,
+        publisher=publisher,
+    )
+    assert spec.data_ref.content_hash == bare_upper
+    assert requests[0].spec.data_ref.content_hash == env.sha256
+    stored_spec = version_spec(version)
+    assert stored_spec.data_ref.content_hash == env.sha256
+    assert version.spec_json["data_ref"]["content_hash"] == env.sha256
+
+    env2 = _make_env(
+        tmp_path,
+        root_name="ws-canonical-prefixed",
+        result_id="res-canonical-prefixed",
+    )
+    prefixed_upper = "SHA256:" + env2.sha256.removeprefix("sha256:").upper()
+    dict_spec = _spec(
+        env2,
+        visualization_id="viz-canonical-prefixed",
+        content_hash=prefixed_upper,
+    ).model_dump(mode="json")
+    requests2: list[PublicationRequest] = []
+
+    def publisher2(request: PublicationRequest) -> PublishedArtifacts:
+        requests2.append(request)
+        return PublishedArtifacts()
+
+    _, version2 = create_initial_visualization(
+        db,
+        project_id="p1",
+        analysis_result_id=env2.result.result_id,
+        store_root=env2.store_root,
+        chart_type="volcano",
+        data_ref=_data_ref(env2),
+        spec=dict_spec,
+        publisher=publisher2,
+    )
+    assert requests2[0].spec.data_ref.content_hash == env2.sha256
+    assert version_spec(version2).data_ref.content_hash == env2.sha256
+    assert version2.spec_json["data_ref"]["content_hash"] == env2.sha256
+
+
+def test_inference_wraps_corrupt_artifact_metadata(db, tmp_path):
+    env = _make_env(tmp_path, root_name="ws-corrupt-artifact")
+    metadata_path = env.store.artifacts_dir / f"{env.artifact.artifact_id}.json"
+    assert metadata_path.is_file()
+    metadata_path.write_text("{not valid json", encoding="utf-8")
+    calls: list[PublicationRequest] = []
+
+    def publisher(request: PublicationRequest) -> PublishedArtifacts:
+        calls.append(request)
+        return PublishedArtifacts()
+
+    with pytest.raises(VisualizationDataIntegrityError) as excinfo:
+        create_initial_visualization(
+            db,
+            project_id="p1",
+            store_root=env.store_root,
+            chart_type="volcano",
+            data_ref=_data_ref(env),
+            publisher=publisher,
+        )
+    assert type(excinfo.value) is VisualizationDataIntegrityError
+    assert calls == []
+    assert db.query(Visualization).count() == 0
+    assert db.query(VisualizationVersion).count() == 0
+
+    index_env = _make_env(
+        tmp_path,
+        root_name="ws-corrupt-index",
+        result_id="res-corrupt-index",
+    )
+    index_metadata = (
+        index_env.store.artifacts_dir / f"{index_env.artifact.artifact_id}.json"
+    )
+    index_metadata.unlink()
+    index_env.store.index_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "bioa.result_index/v1",
+                "results": [],
+                "artifacts": {index_env.artifact.artifact_id: "corrupt"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(VisualizationDataIntegrityError) as excinfo:
+        create_initial_visualization(
+            db,
+            project_id="p1",
+            store_root=index_env.store_root,
+            chart_type="volcano",
+            data_ref=_data_ref(index_env),
+            publisher=publisher,
+        )
+    assert type(excinfo.value) is VisualizationDataIntegrityError
+    assert calls == []
+    assert db.query(Visualization).count() == 0
+    assert db.query(VisualizationVersion).count() == 0
+
+
+def test_inference_rejects_unknown_and_ambiguous_artifacts(db, tmp_path):
+    env = _make_env(tmp_path, root_name="ws-infer-unknown")
+    calls: list[PublicationRequest] = []
+
+    def publisher(request: PublicationRequest) -> PublishedArtifacts:
+        calls.append(request)
+        return PublishedArtifacts()
+
+    unknown_ref = VisualizationDataRef(
+        artifact_id="art-does-not-exist",
+        content_hash=env.sha256,
+    )
+    with pytest.raises(VisualizationOwnershipError):
+        create_initial_visualization(
+            db,
+            project_id="p1",
+            store_root=env.store_root,
+            chart_type="volcano",
+            data_ref=unknown_ref,
+            publisher=publisher,
+        )
+    assert calls == []
+    assert db.query(Visualization).count() == 0
+    assert db.query(VisualizationVersion).count() == 0
+
+    ambiguous_root = tmp_path / "ws-infer-ambiguous"
+    store = ArtifactStore(ambiguous_root)
+    shared_file = ambiguous_root / "source" / "shared.csv"
+    shared_file.parent.mkdir(parents=True)
+    shared_file.write_bytes(b"gene,logfc\nTP53,1.0\n")
+    base_artifact = ArtifactRecord.from_file("shared", shared_file).model_copy(
+        update={"parent_result_id": "missing-parent"}
+    )
+    for result_id in ("res-ambiguous-a", "res-ambiguous-b"):
+        store.save_result(
+            AnalysisResult(
+                result_id=result_id,
+                project_id="p1",
+                skill_name="demo",
+                artifacts=[base_artifact.model_copy(deep=True)],
+            )
+        )
+    ambiguous_ref = VisualizationDataRef(
+        artifact_id=base_artifact.artifact_id,
+        content_hash=base_artifact.checksum,
+    )
+    with pytest.raises(VisualizationOwnershipError, match="multiple"):
+        create_initial_visualization(
+            db,
+            project_id="p1",
+            store_root=ambiguous_root,
+            chart_type="volcano",
+            data_ref=ambiguous_ref,
+            publisher=publisher,
+        )
+    assert calls == []
+    assert db.query(Visualization).count() == 0
+    assert db.query(VisualizationVersion).count() == 0

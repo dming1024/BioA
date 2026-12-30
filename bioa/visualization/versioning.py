@@ -49,6 +49,7 @@ from bioa.visualization.models import (
 )
 from bioa.visualization.validators import (
     VisualizationSpecError,
+    normalize_sha256,
     validate_visualization_spec,
 )
 
@@ -135,9 +136,17 @@ def _short_write_transaction(db: Session) -> Iterator[None]:
 
 def _validate_spec(spec: VisualizationSpec | dict[str, Any]) -> VisualizationSpec:
     try:
-        return validate_visualization_spec(spec)
+        parsed = validate_visualization_spec(spec)
     except VisualizationSpecError as exc:
         raise VisualizationValidationError(str(exc)) from exc
+    normalized_hash = normalize_sha256(parsed.data_ref.content_hash)
+    if normalized_hash == parsed.data_ref.content_hash:
+        return parsed
+    copied = parsed.model_copy(deep=True)
+    copied.data_ref = copied.data_ref.model_copy(
+        update={"content_hash": normalized_hash}
+    )
+    return copied
 
 
 def _require_operation(operation: str) -> str:

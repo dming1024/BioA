@@ -684,3 +684,38 @@ def test_error_hierarchy_and_conflict_exception_attributes():
     assert exc.actual_parent_version_id == "vviz-b"
     assert "expected version mismatch" in str(exc)
     assert "viz-123" in str(exc)
+
+
+def test_repository_canonicalizes_content_hash(db):
+    hex64 = "a" * 64
+    upper = hex64.upper()
+    base_spec = _spec(viz_id="viz-canonical-repo")
+    spec = base_spec.model_copy(
+        update={
+            "data_ref": base_spec.data_ref.model_copy(
+                update={"content_hash": upper}
+            )
+        }
+    )
+    viz, v1 = create_visualization(db, project_id="p1", spec=spec)
+    assert spec.data_ref.content_hash == upper
+    assert version_spec(v1).data_ref.content_hash == "sha256:" + hex64
+    assert v1.spec_json["data_ref"]["content_hash"] == "sha256:" + hex64
+
+    next_base = _spec(viz_id=viz.id)
+    v2_spec = next_base.model_copy(
+        update={
+            "data_ref": next_base.data_ref.model_copy(
+                update={"content_hash": hex64}
+            )
+        }
+    )
+    v2 = create_version(
+        db,
+        visualization_id=viz.id,
+        spec=v2_spec,
+        operation="UPDATE",
+    )
+    assert v2_spec.data_ref.content_hash == hex64
+    assert version_spec(v2).data_ref.content_hash == "sha256:" + hex64
+    assert v2.spec_json["data_ref"]["content_hash"] == "sha256:" + hex64

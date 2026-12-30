@@ -9,7 +9,7 @@ visualization rows are persisted.
 from __future__ import annotations
 
 import hashlib
-import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -36,35 +36,12 @@ from bioa.visualization.models import (
 )
 from bioa.visualization.validators import (
     VisualizationSpecError,
+    normalize_sha256,
     validate_visualization_spec,
 )
 
 _SHA256_PREFIX = "sha256:"
-_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HASH_CHUNK_SIZE = 1 << 20
-
-
-def normalize_sha256(value: str | None) -> str | None:
-    """Normalize a SHA-256 digest to lowercase ``sha256:<hex>``.
-
-    ``None`` and ``""`` mean "absent" and return ``None``.  Bare 64-character
-    hex digests and ``sha256:``-prefixed digests are accepted.  Any other
-    non-empty value raises :class:`VisualizationDataIntegrityError`.
-    """
-    if value is None or value == "":
-        return None
-    if not isinstance(value, str):
-        raise VisualizationDataIntegrityError(
-            f"sha256 digest must be a string or None, got {type(value).__name__}"
-        )
-    digest = value
-    if digest[: len(_SHA256_PREFIX)].lower() == _SHA256_PREFIX:
-        digest = digest[len(_SHA256_PREFIX) :]
-    elif ":" in digest:
-        raise VisualizationDataIntegrityError(f"malformed sha256 digest: {value!r}")
-    if not _SHA256_HEX_RE.fullmatch(digest):
-        raise VisualizationDataIntegrityError(f"malformed sha256 digest: {value!r}")
-    return _SHA256_PREFIX + digest.lower()
 
 
 @dataclass(frozen=True)
@@ -132,11 +109,17 @@ def _infer_analysis_result_id(
     """Resolve the result owning ``data_ref.artifact_id`` when not supplied."""
     ref = _coerce_data_ref(data_ref)
     store = ArtifactStore(store_root)
-    artifact = store.get_artifact(ref.artifact_id)
+    try:
+        artifact = store.get_artifact(ref.artifact_id)
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise VisualizationDataIntegrityError(
+            f"unable to read artifact metadata for {ref.artifact_id!r} from "
+            f"result store {store_root}: {exc}"
+        ) from exc
     if artifact is not None and artifact.parent_result_id:
         try:
             result = store.load_result(artifact.parent_result_id)
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, AttributeError):
             result = None
         if result is not None and any(
             art.artifact_id == ref.artifact_id for art in result.artifacts
@@ -148,7 +131,7 @@ def _infer_analysis_result_id(
         for path in sorted(results_dir.glob("*.json")):
             try:
                 result = AnalysisResult.load(path)
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, AttributeError):
                 continue
             if any(art.artifact_id == ref.artifact_id for art in result.artifacts):
                 candidates.append(result.result_id)
@@ -164,6 +147,26 @@ def _infer_analysis_result_id(
     return unique[0]
 
 
+def _allowed_artifact_roots(
+    *,
+    store_root: str | Path,
+    project: Project,
+    allowed_roots: Sequence[str | Path] | None,
+) -> tuple[Path, ...]:
+    roots: list[Path] = [Path(store_root).resolve()]
+    data_root = getattr(project, "data_root", None)
+    if data_root is not None and str(data_root).strip():
+        roots.append(Path(data_root).resolve())
+    if allowed_roots is not None:
+        for root in allowed_roots:
+            roots.append(Path(root).resolve())
+    unique: list[Path] = []
+    for root in roots:
+        if root not in unique:
+            unique.append(root)
+    return tuple(unique)
+
+
 def load_and_validate_result_artifact(
     db: Session,
     *,
@@ -171,9 +174,11 @@ def load_and_validate_result_artifact(
     analysis_result_id: str,
     data_ref: VisualizationDataRef | dict[str, Any],
     store_root: str | Path,
+    allowed_roots: Sequence[str | Path] | None = None,
 ) -> ValidatedResultArtifact:
     """Load a result artifact and verify ownership plus content integrity."""
-    if db.get(Project, project_id) is None:
+    project = db.get(Project, project_id)
+    if project is None:
         raise VisualizationOwnershipError(f"project not found: {project_id}")
     ref = _coerce_data_ref(data_ref)
     store = ArtifactStore(store_root)
@@ -202,7 +207,23 @@ def load_and_validate_result_artifact(
             f"{analysis_result_id!r}"
         )
     artifact_path = Path(artifact.file_path)
-    if not artifact_path.is_file():
+    try:
+        resolved_artifact_path = artifact_path.resolve()
+    except OSError as exc:
+        raise VisualizationDataIntegrityError(
+            f"unable to resolve artifact file path {artifact_path}: {exc}"
+        ) from exc
+    roots = _allowed_artifact_roots(
+        store_root=store_root,
+        project=project,
+        allowed_roots=allowed_roots,
+    )
+    if not any(resolved_artifact_path.is_relative_to(root) for root in roots):
+        raise VisualizationOwnershipError(
+            f"artifact {artifact.artifact_id!r} file path {artifact_path} is "
+            "outside the allowed project roots"
+        )
+    if not resolved_artifact_path.is_file():
         raise VisualizationDataIntegrityError(
             f"artifact {artifact.artifact_id!r} file is missing or not a regular "
             f"file: {artifact_path}"
@@ -288,16 +309,20 @@ def _prepare_spec(
         )
     declared_hash = normalize_sha256(parsed.data_ref.content_hash)
     if declared_hash is None:
-        copied = parsed.model_copy(deep=True)
-        copied.data_ref = copied.data_ref.model_copy(
-            update={"content_hash": validated.sha256}
-        )
-        return copied
-    if declared_hash != validated.sha256:
+        canonical_hash = validated.sha256
+    elif declared_hash != validated.sha256:
         raise VisualizationStaleError(
             f"spec data_ref.content_hash {declared_hash} does not match artifact "
             f"actual sha256 {validated.sha256}"
         )
+    else:
+        canonical_hash = declared_hash
+    if parsed.data_ref.content_hash != canonical_hash:
+        copied = parsed.model_copy(deep=True)
+        copied.data_ref = copied.data_ref.model_copy(
+            update={"content_hash": canonical_hash}
+        )
+        return copied
     return parsed
 
 
@@ -332,6 +357,7 @@ def create_initial_visualization(
     analysis_result_id: str | None = None,
     user_request: str | None = None,
     lock_root: str | Path | None = None,
+    allowed_roots: Sequence[str | Path] | None = None,
 ) -> tuple[Visualization, VisualizationVersion]:
     """Validate, publish via ``publisher``, then persist visualization v1.
 
@@ -358,6 +384,7 @@ def create_initial_visualization(
         analysis_result_id=resolved_result_id,
         data_ref=data_ref,
         store_root=store_root,
+        allowed_roots=allowed_roots,
     )
 
     if spec is None:
