@@ -98,14 +98,52 @@ class PCARenderer(Renderer):
 
         fg = st.get("foreground", "#222222")
         palette = st.get("palette") or ["#0072B2"]
+        raw_groups = params.get("group_assignments")
+        group_assignments: dict[str, str] = {}
+        if isinstance(raw_groups, dict) and raw_groups:
+            if all(
+                isinstance(raw_groups.get(sample), str) and raw_groups.get(sample) != ""
+                for sample in samples
+            ):
+                group_assignments = {sample: raw_groups[sample] for sample in samples}
+        group_names = sorted(set(group_assignments.values()))
+        group_colors = (
+            {name: palette[i % len(palette)] for i, name in enumerate(group_names)}
+            if group_assignments
+            else {}
+        )
+        raw_highlight = params.get("highlight_samples")
+        highlight_samples = (
+            sorted({value for value in raw_highlight if isinstance(value, str)})
+            if isinstance(raw_highlight, (list, tuple, set))
+            else []
+        )
+        highlight_set = set(highlight_samples)
+        raw_show_labels = params.get("show_labels", True)
+        show_labels = raw_show_labels if isinstance(raw_show_labels, bool) else True
         if -ymin / (ymax - ymin) <= 1:
             svg.line(x0, sy(0), x1, sy(0), stroke=fg, stroke_width=0.6, opacity=0.4, dash="3,3")
         if -xmin / (xmax - xmin) <= 1:
             svg.line(sx(0), y0, sx(0), y1, stroke=fg, stroke_width=0.6, opacity=0.4, dash="3,3")
         for i, sample in enumerate(samples):
-            color = palette[i % len(palette)]
-            svg.circle(sx(xs[i]), sy(ys[i]), 5, fill=color, stroke=fg, stroke_width=0.8, opacity=0.85)
-            svg.text(sx(xs[i]) + 7, sy(ys[i]) - 6, sample, size=max(9, st["font_size"] * 0.65), fill=fg, anchor="start")
+            cx, cy = sx(xs[i]), sy(ys[i])
+            color = (
+                group_colors[group_assignments[sample]]
+                if group_assignments
+                else palette[i % len(palette)]
+            )
+            svg.circle(cx, cy, 5, fill=color, stroke=fg, stroke_width=0.8, opacity=0.85)
+            if sample in highlight_set:
+                svg.circle(cx, cy, 8, fill="none", stroke=fg, stroke_width=1.5)
+            if show_labels or sample in highlight_set:
+                svg.text(cx + 7, cy - 6, sample, size=max(9, st["font_size"] * 0.65), fill=fg, anchor="start")
+        if group_colors:
+            legend_size = max(9, st["font_size"] * 0.72)
+            lx = x1 + 12
+            for i, name in enumerate(group_names):
+                ly = y0 + 15 + i * 20
+                svg.circle(lx, ly, 4, fill=group_colors[name])
+                svg.text(lx + 10, ly + 4, name, size=legend_size, fill=fg, anchor="start")
         for tick in nice_ticks(xmin, xmax, 5):
             if xmin <= tick <= xmax:
                 svg.line(sx(tick), y1, sx(tick), y1 + 4, stroke=fg)
@@ -121,6 +159,14 @@ class PCARenderer(Renderer):
             "renderer": "pca", "samples": samples, "pc1_variance_explained": round(pct1, 4),
             "pc2_variance_explained": round(pct2, 4), "n_features": len(centered),
             "coordinates": [{"sample": s, "x": round(xs[i], 6), "y": round(ys[i], 6)} for i, s in enumerate(samples)],
+            "group_assignments": group_assignments,
+            "group_colors": group_colors,
+            "highlight_samples": highlight_samples,
+            "show_labels": show_labels,
             "style": st, **meta,
         }
+        extra = params.get("extra_metadata")
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                metadata.setdefault(key, value)
         return FigureArtifact(renderer="pca", svg=svg.to_svg(metadata=metadata), metadata=metadata, style=st)

@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 import zipfile
 from dataclasses import dataclass
+from html import unescape
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +20,8 @@ from sqlalchemy.orm import sessionmaker
 import bioa.db.models  # noqa: F401
 from bioa.db.migrations import migrate_database
 from bioa.db.models import Project, ProjectContext
+from bioa.presentation.renderer_registry import resolve_style_for
+from bioa.presentation.renderers.pca import PCARenderer
 from bioa.results.artifact_store import ArtifactStore
 from bioa.results.models import AnalysisResult, ArtifactRecord
 from bioa.visualization.data import (
@@ -1381,3 +1385,204 @@ def test_pca_validated_source_helper_preserves_existing_source_loading(db, tmp_p
         sha256=validated.sha256,
     )
     assert legacy.metadata == {}
+
+
+# ---------------------------------------------------------------------------
+# Task 3: PCARenderer group coloring, highlights and label controls
+# ---------------------------------------------------------------------------
+
+_PCA_RENDER_TABLE = (
+    ["gene", "S1", "S2", "S3"],
+    [
+        ["G1", "1", "2", "3"],
+        ["G2", "2", "5", "9"],
+        ["G3", "3", "9", "27"],
+        ["G4", "5", "11", "4"],
+    ],
+)
+
+_PCA_PROTECTED_KEYS = {
+    "renderer",
+    "samples",
+    "pc1_variance_explained",
+    "pc2_variance_explained",
+    "n_features",
+    "coordinates",
+    "group_assignments",
+    "group_colors",
+    "highlight_samples",
+    "show_labels",
+    "style",
+}
+
+
+def _svg_texts(svg: str) -> list[str]:
+    return [unescape(match) for match in re.findall(r"<text\b[^>]*>([^<]*)</text>", svg)]
+
+
+def _svg_circles(svg: str) -> list[dict[str, str]]:
+    circles = []
+    for tag in re.findall(r"<circle\b[^>]*/>", svg):
+        circles.append(dict(re.findall(r'([\w-]+)="([^"]*)"', tag)))
+    return circles
+
+
+def _svg_metadata(svg: str) -> dict[str, Any]:
+    match = re.search(r"<!-- bioa-metadata: (\{.*?\}) -->", svg, re.DOTALL)
+    assert match is not None
+    return json.loads(match.group(1))
+
+
+def test_pca_renderer_preserves_variance_coordinates_and_backcompat():
+    fig = PCARenderer().render(_PCA_RENDER_TABLE)
+    metadata = fig.metadata
+    assert _PCA_PROTECTED_KEYS <= set(metadata)
+    assert metadata["renderer"] == "pca"
+    assert metadata["samples"] == ["S1", "S2", "S3"]
+    # Existing deterministic computation is unchanged.
+    assert metadata["pc1_variance_explained"] == 0.0
+    assert metadata["pc2_variance_explained"] == 0.0
+    assert metadata["n_features"] == 4
+    assert len(metadata["coordinates"]) == 3
+    assert [coord["sample"] for coord in metadata["coordinates"]] == [
+        "S1",
+        "S2",
+        "S3",
+    ]
+    assert all(
+        coord["x"] == 0.0 and coord["y"] == 0.0
+        for coord in metadata["coordinates"]
+    )
+    assert metadata["group_assignments"] == {}
+    assert metadata["group_colors"] == {}
+    assert metadata["highlight_samples"] == []
+    assert metadata["show_labels"] is True
+    assert metadata["style"]["theme"] == "classic"
+    assert {"S1", "S2", "S3"} <= set(_svg_texts(fig.svg))
+
+
+def test_pca_renderer_group_coloring_metadata_and_legend():
+    renderer = PCARenderer()
+    palette = resolve_style_for(None)["palette"]
+    fig = renderer.render(
+        _PCA_RENDER_TABLE,
+        params={"group_assignments": {"S1": "A", "S2": "A", "S3": "B"}},
+    )
+    metadata = fig.metadata
+    assert metadata["group_assignments"] == {"S1": "A", "S2": "A", "S3": "B"}
+    assert metadata["group_colors"] == {"A": palette[0], "B": palette[1]}
+    assert len(set(metadata["group_colors"].values())) == 2
+    texts = _svg_texts(fig.svg)
+    assert "A" in texts and "B" in texts
+    circles = _svg_circles(fig.svg)
+    point_fills = [c["fill"] for c in circles if c.get("r") == "5"]
+    assert point_fills == [palette[0], palette[0], palette[1]]
+    legend_fills = {c["fill"] for c in circles if c.get("r") == "4"}
+    assert legend_fills == {palette[0], palette[1]}
+
+    # Incomplete assignments fall back to palette-by-index without group coloring.
+    fallback = renderer.render(
+        _PCA_RENDER_TABLE, params={"group_assignments": {"S1": "A"}}
+    )
+    assert fallback.metadata["group_assignments"] == {}
+    assert fallback.metadata["group_colors"] == {}
+    assert "A" not in _svg_texts(fallback.svg)
+    fallback_fills = [
+        c["fill"] for c in _svg_circles(fallback.svg) if c.get("r") == "5"
+    ]
+    assert fallback_fills == [palette[0], palette[1], palette[2]]
+
+    # Empty and non-dict assignments also fall back cleanly.
+    for raw in ({}, ["A"], None):
+        other = renderer.render(
+            _PCA_RENDER_TABLE, params={"group_assignments": raw}
+        )
+        assert other.metadata["group_assignments"] == {}
+        assert other.metadata["group_colors"] == {}
+
+
+def test_pca_renderer_highlight_samples_and_show_labels():
+    renderer = PCARenderer()
+    fig = renderer.render(
+        _PCA_RENDER_TABLE,
+        params={"highlight_samples": ["S2"], "show_labels": False},
+    )
+    metadata = fig.metadata
+    assert metadata["highlight_samples"] == ["S2"]
+    assert metadata["show_labels"] is False
+    texts = _svg_texts(fig.svg)
+    assert "S2" in texts
+    assert "S1" not in texts
+    assert "S3" not in texts
+    rings = [
+        c
+        for c in _svg_circles(fig.svg)
+        if c.get("fill") == "none" and c.get("r") == "8"
+    ]
+    assert len(rings) == 1
+
+    # Labels on by default; unknown highlights are recorded but not drawn.
+    fig_true = renderer.render(
+        _PCA_RENDER_TABLE,
+        params={"highlight_samples": ["S2", "UNKNOWN", "S2"], "show_labels": True},
+    )
+    assert fig_true.metadata["highlight_samples"] == ["S2", "UNKNOWN"]
+    assert fig_true.metadata["show_labels"] is True
+    assert {"S1", "S2", "S3"} <= set(_svg_texts(fig_true.svg))
+    rings_true = [
+        c
+        for c in _svg_circles(fig_true.svg)
+        if c.get("fill") == "none" and c.get("r") == "8"
+    ]
+    assert len(rings_true) == 1
+
+    default = renderer.render(_PCA_RENDER_TABLE)
+    assert default.metadata["highlight_samples"] == []
+    assert default.metadata["show_labels"] is True
+    assert {"S1", "S2", "S3"} <= set(_svg_texts(default.svg))
+
+
+def test_pca_renderer_extra_metadata_merge_and_core_protection():
+    extra = {
+        "visualization_id": "viz-x",
+        "analysis_result_id": "ar-1",
+        "visualization_version_id": "ver-2",
+        "renderer": "evil",
+        "samples": ["EVIL"],
+        "pc1_variance_explained": 99.0,
+        "pc2_variance_explained": 99.0,
+        "n_features": 999,
+        "coordinates": [],
+        "group_assignments": {"S9": "Z"},
+        "group_colors": {"Z": "#000000"},
+        "highlight_samples": ["BAD"],
+        "show_labels": False,
+        "style": {},
+        "group": {"status": "confirmed"},
+    }
+    baseline = PCARenderer().render(_PCA_RENDER_TABLE)
+    fig = PCARenderer().render(
+        _PCA_RENDER_TABLE, params={"extra_metadata": extra}
+    )
+    metadata = fig.metadata
+    for key in (
+        "visualization_id",
+        "analysis_result_id",
+        "visualization_version_id",
+    ):
+        assert metadata[key] == extra[key]
+    assert metadata["group"] == {"status": "confirmed"}
+    for key in _PCA_PROTECTED_KEYS:
+        assert metadata[key] == baseline.metadata[key]
+    assert metadata["renderer"] == "pca"
+    assert metadata["n_features"] == 4
+    embedded = _svg_metadata(fig.svg)
+    for key in (
+        "visualization_id",
+        "analysis_result_id",
+        "visualization_version_id",
+    ):
+        assert embedded[key] == extra[key]
+    assert embedded["group"] == {"status": "confirmed"}
+    for key in _PCA_PROTECTED_KEYS:
+        assert embedded[key] == baseline.metadata[key]
