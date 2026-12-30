@@ -1,8 +1,8 @@
 # ADR-002 — Visualization separation and domain foundation
 
 - **Status:** Accepted (WP0, 2026-12-29); extended with WP2-A visualization
-  persistence, WP2-B operation model/intent schema and WP2-C1 Volcano MVP
-  (2026-12-30)
+  persistence, WP2-B operation model/intent schema, WP2-C1 Volcano MVP and
+  WP2-C2 PCA (2026-12-30)
 - **Context:** BioA 2.0 specification §3.3, §6; baseline audit
   `docs/engineering/BIOA_2_BASELINE.md` §4, §5.
 
@@ -366,6 +366,113 @@ the AnalysisResult store, scientific code, DB schema/migrations or invoking R.
    - Out of scope: agent/TUI/export routing, other chart adapters, phase5/R
      flows. **WP2-C2 (PCA), WP2-C3 (enrichment) and WP2-D have not started.**
 
+## WP2-C2 — PCA (adapter/registry, confirmed group provenance, renderer, service flow)
+
+WP2-C2 adds the PCA chart type on top of the WP2-C1 adapter/registry,
+publication and service pipelines without changing PCA scientific math,
+source artifacts, `AnalysisResult`, DB schema/migrations or invoking R.
+
+1. **PCA source resolution and confirmed group gate** (`service.py`,
+   `data.py`):
+   - `load_and_validate_visualization_source` dispatches `chart_type == "pca"`
+     to `load_and_validate_pca_source`; existing Volcano flows keep the legacy
+     artifact validation.
+   - Matrix source is either a result artifact (existing ownership/checksum
+     checks) or `input:<key>`, resolved strictly from the owning AnalysisResult
+     `provenance.input_paths[key]`: the path must be a regular file inside the
+     allowed project roots, a recorded `provenance.input_hashes[key]` is
+     required and must match the actual SHA-256 (mismatch raises
+     `VisualizationStaleError`), and optional `data_ref.content_hash` must
+     match. `matrix_origin` is recorded as `"artifact"` or `"input:<key>"`.
+   - Confirmed group provenance is resolved fail-closed from result provenance
+     input paths `group`/`metadata`/`sample_metadata`: allowed-root
+     containment, recorded input-hash verification when present, and a
+     `dataset_spec:<skill_name>` `bioa.dataset_spec/v1` DatasetSpec loaded from
+     ProjectContext with path containment. Only `experimental_design` or
+     `sample_metadata` fields whose status is `user_provided` or
+     `user_confirmed` are accepted; an optional `source_file` must stay inside
+     allowed roots and identify the group metadata file by path or SHA-256.
+     Group status is one of `confirmed`, `unconfirmed`, `absent`, `invalid`;
+     only `confirmed` (sample/group assignments covering every matrix sample)
+     may drive colors or filters. `unconfirmed`/`absent`/`invalid` never color
+     samples or apply filters, and `filters.display_only.groups` requires
+     confirmed status or validation fails.
+   - Group/matrix tables are read by a local stdlib reader (CSV/TSV/TXT/gzip
+     and XLSX/XLSM via `zipfile` + `ElementTree`; UTF-16/UTF-8/GB18030/Latin-1;
+     sample aliases `sample`/`sample_id`/`样本`, group aliases
+     `group`/`group_name`/`condition`/`分组`, optional `sample_column` /
+     `group_column`). It preserves Volcano xlsx support and introduces no
+     `bioa.data`, agent, UI or R dependency.
+2. **PcaAdapter and registry** (`data.py`, `registry.py`):
+   - `PcaAdapter` requires at least 2 sample columns and 2 numeric feature
+     rows; malformed/non-finite rows are skipped and counted
+     (`n_invalid_rows_skipped`). Confirmed group assignments must cover all
+     matrix samples. `filters.display_only.groups` is a non-empty, deduped list
+     of known group labels; unknown labels or filters excluding all samples
+     are rejected. Filtering hides sample columns from the in-memory view only
+     and never rewrites source files.
+   - Metadata records `adapter_version`, `source_sha256`, `source_path`,
+     `matrix_origin`, `display_filters`, counts (`n_total`/`n_visible`/
+     `n_filtered_out` over samples, `n_features`), `n_invalid_rows_skipped`,
+     visible `sample_columns`, and `group` (`status`, `source_path`,
+     `source_sha256`, `sample_column`, `group_column`, `dataset_id`,
+     `field_status`, `assignments` — empty unless confirmed — and `reason`).
+   - The registry registers `pca` (renderer name `pca`,
+     `ADAPTER_VERSION = "bioa.viz_adapter/v1"`).
+3. **PCARenderer** (`bioa/presentation/renderers/pca.py`):
+   - Backward compatible: when `group_assignments` covers every sample,
+     points are colored by sorted group name cycling the style palette and a
+     legend is drawn; otherwise legacy per-sample palette coloring is kept and
+     no legend is drawn. `highlight_samples` draws outer rings and always
+     labels highlighted samples; `show_labels` defaults to `True`;
+     `extra_metadata` is merged without overwriting existing renderer metadata
+     keys. Metadata records `group_assignments`, `group_colors`,
+     `highlight_samples` and `show_labels`.
+   - PCA math/power iteration is unchanged; the known pre-existing PCA
+     power-iteration zero-variance numeric quirk is preserved (regression
+     tested, not fixed here).
+4. **PCA patch allowlist and intent patterns** (`models.py`, `validators.py`,
+   `operations.py`, `intent.py`):
+   - Patch paths: `filters.display_only.groups` (non-empty deduped list,
+     `DISPLAY_FILTER`), `annotations.highlight_samples` (deduped list, may be
+     empty to clear, `ANNOTATION_UPDATE`) and `annotations.show_labels`
+     (boolean). Schema validation adds `highlight_samples`/`show_labels` to
+     `VisualizationAnnotations` and validates `filters.display_only.groups`.
+   - Deterministic `_parse_pca_intent` for chart_type `pca`: group-filter
+     phrases (只显示/仅显示/只看/只保留/仅保留/筛选/过滤/show only/only
+     show/filter to ... groups), sample highlight/clear phrases
+     (标记/标注/高亮/标出/highlight/label/mark ... samples; clear/unhighlight)
+     and label show/hide phrases (显示/隐藏/关闭 ... labels, including
+     sample-name phrasing 样本名). Mixed group+annotation requests return
+     clarification; unmatched requests fall through to shared style/annotation
+     parsing/clarification. No LLM, R, agent or UI invocation.
+5. **Chart-aware publication and PCA service flow** (`publication.py`,
+   `service.py`):
+   - Required metadata is chart-aware: common keys (visualization/version/
+     result IDs, spec schema, data_ref artifact/canonical hash,
+     `adapter_version`, `renderer`, `analysis_rerun=False`, `display_filters`,
+     `n_total`/`n_visible`/`n_filtered_out`) plus Volcano keys
+     (`reference_lines`, `n_up`/`n_down`/`n_not_significant`, `labeled_genes`,
+     `top_n_up`/`top_n_down`) or PCA keys (`n_features` ≥ 0 and `group` object
+     with status in confirmed/unconfirmed/absent/invalid and assignments
+     object). Staging params are chart-aware: PCA receives `group_assignments`
+     only when status is `confirmed` (else `{}`), `highlight_samples`,
+     `show_labels` (default `True`), display filters and extra metadata;
+     Volcano retains reference lines/highlight genes/top-N; other charts pass
+     display filters and extra metadata only.
+   - Replay extra-metadata excludes chart-specific required keys;
+     `regenerate_version_artifact`, `create_initial_visualization`,
+     `create_visualization_from_result`, `apply_visualization_intent` and
+     source revalidation use the chart-aware loader, so PCA create/
+     apply-intent/restore/regenerate/export flows enforce the same group gate
+     and source integrity/stale checks without modifying stored versions or
+     source artifacts.
+   - **C2 completion scope:** PCA adapter/registry, confirmed group provenance
+     gate, renderer extensions, patch/intent support, chart-aware publication
+     and PCA service/export flows are complete. **WP2-C3 (enrichment dot plot)
+     and WP2-D have not started.** Existing Volcano behavior remains
+     compatible.
+
 ## Consequences
 
 - WP2-A persistence adds `visualizations` / `visualization_versions` on top of
@@ -385,6 +492,12 @@ the AnalysisResult store, scientific code, DB schema/migrations or invoking R.
 - Export produces independent copies in a caller-chosen directory; it never
   mutates version rows or starts a new version, and it is not routed through
   the agent/TUI (WP2-D).
+- WP2-C2 extends the same pipelines to PCA: group coloring/filters are
+  available only for DatasetSpec-confirmed group metadata and fail closed for
+  `unconfirmed`/`absent`/`invalid` states; publication and regeneration are
+  chart-aware while Volcano behavior and PCA math stay unchanged. WP2-C3
+  (enrichment) and WP2-D (agent/TUI/history/export routing) remain future
+  work.
 
 ## Implementation
 
@@ -434,3 +547,23 @@ the AnalysisResult store, scientific code, DB schema/migrations or invoking R.
   version number/id selection and invalid/foreign rejection, missing/corrupt
   canonical regeneration without version mutation, unsupported format and
   converter failure cleanup, multi-format conversion with absolute paths).
+- WP2-C2: `bioa/visualization/models.py`, `validators.py`, `operations.py`,
+  `intent.py` (PCA annotations, groups filter validation, patch allowlist,
+  deterministic PCA parser and sample-name label fix); `data.py`
+  (`PcaAdapter`, local table reader with xlsx support), `registry.py` (pca
+  registration), `publication.py` (chart-aware required metadata, params,
+  replay and regeneration source loading), `service.py`
+  (`load_and_validate_pca_source`, `load_and_validate_visualization_source`,
+  DatasetSpec root containment and chart-aware create/apply/restore/
+  regenerate source validation); `bioa/presentation/renderers/pca.py` (group
+  colors/legend, highlight samples, show_labels, extra metadata).
+- Tests: `tests/test_wp2_pca.py` (28 tests: registry, adapter structure/
+  counts/groups filter, matrix artifact and `input:<key>` source resolution,
+  confirmed group gate across confirmed/unconfirmed/absent/invalid and
+  DatasetSpec root containment, xlsx table reader preservation, renderer
+  backward compatibility/group coloring/highlights/labels/extra metadata,
+  service create/apply/restore/regenerate/export flows, immutability, stale
+  source rejection and no-R flow), `tests/test_wp2_operations.py` (90 tests,
+  including PCA annotation/filter schema, patch allowlist/validation and
+  intent parser coverage); `tests/test_wp2_volcano_mvp.py` updated for the
+  second registered chart type.
