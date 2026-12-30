@@ -391,7 +391,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 ```
 
 - 聚焦测试实际计数：WP2-C1 export 5 + volcano MVP 16 + render persistence 10 + WP2-B operations 87 + WP0 兼容 25 + WP2 持久化 20 + 并发 8 + service 15 + DB 迁移 17 = **203 passed**（0 failed）。`benchmarks/reports/` 已清理。
-- **Controller 验证状态：** 上述 203 聚焦测试与 `--audit-skills`/`--benchmark` 均由本 Task 5 subagent 在本地 WSL2 环境执行并通过；controller **尚未**在隔离 sanitized 环境复跑 C1 的聚焦测试、`--audit-skills`、`--benchmark`、`tests/test_phase5_step3_execution.py` 或全量套件（将在 review 后另行验证）。本地已知 9 个 GEO/TCGA 下载测试受 Windows R 路径限制（见上文），不得记为通过。真实 `data/bioa.db` 未被读取或修改；WP2-C2/C3/D 尚未开始。
+- **Controller 验证（隔离 sanitized 环境，最终 HEAD `22bdfaa`）：** 聚焦 203 passed；`tests/test_phase5_step3_execution.py` 10 passed；`--audit-skills --json` 27 技能 0 error/0 warning；`--benchmark --json` 8/8 passed；全量回归（两组并发，96 个测试文件）Group A `530 passed / 1 failed` (22:47)、Group B `428 passed / 8 failed` (26:33)，合计 **958 passed / 9 failed**；9 个失败全部是已知本地 Windows R/UNC GEO/TCGA 环境限制（见上文），无新增回归，不得记为通过。全分支终审（`92003ad..22bdfaa`, opus）：Ready to merge **Yes**，无 Critical/Important；13 项 Minor/polish 已 parking/deferred（未派发最终修复波）。真实 `data/bioa.db` 未被读取或修改；WP2-C2/C3/D 尚未开始。
 
 ---
 
@@ -443,7 +443,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 
 ## 6. 下一步建议
 
-1. **WP0 / WP1 已提交**（见 §8）；**WP2-A Task 1–4 已提交、Task 5 文档/聚焦验证已完成**（见 §9）；**WP2-B Task 1–4 已提交、聚焦验证已完成**（见 §10）；**WP2-C1 Task 1–5 已提交、Task 5 文档/聚焦验证已完成**（见 §11）。WP2-A/WP2-B 的聚焦测试与审计/基准已通过（controller 已在隔离环境复跑 WP2-B phase5）；WP2-C1 的 203 聚焦测试、`--audit-skills`、`--benchmark` 为 subagent 本地执行并通过，C1 的 controller 隔离 sanitized 环境复跑（聚焦/audit/benchmark/phase5/全量套件/R 依赖测试）尚未执行。
+1. **WP0 / WP1 已提交**（见 §8）；**WP2-A Task 1–5 已提交并验证**（见 §9）；**WP2-B Task 1–4 已提交并验证**（见 §10）；**WP2-C1 Task 1–5 已提交并通过 controller 隔离 sanitized 环境验证**（聚焦 203 passed、phase5 10 passed、audit 27/0/0、benchmark 8/8、全量 958 passed / 9 已知本地环境失败；见 §4/§11）；WP2-C1 全分支终审 Ready to merge **Yes**（13 项 Minor 已 parking）。
 2. **WP2-C1 — Volcano MVP 已完成**（见 §11 / ADR-002 WP2-C1）；**下一步：WP2-C2（PCA）、WP2-C3（enrichment dot plot）、WP2-D**（均尚未开始；规范 §6 / §12.5；注意环境限制：本地 9 个 GEO/TCGA 下载测试未在 Linux R 环境下验证）：
    - WP2-B 已完成：operation taxonomy、`bioa.visualization_intent/v1`、Patch Allowlist、三分类阈值语义与确定性解析器（见 §10）。
    - WP2-C1 已完成：Volcano 数据适配器与渲染（display filter 不改源 CSV/JSON 与 AnalysisResult；reference lines 不隐藏点）、staged filesystem publication/reconcile/regeneration、create/apply-intent/restore 服务流与 export copies。
@@ -610,8 +610,9 @@ WP2-B 聚焦验证结果见 §4 `Session WP2-B 聚焦验证`；全量测试、`t
   - `bioa/visualization/publication.py`、`tests/test_wp2_render_persistence.py`
 - **`028199e`** — `feat(bioa-2.0): add volcano visualization create, intent apply and restore flow`
   - `bioa/visualization/service.py`、`__init__.py`、`tests/test_wp2_volcano_mvp.py`
-- **Task 5 导出/文档 commit** — `feat(bioa-2.0): add visualization export copies and WP2-C1 documentation`（本 commit）
+- **`04dd958`** — `feat(bioa-2.0): add visualization export copies and WP2-C1 documentation`
   - `bioa/visualization/exporters.py`（新增）、`bioa/visualization/__init__.py`（导出 `EXPORT_FORMATS`/`ExportResult`/`export_visualization`）、`tests/test_wp2_export.py`（5 tests）、`docs/engineering/ADR-002-visualization-separation.md`、`docs/engineering/BIOA_2_WORK_MEMO.md`。
   - 未触碰 `data/bioa.db`、DB/migration/schema、科学代码、`AnalysisResult` schema、`presentation/rerender.py`、`project_chat.py`。
+- **`22bdfaa`** — `docs(bioa-2.0): correct WP2-C1 verification provenance and status`（Task 5 review round 1 docs fix）
 
-WP2-C1 聚焦验证结果见 §4 `Session WP2-C1 聚焦验证`；全量测试、`tests/test_phase5_step3_execution.py` 与 R 依赖测试未在本 Task 5 subagent 中执行，由 controller 在隔离 sanitized 环境单独验证。WP2-C2/PCA、WP2-C3/enrichment、WP2-D 尚未开始。
+WP2-C1 聚焦/phase5/audit/benchmark/全量验证结果见 §4 `Session WP2-C1 聚焦验证`（controller 已实际执行）；全分支终审 Ready to merge Yes（13 项 Minor parking 见 §4/ledger 记录）。WP2-C2/PCA、WP2-C3/enrichment、WP2-D 尚未开始。
