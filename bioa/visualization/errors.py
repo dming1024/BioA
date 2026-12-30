@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 __all__ = [
+    "VisualizationArtifactIntegrityError",
     "VisualizationChartTypeMismatchError",
     "VisualizationDataIntegrityError",
     "VisualizationError",
     "VisualizationNotFoundError",
     "VisualizationOwnershipError",
     "VisualizationPatchError",
+    "VisualizationPublicationError",
     "VisualizationStaleError",
     "VisualizationValidationError",
     "VisualizationVersionConflictError",
@@ -35,12 +37,20 @@ class VisualizationDataIntegrityError(VisualizationValidationError):
     """Raised when visualization data is missing, corrupt, or inconsistent."""
 
 
+class VisualizationArtifactIntegrityError(VisualizationDataIntegrityError):
+    """Raised when a regenerated render artifact cannot reproduce recorded bytes."""
+
+
 class VisualizationPatchError(VisualizationValidationError):
     """Raised when a visualization spec patch is disallowed or invalid."""
 
 
 class VisualizationStaleError(VisualizationDataIntegrityError):
     """Raised when a visualization references stale or changed source data."""
+
+
+class VisualizationPublicationError(VisualizationError):
+    """Raised when staged render validation or artifact publication fails."""
 
 
 class VisualizationChartTypeMismatchError(VisualizationValidationError):

@@ -719,3 +719,111 @@ def test_repository_canonicalizes_content_hash(db):
     assert v2_spec.data_ref.content_hash == hex64
     assert version_spec(v2).data_ref.content_hash == "sha256:" + hex64
     assert v2.spec_json["data_ref"]["content_hash"] == "sha256:" + hex64
+
+
+def test_create_version_explicit_version_id_and_pre_commit_compatibility(db, monkeypatch):
+    spec = _spec(viz_id="viz-hook-compat")
+    events = []
+    cleanups = []
+    original_commit = db.commit
+
+    def recording_commit():
+        events.append("commit")
+        original_commit()
+
+    monkeypatch.setattr(db, "commit", recording_commit)
+
+    def init_hook(viz, version):
+        assert viz.id == "viz-hook-compat"
+        assert version.id == "vviz-compat-v1"
+        assert version.version_number == 1
+        events.append("init_hook")
+        return lambda: cleanups.append("init")
+
+    viz, v1 = create_visualization(
+        db,
+        project_id="p1",
+        spec=spec,
+        version_id="vviz-compat-v1",
+        pre_commit=init_hook,
+    )
+    assert events == ["init_hook", "commit"]
+    assert v1.id == "vviz-compat-v1"
+    assert viz.current_version_id == "vviz-compat-v1"
+    assert cleanups == []
+
+    events.clear()
+
+    def next_hook(version):
+        assert version.id == "vviz-compat-v2"
+        assert version.version_number == 2
+        assert isinstance(version, VisualizationVersion)
+        events.append("next_hook")
+        return lambda: cleanups.append("next")
+
+    v2 = create_version(
+        db,
+        visualization_id=viz.id,
+        spec=spec,
+        operation="UPDATE",
+        version_id="vviz-compat-v2",
+        pre_commit=next_hook,
+    )
+    assert events == ["next_hook", "commit"]
+    assert v2.id == "vviz-compat-v2"
+    assert get_visualization(db, viz.id).current_version_id == "vviz-compat-v2"
+    assert cleanups == []
+
+    # Raising hook rolls back without moving the current pointer.
+    rows_before = _version_rows(db)
+
+    def raising_hook(version):
+        raise ValueError("hook rejected")
+
+    with pytest.raises(ValueError, match="hook rejected"):
+        create_version(
+            db,
+            visualization_id=viz.id,
+            spec=spec,
+            operation="UPDATE",
+            version_id="vviz-compat-v3",
+            pre_commit=raising_hook,
+        )
+    assert _version_rows(db) == rows_before
+    assert get_visualization(db, viz.id).current_version_id == "vviz-compat-v2"
+
+    # Commit failure invokes the hook cleanup and rolls back.
+    def cleanup_hook(version):
+        return lambda: cleanups.append(version.id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            db,
+            "commit",
+            lambda: (_ for _ in ()).throw(RuntimeError("commit failure")),
+        )
+        with pytest.raises(RuntimeError, match="commit failure"):
+            create_version(
+                db,
+                visualization_id=viz.id,
+                spec=spec,
+                operation="UPDATE",
+                version_id="vviz-compat-v4",
+                pre_commit=cleanup_hook,
+            )
+    assert cleanups == ["vviz-compat-v4"]
+    assert _version_rows(db) == rows_before
+    assert get_visualization(db, viz.id).current_version_id == "vviz-compat-v2"
+    assert db.get(VisualizationVersion, "vviz-compat-v4") is None
+
+
+def test_publication_error_hierarchy():
+    from bioa.visualization.errors import (
+        VisualizationArtifactIntegrityError,
+        VisualizationPublicationError,
+    )
+
+    assert issubclass(VisualizationPublicationError, VisualizationError)
+    assert issubclass(
+        VisualizationArtifactIntegrityError, VisualizationDataIntegrityError
+    )
