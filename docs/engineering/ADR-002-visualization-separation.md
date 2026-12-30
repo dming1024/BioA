@@ -1,7 +1,7 @@
 # ADR-002 — Visualization separation and domain foundation
 
 - **Status:** Accepted (WP0, 2026-12-29); extended with WP2-A visualization
-  persistence (2026-12-30)
+  persistence and WP2-B operation model/intent schema (2026-12-30)
 - **Context:** BioA 2.0 specification §3.3, §6; baseline audit
   `docs/engineering/BIOA_2_BASELINE.md` §4, §5.
 
@@ -111,11 +111,127 @@ contract without changing the AnalysisResult store or `bioa/presentation/`.
    `VisualizationVersionConflictError`.
 8. **Out of scope / later work:** WP2-A does not implement real renderers,
    staged filesystem publication (staging render → hash/validation → commit, or
-   orphan cleanup), operation/intent taxonomy/spec patches (WP2-B), or
-   agent/TUI/history/export routing (WP2-D). Staged filesystem publication and
-   renderers belong to **WP2-C1** (Volcano MVP). WP2-B, WP2-C1/C2/C3 and WP2-D
-   have not started. Existing `bioa/presentation/rerender.py` behavior is
-   unchanged.
+   orphan cleanup), operation/intent taxonomy/spec patches (added in WP2-B,
+   see below), or agent/TUI/history/export routing (WP2-D). Staged filesystem
+   publication and renderers belong to **WP2-C1** (Volcano MVP). WP2-C1/C2/C3
+   and WP2-D have not started. Existing `bioa/presentation/rerender.py`
+   behavior is unchanged.
+
+## WP2-B — Operation model, intent schema and spec patches
+
+WP2-B adds the operation taxonomy, per-chart patch allowlist, validated intent
+schema and deterministic parser on top of the WP0 `VisualizationSpec`. It does
+not add renderers, persistence integration, agent/TUI routing or any R
+invocation.
+
+1. **Operation taxonomy** (`bioa/visualization/operations.py`):
+   - `VisualizationOperation`: `STYLE_UPDATE`, `DISPLAY_FILTER`,
+     `PLOT_TRANSFORM`, `ANNOTATION_UPDATE`, `CHART_TYPE_CHANGE`,
+     `ANALYSIS_UPDATE`, `NEW_ANALYSIS`.
+   - `EXECUTABLE_OPERATIONS = {STYLE_UPDATE, DISPLAY_FILTER, PLOT_TRANSFORM,
+     ANNOTATION_UPDATE}` (in-place spec patches);
+     `ANALYSIS_OPERATIONS = {ANALYSIS_UPDATE, NEW_ANALYSIS}` (never spec
+     patches; routed to the existing analysis proposal/confirmation flow in
+     WP2-D).
+   - `CHART_TYPE_CHANGE` is a reserved intent, not executable in the MVP.
+     `COMPATIBLE_CHART_CONVERSIONS = {}`: chart identity remains one
+     `visualization_id` ↔ one immutable `chart_type` (WP2-A), so cross-chart
+     requests must create a new visualization (routing wired in WP2-D).
+   - `VisualizationControl`: `CREATE_VISUALIZATION`, `RESTORE_VERSION`,
+     `LIST_VERSIONS`, `EXPORT` — control intents, not patch operations.
+2. **Patch Allowlist**:
+   - `style.*`: exactly the fields of `bioa.presentation.style.StyleSpec`
+     except legacy `highlight_genes`. Themes/palettes/colors/fonts/ranges reuse
+     `bioa.presentation.style` (`STYLE_THEMES`, `STYLE_PALETTES`, `StyleSpec`)
+     — **no third style vocabulary** is introduced. Legacy
+     `StyleSpec.highlight_genes` is not patchable; the canonical path is
+     `annotations.highlight_genes`.
+   - Volcano-specific paths: `filters.display_only.max_padj` (number ∈ [0, 1]),
+     `filters.display_only.min_abs_logfc` (number ≥ 0),
+     `annotations.reference_lines.padj_threshold` (number ∈ [0, 1]),
+     `annotations.reference_lines.logfc_threshold` (number ≥ 0),
+     `annotations.highlight_genes` (trimmed, non-empty, deduped list copy),
+     `annotations.top_n_up` / `annotations.top_n_down` (int ≥ 0). Color values
+     accept `#RGB`/`#RRGGBB` or the shared named-color set; title must be
+     non-empty; numeric ranges mirror `StyleSpec`/spec validators.
+   - Other chart types currently allow only `style.*`; PCA/enrichment paths are
+     added with their adapters in WP2-C2/C3. `transforms.*` has no allowed paths
+     in the MVP, so `PLOT_TRANSFORM` patches are rejected.
+   - Forbidden paths: exact `analysis_result_id`, `data_ref`, `chart_type`,
+     `parameters` and any `*.` subpath, plus unknown paths and operation
+     mismatches (path prefix must match `STYLE_UPDATE` → `style.`,
+     `DISPLAY_FILTER` → `filters.display_only.`, `ANNOTATION_UPDATE` →
+     `annotations.`, `PLOT_TRANSFORM` → `transforms.`). Empty patches are
+     rejected. All rejections raise `VisualizationPatchError` (subclass of
+     `VisualizationValidationError`).
+   - `apply_patch(spec, patch, operation=None)` infers the operation only when
+     the patch prefixes are unambiguous, deep-copies, validates the patched
+     candidate and returns a new valid `VisualizationSpec`; the input spec and
+     patch are never mutated.
+3. **Reference lines vs display filters vs scientific recalculation (owner
+   review revision 3 semantics):**
+   - `annotations.reference_lines.*` moves visual threshold guides / visual
+     classification only; it never hides points and never changes
+     `AnalysisResult`/scientific summary.
+   - `filters.display_only.*` hides points from the current chart view only; it
+     never modifies source CSV/JSON, `AnalysisResult` or scientific summary,
+     and never implicitly moves reference lines.
+   - The two are independent: patching one leaves the other unchanged (whether
+     present or absent), and a display filter never supplies a missing
+     reference line (or vice versa).
+   - Scientific recalculation (statistical method, contrast, or significance
+     used for scientific conclusions) is `ANALYSIS_UPDATE`/`NEW_ANALYSIS`,
+     carries no spec patch and must go through the existing analysis
+     proposal/confirmation flow in WP2-D; it is never silently mapped to a
+     display filter or reference line.
+   - Ambiguous bare threshold requests (e.g. "把显著性阈值改为 0.01" with no
+     line/filter/recalculate cue) return `needs_clarification=True` with one
+     question covering all three choices and an empty patch. Conflicting
+     reference+filter cues and mixed style+annotation requests also return a
+     clarification-only intent. Explicit cues classify deterministically;
+     explicit recalculation cues win as `ANALYSIS_UPDATE`.
+4. **Intent schema `bioa.visualization_intent/v1`** (`bioa/visualization/intent.py`):
+   - `VisualizationIntent` (`extra="forbid"`): `schema_version`, `operation`,
+     `control` (mutually exclusive), `target_visualization_id`,
+     `target_chart_type`, `patch`, `control_args`, `confidence` (finite ∈
+     [0, 1]), `needs_clarification`, `clarification_question`,
+     `raw_user_request`, `normalized_request`.
+   - Consistency rules: clarification requires a non-empty question and no
+     patch; non-clarification intents require `operation` or `control`;
+     analysis operations never carry a patch; executable operations require a
+     non-empty patch unless clarification-only; `CHART_TYPE_CHANGE` requires a
+     supported `target_chart_type` different from the current chart type and no
+     patch; control intents reject patches; `CREATE_VISUALIZATION` requires
+     `target_chart_type` and no args; `RESTORE_VERSION` accepts exactly one of
+     `previous=True`, `version_number` (int ≥ 1), `version_id` (non-empty);
+     `LIST_VERSIONS` accepts no args; `EXPORT` defaults to
+     `{"format": "svg"}` among `svg`/`png`/`pdf`/`tiff`.
+   - `validate_intent(intent, chart_type=...)` validates executable intents
+     through `validate_patch` (requiring `chart_type` and returning a
+     normalized copy); `apply_intent(spec, intent)` applies only validated
+     executable intents and returns a new spec. Clarification, control,
+     `CHART_TYPE_CHANGE`, `ANALYSIS_UPDATE`/`NEW_ANALYSIS` and invalid intents
+     raise `VisualizationPatchError` without mutating the spec.
+   - `parse_visualization_intent(...)` is deterministic, needs no LLM and never
+     invokes `SkillExecutor`, R, the agent or UI layers. It parses shared style
+     vocabulary (theme/palette/color phrases → `style.*_color`), reference
+     lines, display filters, highlights/top-N annotations, control intents,
+     analysis requests and chart-type changes; otherwise returns a
+     clarification-only intent.
+   - `bioa/visualization/models.py` adds `ReferenceLines` and
+     `VisualizationAnnotations` (extra forbidden, range/type/trim/dedup
+     validation) checked by `validate_visualization_spec`; existing WP0/WP2-A
+     specs and `model_copy(update={"annotations": ...})` remain compatible.
+5. **No R invocation for visualization intents:** intent parsing, validation
+   and patch application operate only in memory on `VisualizationIntent` /
+   `VisualizationSpec`; they do not write AnalysisResult, source artifacts, DB
+   rows or versions. Persisting patched specs as versions and rendering belong
+   to WP2-C/D.
+6. **Out of scope / later work:** WP2-B does not implement renderers, data
+   adapters, staged publication, version creation from intents or
+   agent/TUI/routing of control intents. WP2-C1/C2/C3 and WP2-D have not
+   started; `bioa/presentation/rerender.py`, `project_chat.py`,
+   `AnalysisResult` schema, scientific code and DB/migrations are unchanged.
 
 ## Consequences
 
@@ -125,9 +241,10 @@ contract without changing the AnalysisResult store or `bioa/presentation/`.
 - Legacy `metadata.json` files remain readable and writable by current R/Python
   code; the new reader does not rewrite them.
 - Existing rerender behavior remains presentation-only for style/highlight
-  parameters and does not mutate AnalysisResult. Routing of ambiguous
-  threshold/analysis requests and removal of cutoff parameters from
-  presentation-only handling remain later WP2 work (WP2-B/WP2-D).
+  parameters and does not mutate AnalysisResult. WP2-B defines the
+  reference-line/display-filter/analysis-recalculation intent boundary and
+  patch allowlist; routing of ambiguous threshold/analysis requests and removal
+  of cutoff parameters from presentation-only handling remain WP2-D work.
 - Rendering/publication is not yet wired: callers must supply a publisher for
   initial v1 creation, and creating further versions currently requires an
   external caller to have rendered and supplied metadata/artifact refs.
@@ -140,10 +257,24 @@ contract without changing the AnalysisResult store or `bioa/presentation/`.
   `models.py` (`new_version_id`), `__init__.py` exports;
   `bioa/db/models.py` (`Visualization`, `VisualizationVersion`);
   `bioa/db/migrations.py` (migration v2, ADR-003).
-- Tests: `tests/test_wp2_persistence.py` (17 tests: immutable repository,
+- Tests: `tests/test_wp2_persistence.py` (18 tests: immutable repository,
   rollback, identity/chart checks, expected conflicts, restore/branching, no
-  version-mutation API), `tests/test_wp2_concurrency.py` (6 tests: thread
+  version-mutation API), `tests/test_wp2_concurrency.py` (8 tests: thread
   serialization, expected-version/parent races, foreign parent, restore then
   branch, 4-subprocess cross-process lock), `tests/test_wp2_service.py`
-  (10 tests: ownership/integrity/hash/stale checks, publisher gate/no rows on
+  (15 tests: ownership/integrity/hash/stale checks, publisher gate/no rows on
   failure/retry, spec identity and hash fill).
+- WP2-B: `bioa/visualization/models.py` (`ReferenceLines`,
+  `VisualizationAnnotations`), `validators.py`, `errors.py`
+  (`VisualizationPatchError`), `operations.py` (operation/control enums,
+  `COMPATIBLE_CHART_CONVERSIONS = {}`, patch allowlist, `validate_patch`,
+  `apply_patch`), `intent.py` (`bioa.visualization_intent/v1`,
+  `VisualizationIntent`, `validate_intent`, `apply_intent`,
+  `parse_visualization_intent`), `__init__.py` exports.
+- Tests: `tests/test_wp2_operations.py` (79 tests: annotation/reference-line
+  schema, taxonomy/allowlist/forbidden paths/out-of-range/operation mismatch,
+  patch application independence, intent schema/rules, deterministic parser for
+  style/color/reference lines/display filters/annotations/analysis/controls,
+  parse → validate_intent → apply_intent integration for style, reference line,
+  display filter and highlight, clarification/no-patch rejection, and
+  WP0/WP2-A spec + `model_copy(update={"annotations": ...})` compatibility).

@@ -1540,3 +1540,358 @@ def test_parse_validates_against_chart_allowlist_and_apply_intent_sequence():
         "EGFR",
         "TP53",
     ]
+
+
+# --- Task 4: parse -> validate_intent -> apply_intent integration & boundaries ---
+
+
+def test_parse_validate_apply_highlight_intent_full_chain():
+    base = _valid_spec(
+        filters={"display_only": {"max_padj": 0.05}},
+        annotations={
+            "reference_lines": {"padj_threshold": 0.01, "logfc_threshold": 1.0},
+            "highlight_genes": ["TP53"],
+            "top_n_down": 2,
+        },
+        style={"theme": "classic", "up_color": "#000000"},
+    )
+    base_dump = base.model_dump(mode="json")
+
+    highlight = parse_visualization_intent(
+        "只标记 TP53、EGFR 和 MYC", chart_type=base.chart_type, current_spec=base
+    )
+    assert highlight.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert highlight.patch == {
+        "annotations.highlight_genes": ["TP53", "EGFR", "MYC"]
+    }
+    assert (
+        validate_intent(highlight, chart_type=base.chart_type).patch
+        == highlight.patch
+    )
+    applied = apply_intent(base, highlight)
+    assert isinstance(applied, VisualizationSpec)
+    assert applied is not base
+    assert applied.annotations["highlight_genes"] == ["TP53", "EGFR", "MYC"]
+    assert applied.annotations["top_n_down"] == 2
+    assert applied.annotations["reference_lines"] == {
+        "padj_threshold": 0.01,
+        "logfc_threshold": 1.0,
+    }
+    assert applied.filters == base.filters
+    assert applied.style == base.style
+    assert applied.visualization_id == base.visualization_id
+    assert applied.analysis_result_id == base.analysis_result_id
+    assert applied.chart_type == base.chart_type
+    assert applied.data_ref == base.data_ref
+    assert applied.created_at == base.created_at
+    assert base.model_dump(mode="json") == base_dump
+
+    applied_dump = applied.model_dump(mode="json")
+    additive = parse_visualization_intent(
+        "同时标记 BRCA1", chart_type=base.chart_type, current_spec=applied
+    )
+    assert additive.patch == {
+        "annotations.highlight_genes": ["TP53", "EGFR", "MYC", "BRCA1"]
+    }
+    additive_spec = apply_intent(applied, additive)
+    assert additive_spec.annotations["highlight_genes"] == [
+        "TP53",
+        "EGFR",
+        "MYC",
+        "BRCA1",
+    ]
+    assert additive_spec.annotations["reference_lines"] == {
+        "padj_threshold": 0.01,
+        "logfc_threshold": 1.0,
+    }
+    assert applied.model_dump(mode="json") == applied_dump
+
+    combined = parse_visualization_intent(
+        "只标记 TP53，并标注 top 5 上调基因",
+        chart_type=base.chart_type,
+        current_spec=additive_spec,
+    )
+    combined_spec = apply_intent(additive_spec, combined)
+    assert combined_spec.annotations["highlight_genes"] == ["TP53"]
+    assert combined_spec.annotations["top_n_up"] == 5
+    assert combined_spec.annotations["reference_lines"] == {
+        "padj_threshold": 0.01,
+        "logfc_threshold": 1.0,
+    }
+    assert combined_spec.filters == base.filters
+    assert combined_spec.style == base.style
+
+    cleared = parse_visualization_intent(
+        "清除高亮", chart_type=base.chart_type, current_spec=combined_spec
+    )
+    cleared_spec = apply_intent(combined_spec, cleared)
+    assert cleared_spec.annotations["highlight_genes"] == []
+    assert cleared_spec.annotations["reference_lines"] == {
+        "padj_threshold": 0.01,
+        "logfc_threshold": 1.0,
+    }
+    assert cleared_spec.filters == base.filters
+    assert base.model_dump(mode="json") == base_dump
+
+
+def test_clarification_and_mixed_intents_produce_no_patch_and_cannot_apply():
+    base = _valid_spec()
+    base_dump = base.model_dump(mode="json")
+    ambiguous_requests = [
+        "把显著性阈值改为 0.01",
+        "把参考线改到 0.01 并且只显示 padj < 0.05 的点",
+        "把上调基因改成红色并只标记 TP53",
+        "换个 neon 风格",
+        "帮我把图弄好看点",
+        "   ",
+    ]
+    for text in ambiguous_requests:
+        intent = parse_visualization_intent(
+            text, chart_type=base.chart_type, current_spec=base
+        )
+        assert intent.needs_clarification is True, text
+        assert intent.operation is None, text
+        assert intent.control is None, text
+        assert intent.patch == {}, text
+        assert intent.clarification_question, text
+        validated = validate_intent(intent, chart_type=base.chart_type)
+        assert validated.needs_clarification is True, text
+        assert validated.patch == {}, text
+        with pytest.raises(VisualizationPatchError):
+            apply_intent(base, intent)
+        assert base.model_dump(mode="json") == base_dump
+
+    odd_clarification = VisualizationIntent(
+        operation="STYLE_UPDATE",
+        needs_clarification=True,
+        clarification_question="?",
+    )
+    assert validate_intent(
+        odd_clarification, chart_type="volcano"
+    ).operation is VisualizationOperation.STYLE_UPDATE
+    with pytest.raises(VisualizationPatchError):
+        apply_intent(base, odd_clarification)
+    assert base.model_dump(mode="json") == base_dump
+
+    for control in (
+        VisualizationIntent(control="LIST_VERSIONS"),
+        VisualizationIntent(control="EXPORT"),
+        VisualizationIntent(
+            control="RESTORE_VERSION", control_args={"previous": True}
+        ),
+        VisualizationIntent(
+            control="CREATE_VISUALIZATION", target_chart_type="volcano"
+        ),
+        VisualizationIntent(operation="ANALYSIS_UPDATE"),
+        VisualizationIntent(operation="NEW_ANALYSIS"),
+        VisualizationIntent(
+            operation="CHART_TYPE_CHANGE", target_chart_type="pca"
+        ),
+    ):
+        with pytest.raises(VisualizationPatchError):
+            apply_intent(base, control)
+        assert base.model_dump(mode="json") == base_dump
+
+
+@pytest.mark.parametrize(
+    "intent",
+    [
+        VisualizationIntent(
+            operation="STYLE_UPDATE",
+            patch={"analysis_result_id": "res-2"},
+        ),
+        VisualizationIntent(
+            operation="STYLE_UPDATE",
+            patch={"data_ref.artifact_id": "art-2"},
+        ),
+        VisualizationIntent(
+            operation="STYLE_UPDATE", patch={"chart_type": "pca"}
+        ),
+        VisualizationIntent(
+            operation="STYLE_UPDATE", patch={"parameters.method": "welch"}
+        ),
+        VisualizationIntent(
+            operation="STYLE_UPDATE", patch={"style.unknown": 1}
+        ),
+        VisualizationIntent(
+            operation="STYLE_UPDATE", patch={"style.highlight_genes": ["TP53"]}
+        ),
+        VisualizationIntent(
+            operation="STYLE_UPDATE", patch={"style.font_size": 201}
+        ),
+        VisualizationIntent(
+            operation="STYLE_UPDATE", patch={"style.up_color": "notacolor"}
+        ),
+        VisualizationIntent(
+            operation="STYLE_UPDATE",
+            patch={"style.theme": "dark", "filters.display_only.max_padj": 0.05},
+        ),
+        VisualizationIntent(
+            operation="DISPLAY_FILTER",
+            patch={"filters.display_only.max_padj": 1.5},
+        ),
+        VisualizationIntent(
+            operation="DISPLAY_FILTER",
+            patch={"filters.display_only.min_abs_logfc": -0.1},
+        ),
+        VisualizationIntent(
+            operation="DISPLAY_FILTER",
+            patch={"annotations.highlight_genes": ["TP53"]},
+        ),
+        VisualizationIntent(
+            operation="ANNOTATION_UPDATE",
+            patch={"annotations.reference_lines.padj_threshold": 2.0},
+        ),
+        VisualizationIntent(
+            operation="ANNOTATION_UPDATE",
+            patch={"annotations.reference_lines.logfc_threshold": -1},
+        ),
+        VisualizationIntent(
+            operation="ANNOTATION_UPDATE", patch={"style.theme": "dark"}
+        ),
+        VisualizationIntent(
+            operation="PLOT_TRANSFORM",
+            patch={"transforms.filter": {"min": 1}},
+        ),
+    ],
+)
+def test_apply_intent_rejects_forbidden_out_of_range_and_operation_mismatch(
+    intent,
+):
+    base = _valid_spec(
+        filters={"display_only": {"max_padj": 0.05}},
+        annotations={
+            "reference_lines": {"padj_threshold": 0.01},
+            "highlight_genes": ["TP53"],
+        },
+    )
+    base_dump = base.model_dump(mode="json")
+    with pytest.raises(VisualizationPatchError):
+        validate_intent(intent, chart_type=base.chart_type)
+    with pytest.raises(VisualizationPatchError):
+        apply_intent(base, intent)
+    assert base.model_dump(mode="json") == base_dump
+
+
+def test_apply_intent_rejects_bad_input_types_without_mutation():
+    base = _valid_spec()
+    base_dump = base.model_dump(mode="json")
+    style_intent = VisualizationIntent(
+        operation="STYLE_UPDATE", patch={"style.theme": "dark"}
+    )
+    for bad_spec in (base.model_dump(mode="json"), None, "spec"):
+        with pytest.raises(VisualizationPatchError):
+            apply_intent(bad_spec, style_intent)  # type: ignore[arg-type]
+    for bad_intent in (
+        style_intent.model_dump(mode="json"),
+        None,
+        {"operation": "STYLE_UPDATE", "patch": {"style.theme": "dark"}},
+    ):
+        with pytest.raises(VisualizationPatchError):
+            apply_intent(base, bad_intent)  # type: ignore[arg-type]
+    with pytest.raises(VisualizationPatchError):
+        validate_intent(base, chart_type="volcano")  # type: ignore[arg-type]
+    with pytest.raises(VisualizationPatchError):
+        validate_intent(style_intent, chart_type="not-a-chart")
+    with pytest.raises(VisualizationPatchError):
+        validate_intent(style_intent, chart_type=None)
+    assert base.model_dump(mode="json") == base_dump
+
+
+def test_wp0_style_spec_and_model_copy_annotations_remain_compatible():
+    wp0_payload = {
+        "schema_version": "bioa.visualization_spec/v1",
+        "visualization_id": "viz-001",
+        "analysis_result_id": "res-123",
+        "chart_type": "volcano",
+        "data_ref": {"artifact_id": "art-de", "content_hash": "sha256:deadbeef"},
+        "encoding": {"x": "logFC", "y": "-log10(padj)", "label": "gene"},
+        "filters": {"display_only": {"min_abs_logfc": 0.5, "max_padj": 0.05}},
+        "transforms": [],
+        "style": {"theme": "nature", "palette": "npg", "font_size": 14},
+        "annotations": {
+            "top_n_up": 10,
+            "top_n_down": 10,
+            "highlight_genes": ["TP53"],
+        },
+        "renderer": {"preferred": "ggplot2", "interactive": False},
+    }
+    wp0_snapshot = copy.deepcopy(wp0_payload)
+    spec = validate_visualization_spec(wp0_payload)
+    assert wp0_payload == wp0_snapshot
+
+    # WP2-A persists specs as JSON and restores them from spec_json.
+    restored = VisualizationSpec.model_validate(spec.model_dump(mode="json"))
+    assert restored.visualization_id == "viz-001"
+    assert restored.analysis_result_id == "res-123"
+    assert restored.data_ref.content_hash == "sha256:deadbeef"
+    assert restored.encoding == {
+        "x": "logFC",
+        "y": "-log10(padj)",
+        "label": "gene",
+    }
+    assert restored.renderer.preferred == "ggplot2"
+
+    color_intent = parse_visualization_intent(
+        "把上调基因改成红色", chart_type=restored.chart_type, current_spec=restored
+    )
+    recolored = apply_intent(restored, color_intent)
+    assert recolored.style.up_color == "#D62728"
+    assert recolored.style.theme == "nature"
+    assert recolored.style.palette == "npg"
+    assert recolored.style.font_size == 14
+    assert recolored.annotations == restored.annotations
+    assert recolored.filters == restored.filters
+    assert recolored.encoding == restored.encoding
+    assert recolored.transforms == restored.transforms
+    assert recolored.renderer == restored.renderer
+    assert recolored.schema_version == "bioa.visualization_spec/v1"
+    assert recolored.visualization_id == restored.visualization_id
+    assert recolored.analysis_result_id == restored.analysis_result_id
+    assert recolored.chart_type == restored.chart_type
+    assert recolored.data_ref == restored.data_ref
+    assert recolored.created_at == restored.created_at
+    assert restored.model_dump(mode="json") == spec.model_dump(mode="json")
+
+    copied = restored.model_copy(
+        update={
+            "annotations": {
+                "top_n_up": 5,
+                "reference_lines": {"padj_threshold": 0.01},
+                "highlight_genes": ["EGFR"],
+            }
+        }
+    )
+    assert spec_issues(copied) == []
+    assert validate_visualization_spec(copied) is copied
+    assert restored.annotations["highlight_genes"] == ["TP53"]
+    assert "reference_lines" not in restored.annotations
+    assert copied.annotations["reference_lines"] == {"padj_threshold": 0.01}
+
+    filter_intent = parse_visualization_intent(
+        "只显示 padj < 0.01 的点",
+        chart_type=copied.chart_type,
+        current_spec=copied,
+    )
+    filtered = apply_intent(copied, filter_intent)
+    assert filtered.filters.display_only == {
+        "min_abs_logfc": 0.5,
+        "max_padj": 0.01,
+    }
+    assert filtered.annotations == copied.annotations
+    assert filtered.annotations["reference_lines"] == {"padj_threshold": 0.01}
+    assert filtered.style == copied.style
+    assert filtered.encoding == copied.encoding
+    assert restored.annotations["highlight_genes"] == ["TP53"]
+
+    ref_intent = parse_visualization_intent(
+        "把阈值线改到 0.02",
+        chart_type=filtered.chart_type,
+        current_spec=filtered,
+    )
+    ref_applied = apply_intent(filtered, ref_intent)
+    assert ref_applied.annotations["reference_lines"]["padj_threshold"] == 0.02
+    assert ref_applied.filters.display_only == {
+        "min_abs_logfc": 0.5,
+        "max_padj": 0.01,
+    }
