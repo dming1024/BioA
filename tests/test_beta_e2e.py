@@ -1061,6 +1061,72 @@ def test_invalid_group_attachment_rejected_then_valid_attachment_recovers(tmp_pa
     assert Path(du["understanding_path"]).is_file()
 
 
+def test_attached_group_metadata_columns_preserved(tmp_path):
+    data_dir = tmp_path / "project"
+    _write_counts(data_dir, with_group=False)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = create_project("beta_group_metadata", str(data_dir))
+    turn = send_message(
+        project.id,
+        content="比较 treated 和 control 做差异分析，用 edger",
+        settings=settings,
+    )
+    assert turn.state == "interview"
+
+    attached = tmp_path / "group_with_design.csv"
+    with attached.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["sample", "group", "batch", "subject_id"])
+        writer.writerows(
+            [
+                ["S1", "control", "B1", "P1"],
+                ["S2", "control", "B1", "P2"],
+                ["S3", "control", "B2", "P3"],
+                ["S4", "treated", "B1", "P1"],
+                ["S5", "treated", "B1", "P2"],
+                ["S6", "treated", "B2", "P3"],
+            ]
+        )
+    turn = send_message(
+        project.id,
+        content="使用附件分组",
+        attachments={"group": str(attached)},
+        settings=settings,
+    )
+    assert turn.state == "awaiting_execution_approval", turn.assistant
+    proposal = turn.proposal
+    assert proposal is not None
+    materialized = Path(proposal["inputs"]["group"])
+    assert materialized.is_file()
+    assert materialized.parent.name == "inputs"
+    assert materialized.read_bytes() == attached.read_bytes()
+    with materialized.open(newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == ["sample", "group", "batch", "subject_id"]
+        rows = list(reader)
+    assert len(rows) == 6
+    by_sample = {row["sample"]: row for row in rows}
+    assert by_sample["S1"]["batch"] == "B1"
+    assert by_sample["S4"]["subject_id"] == "P1"
+    assert by_sample["S6"]["batch"] == "B2"
+
+    spec = proposal["dataset_spec"]
+    design = spec["experimental_design"]
+    assert design["batch_column"] == "batch"
+    assert design["pairing_column"] == "subject_id"
+    assert design["replicate_classification"] == "paired"
+    assert set(design["groups"]) == {"treated", "control"}
+    du = proposal["data_understanding"]
+    assert du["groups"]["treated"]["n_samples"] == 3
+    assert du["groups"]["control"]["n_samples"] == 3
+    assert "未重新推断分组" in du["group_confirmation"]["statement"]
+    saved = json.loads(Path(du["understanding_path"]).read_text(encoding="utf-8"))
+    exp_value = saved["fields"]["experimental_design"]["value"]
+    assert exp_value["batch_column"] == "batch"
+    assert exp_value["pairing_column"] == "subject_id"
+
+
 def test_stale_project_understanding_not_bound_to_new_task(tmp_path):
     data_dir = tmp_path / "project"
     _write_counts(data_dir)
@@ -1385,6 +1451,68 @@ def test_confirmation_record_uses_understanding_groups_over_file(tmp_path):
         assert record2["groups"] == {"Drug": 4, "Vehicle": 2}
         assert record2["groups_source"] == "data_design_override"
         assert record2["group_file_verification"]["verified"] is False
+
+        # Same per-group counts but different sample membership must not verify.
+        task3 = Task(
+            project_id=project.id,
+            title="swapped samples de",
+            analysis_type="differential_expression",
+            state="awaiting_execution_approval",
+        )
+        db.add(task3)
+        db.commit()
+        db.refresh(task3)
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"task_dataset_id:{task3.id}",
+            value="ds-swapped",
+            status="file_verified",
+            source="dataset_flow",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"task_data_understanding:{task3.id}",
+            value={
+                "schema_version": "bioa.data_understanding/v1",
+                "dataset_id": "ds-swapped",
+                "understanding_sha256": "swap-sha",
+                "groups": {
+                    "control": {"n_samples": 3, "samples": ["S4", "S5", "S6"]},
+                    "treated": {"n_samples": 3, "samples": ["S1", "S2", "S3"]},
+                },
+            },
+            status="file_verified",
+            source="dataset_flow",
+        )
+        db.commit()
+        task3_row = db.get(Task, task3.id)
+        record3 = project_chat_module._record_data_understanding_confirmation(
+            db,
+            project=project_row,
+            contract=contract,
+            task=task3_row,
+            readiness=readiness,
+            task_dataset_id="ds-swapped",
+        )
+        assert record3 is not None
+        assert record3["groups"] == {"control": 3, "treated": 3}
+        verification3 = record3["group_file_verification"]
+        assert verification3["verified"] is False
+        assert verification3["mismatch"]["counts_match"] is True
+        assert verification3["mismatch"]["sample_sets_match"] is False
+        assert verification3["mismatch"]["confirmed_samples"]["control"] == [
+            "S4",
+            "S5",
+            "S6",
+        ]
+        assert verification3["mismatch"]["file_samples"]["control"] == [
+            "S1",
+            "S2",
+            "S3",
+        ]
+        assert record3["warnings"]
 
 
 # ---------------------------------------------------------------------------

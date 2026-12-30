@@ -5236,6 +5236,31 @@ def _confirmation_groups_from_summary(summary: dict[str, Any]) -> dict[str, int]
     return groups
 
 
+def _confirmation_sample_sets_from_summary(
+    summary: dict[str, Any],
+) -> tuple[dict[str, list[str]], bool]:
+    """Return ({group: sorted samples}, complete) from the compact summary."""
+    raw_groups = summary.get("groups")
+    if not isinstance(raw_groups, dict) or not raw_groups:
+        return {}, False
+    out: dict[str, list[str]] = {}
+    complete = True
+    for name, info in raw_groups.items():
+        if not isinstance(info, dict):
+            complete = False
+            continue
+        samples = info.get("samples")
+        count = info.get("n_samples")
+        if not isinstance(samples, list):
+            complete = False
+            continue
+        cleaned = sorted(str(sample) for sample in samples)
+        if isinstance(count, int) and len(cleaned) < count:
+            complete = False
+        out[str(name)] = cleaned
+    return out, complete
+
+
 def _record_data_understanding_confirmation(
     db: Session,
     *,
@@ -5299,6 +5324,7 @@ def _record_data_understanding_confirmation(
                 groups_source = "data_design_override"
 
     file_groups: dict[str, int] | None = None
+    file_samples: dict[str, list[str]] = {}
     if group_path and Path(group_path).is_file():
         try:
             parsed = parse_group_table(group_path) or {}
@@ -5308,17 +5334,43 @@ def _record_data_understanding_confirmation(
                     str(name): (len(members) if isinstance(members, list) else members)
                     for name, members in raw_groups.items()
                 }
+                file_samples = {
+                    str(name): sorted(str(sample) for sample in members)
+                    for name, members in raw_groups.items()
+                    if isinstance(members, list)
+                }
         except Exception:
             file_groups = None
+            file_samples = {}
+    confirmed_samples, samples_complete = (
+        _confirmation_sample_sets_from_summary(summary)
+    )
     mismatch: dict[str, Any] | None = None
     verified: bool | None = None
     if file_groups is not None:
-        verified = bool(confirmed_groups) and file_groups == confirmed_groups
+        counts_match = bool(confirmed_groups) and file_groups == confirmed_groups
+        if samples_complete and file_samples:
+            sample_sets_match: bool | None = file_samples == confirmed_samples
+            verified = counts_match and bool(sample_sets_match)
+        else:
+            sample_sets_match = None
+            verified = counts_match
         if not verified:
             mismatch = {
                 "confirmed_groups": dict(confirmed_groups),
                 "file_groups": dict(file_groups),
+                "counts_match": counts_match,
+                "sample_sets_match": sample_sets_match,
             }
+            if samples_complete:
+                mismatch["confirmed_samples"] = {
+                    name: list(samples)
+                    for name, samples in confirmed_samples.items()
+                }
+            if file_samples:
+                mismatch["file_samples"] = {
+                    name: list(samples) for name, samples in file_samples.items()
+                }
     from datetime import datetime, timezone
 
     value: dict[str, Any] = {
@@ -7410,6 +7462,23 @@ def _materialize_group_mapping_file(
     return path
 
 
+def _copy_group_attachment_file(
+    *,
+    project: Project,
+    settings: Settings,
+    task_id: str,
+    source: Path,
+) -> Path:
+    """Copy a validated attached group table preserving all metadata columns."""
+    target_dir = _project_inline_inputs_dir(project, settings)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    path = target_dir / (
+        f"group_input_{task_id}_{uuid.uuid4().hex[:12]}{source.suffix or '.csv'}"
+    )
+    path.write_bytes(source.read_bytes())
+    return path
+
+
 def _validate_group_assignment(
     groups: dict[str, list[str]], sample_order: list[str]
 ) -> tuple[dict[str, list[str]] | None, str | None]:
@@ -7598,17 +7667,33 @@ def _try_handle_pending_group_supply(
                 readiness=readiness,
                 detail=f"附件分组表 {source.name} 校验失败：{error}",
             )
-        path = _materialize_group_mapping_file(
+        path = _copy_group_attachment_file(
             project=project,
             settings=settings,
             task_id=task.id,
-            groups=validated,
+            source=source,
         )
         supplied_path = str(path.resolve())
+        design_columns = [
+            f"{key}={parsed.get(key)}"
+            for key in (
+                "batch_column",
+                "pairing_column",
+                "technical_replicate_column",
+                "biological_unit_column",
+                "timepoint_column",
+            )
+            if isinstance(parsed, dict) and parsed.get(key)
+        ]
+        design_txt = (
+            f"; preserved design columns: {', '.join(design_columns)}"
+            if design_columns
+            else ""
+        )
         evidence = (
             f"user attached group file {source.name} "
             f"(validated against counts: {len(validated)} groups, "
-            f"{len(sample_order)} samples)"
+            f"{len(sample_order)} samples{design_txt})"
         )
     elif content and not attachments:
         design = DataInterviewer._parse_design(content)
