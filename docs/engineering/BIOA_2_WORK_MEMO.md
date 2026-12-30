@@ -391,7 +391,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 ```
 
 - 聚焦测试实际计数：WP2-C1 export 5 + volcano MVP 16 + render persistence 10 + WP2-B operations 87 + WP0 兼容 25 + WP2 持久化 20 + 并发 8 + service 15 + DB 迁移 17 = **203 passed**（0 failed）。`benchmarks/reports/` 已清理。
-- **Controller 验证状态（隔离 sanitized 环境，非本 subagent 执行）：** 聚焦测试已通过（203）；`--audit-skills`/`--benchmark` 本地已通过；`tests/test_phase5_step3_execution.py` 与全量套件由 controller 在隔离环境另行复跑，尚未由 controller 验证；本地已知 9 个 GEO/TCGA 下载测试受 Windows R 路径限制（见上文），不得记为通过。真实 `data/bioa.db` 未被读取或修改；WP2-C2/C3/D 尚未开始。
+- **Controller 验证状态：** 上述 203 聚焦测试与 `--audit-skills`/`--benchmark` 均由本 Task 5 subagent 在本地 WSL2 环境执行并通过；controller **尚未**在隔离 sanitized 环境复跑 C1 的聚焦测试、`--audit-skills`、`--benchmark`、`tests/test_phase5_step3_execution.py` 或全量套件（将在 review 后另行验证）。本地已知 9 个 GEO/TCGA 下载测试受 Windows R 路径限制（见上文），不得记为通过。真实 `data/bioa.db` 未被读取或修改；WP2-C2/C3/D 尚未开始。
 
 ---
 
@@ -401,7 +401,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 2. **rerender 行为调整**：以前会原地写回 AnalysisResult；现在不改写，presentation 状态改存 DB `ProvenanceRecord(record_type="presentation_update")`、DB artifacts 行与项目记忆。已更新对应测试；现有 TUI/多轮样式流程测试已通过。
 3. **WP2 必须处理的阈值语义遗留**：`bioa/presentation/rerender.py` 的 `SKILL_PRESENTATION_PARAMS` 目前仍包含 DE 的 `padj_cutoff`/`lfc_cutoff`，且 `_refresh_summary_from_table` 会按展示参数计算项目记忆中的 summary 计数（不改 AnalysisResult 本身）。WP2-B 已定义 reference lines / display filters / scientific recalculation 三分类与 patch allowlist（见 ADR-002 WP2-B），但尚未接入 rerender/对话路由；WP2-D 需清理展示参数阈值语义并接入新路径，避免把分析变更误判为展示变更。
 4. **样式词表仍有多处**：`agent/style.py`、`presentation/style.py`、`execution/plot_style.R`、各 `skill.md`；WP0/WP1/WP2-A/WP2-B 未合并，后续 WP2 处理。
-5. **WP2 数据库与进度状态**：migration v2 已创建 `visualizations` / `visualization_versions` 表（`CURRENT_SCHEMA_VERSION=2`）；仍未建 `analysis_results` 表（永久不建）。真实 `data/bioa.db` 尚未迁移且 WP2-B 未触碰。WP2-B（operation/intent/spec patch）已完成；WP2-C（真实渲染器与 staged filesystem publication，C1 Volcano MVP 起步）、WP2-D（agent/TUI/历史/导出/双写）尚未开始。
+5. **WP2 数据库与进度状态**：migration v2 已创建 `visualizations` / `visualization_versions` 表（`CURRENT_SCHEMA_VERSION=2`）；仍未建 `analysis_results` 表（永久不建）。真实 `data/bioa.db` 尚未迁移且 WP2-C1 未触碰。WP2-B（operation/intent/spec patch）已完成；WP2-C1（Volcano MVP：Volcano adapter/registry、renderer reference lines/labels、staged filesystem publication/reconcile/regeneration、create/apply-intent/restore 服务流、export copies）已完成；WP2-C2（PCA）、WP2-C3（enrichment dot plot）与 WP2-D（agent/TUI/历史/导出路由/双写）尚未开始。
 6. **WP1 验证范围与限制**：
    - 只有 `differential_expression` 达到 L2；5 个 Wave A 技能为 L1；其余 21 个技能 `NOT_VALIDATED`。
    - 无 L3（独立真实数据集）与 L4（领域专家评审）证据；报告明确不声称 L3/L4，`L4` 要求人工 reviewer 字段。
@@ -412,7 +412,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 8. 全量测试耗时较长（本地 WSL2 实测 A 组 21:43 / B 组 25:11，两组并发）；`timeout 1800` 不够，后续建议拆两组并 `timeout 2400+` 后台跑。
 9. WP0/WP1 已按 §8 提交；WP2-A Task 1–4 已按 §9 提交；WP2-B Task 1–4 已按 §10 提交（design/plan 文档已由 `da92169`/`cfa639c` 提交）。Task 4 文档提交后工作区应为 clean。
 10. **WP2-A 已知限制/边界**：
-   - WP2-A 只实现持久化基础，不含真实渲染器、staged filesystem publication 或孤儿清理；`create_initial_visualization()` 需要调用方注入 `publisher`，`create_version()` 需要调用方在事务外完成渲染并提供 metadata/artifact refs。真实 staged publication 与 Volcano MVP 属于 WP2-C1。
+   - WP2-A 只实现持久化基础，不含真实渲染器、staged filesystem publication 或孤儿清理；`create_initial_visualization()` 需要调用方注入 `publisher`，`create_version()` 需要调用方在事务外完成渲染并提供 metadata/artifact refs。真实 staged publication 与 Volcano MVP 已在 WP2-C1 实现。
    - 跨进程并发锁要求提供 `lock_root` 且平台有 `fcntl`；否则只保证进程内线程串行（`BEGIN IMMEDIATE` 与唯一约束仍提供 SQLite 层面的冲突保护）。
    - repository 写函数拥有短事务：会先回滚调用方 session 中未提交的事务，调用方不得期望未提交状态跨写调用保留。
    - `_THREAD_LOCKS` 按 visualization id 在进程生命周期内累积锁对象（当前范围内可接受）。
@@ -443,11 +443,12 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 
 ## 6. 下一步建议
 
-1. **WP0 / WP1 已提交**（见 §8）；**WP2-A Task 1–4 已提交、Task 5 文档/聚焦验证已完成**（见 §9）；**WP2-B Task 1–4 已提交、聚焦验证已完成**（见 §10）。WP2-A/WP2-B 的聚焦测试与审计/基准已通过；phase5、全量套件与 R 依赖测试由 controller 在隔离环境另行验证。
-2. **下一步：WP2-C1 — Volcano MVP**（尚未开始；WP2-C2/C3、WP2-D 亦未开始；规范 §6 / §12.5；注意环境限制：本地 9 个 GEO/TCGA 下载测试未在 Linux R 环境下验证）：
+1. **WP0 / WP1 已提交**（见 §8）；**WP2-A Task 1–4 已提交、Task 5 文档/聚焦验证已完成**（见 §9）；**WP2-B Task 1–4 已提交、聚焦验证已完成**（见 §10）；**WP2-C1 Task 1–5 已提交、Task 5 文档/聚焦验证已完成**（见 §11）。WP2-A/WP2-B 的聚焦测试与审计/基准已通过（controller 已在隔离环境复跑 WP2-B phase5）；WP2-C1 的 203 聚焦测试、`--audit-skills`、`--benchmark` 为 subagent 本地执行并通过，C1 的 controller 隔离 sanitized 环境复跑（聚焦/audit/benchmark/phase5/全量套件/R 依赖测试）尚未执行。
+2. **WP2-C1 — Volcano MVP 已完成**（见 §11 / ADR-002 WP2-C1）；**下一步：WP2-C2（PCA）、WP2-C3（enrichment dot plot）、WP2-D**（均尚未开始；规范 §6 / §12.5；注意环境限制：本地 9 个 GEO/TCGA 下载测试未在 Linux R 环境下验证）：
    - WP2-B 已完成：operation taxonomy、`bioa.visualization_intent/v1`、Patch Allowlist、三分类阈值语义与确定性解析器（见 §10）。
-   - WP2-C1：staged filesystem publication 协调器、Volcano 数据适配器与渲染；display filter 不得改源 CSV/JSON 与 AnalysisResult；reference lines 不隐藏点；随后 C2 PCA、C3 enrichment dot plot。
-   - WP2-D：接入多轮对话/TUI/历史/恢复/导出与迁移期兼容双写；清理 rerender 的阈值语义（见 §5 第 3 项）与样式词表；TUI 明确提示“未重新运行科学分析”/新分析提案；接入 WP2-B intent/control 路由。
+   - WP2-C1 已完成：Volcano 数据适配器与渲染（display filter 不改源 CSV/JSON 与 AnalysisResult；reference lines 不隐藏点）、staged filesystem publication/reconcile/regeneration、create/apply-intent/restore 服务流与 export copies。
+   - WP2-C2/C3：PCA、enrichment dot plot 的 adapter/registry/renderer 与对应 allowlist 路径。
+   - WP2-D：接入多轮对话/TUI/历史/恢复/导出路由与迁移期兼容双写；清理 rerender 的阈值语义（见 §5 第 3 项）与样式词表；TUI 明确提示“未重新运行科学分析”/新分析提案；接入 WP2-B intent/control 路由。
    - 验收测试：样式更新不调用 R Skill runner；display filter 不改源产物；视觉版本绑定 AnalysisResult；可从保存 spec 重新渲染；历史列出/恢复；导出元数据含 AnalysisResult ID + spec version。
 3. 每次改动后先跑聚焦测试：
    ```bash
