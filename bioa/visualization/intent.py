@@ -441,7 +441,9 @@ def _parse_control_intent(
         return _intent_with_meta(
             meta, control=VisualizationControl.LIST_VERSIONS
         )
-    if _EXPORT_VERB_RE.search(raw) and _EXPORT_CUE_RE.search(raw):
+    if _EXPORT_VERB_RE.search(raw) and (
+        _EXPORT_CUE_RE.search(raw) or _EXPORT_FORMAT_RE.search(raw)
+    ):
         fmt = "svg"
         fmt_match = _EXPORT_FORMAT_RE.search(raw)
         if fmt_match is not None:

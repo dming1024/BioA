@@ -16,6 +16,8 @@ from types import SimpleNamespace
 import pytest
 
 from bioa.agent.memory import (
+    add_project_message,
+    clear_pending_proposal,
     delete_project_field,
     get_project_value,
     list_project_context,
@@ -110,6 +112,31 @@ def _de_rows() -> list[list[str]]:
     for i in range(1, 11):
         rows.append([f"NS{i:02d}", "0.10", "0.5", "0.90"])
     return rows
+
+
+def _write_counts_group(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    samples = ["S1", "S2", "S3", "S4", "S5", "S6"]
+    with (root / "counts.csv").open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["gene", *samples])
+        for i in range(1, 61):
+            row = []
+            for j, sample in enumerate(samples):
+                value = 40 + (i * 17) % 50
+                if sample in {"S4", "S5", "S6"} and i == 1:
+                    value *= 8
+                elif sample in {"S4", "S5", "S6"} and i == 2:
+                    value = max(1, value // 8)
+                row.append(int(value))
+            writer.writerow([f"g{i:02d}", *row])
+    with (root / "group.csv").open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["sample", "group"])
+        for sample in samples:
+            writer.writerow(
+                [sample, "treated" if sample in {"S4", "S5", "S6"} else "control"]
+            )
 
 
 def _seed_de_result(
@@ -252,6 +279,7 @@ def test_visualization_create_v1_from_saved_de_result_without_r(flow_env, monkey
     turn = send_message(env.project_id, content="画火山图", settings=env.settings)
 
     assert turn.state == "completed", turn.assistant
+    assert turn.execution_ok is True
     assert turn.message_type == "result"
     assert turn.skill is None
     assert "AnalysisResult: res-de-1" in turn.assistant
@@ -348,6 +376,7 @@ def test_visualization_flow_result_shape_and_context_for_snapshot(flow_env):
         assert result.question is None
         assert result.missing_fields == []
         assert result.artifacts and "path" in result.artifacts[0]
+        assert result.execution["ok"] is True
         assert result.execution["analysis_rerun"] is False
         assert result.context
         keys = {row.field_key for row in result.context}
@@ -358,6 +387,7 @@ def test_visualization_create_missing_source_and_pca_unsupported_friendly(flow_e
     env = flow_env
     turn = send_message(env.project_id, content="画火山图", settings=env.settings)
     assert turn.state == "failed"
+    assert turn.execution_ok is False
     assert turn.message_type == "error"
     assert "未找到" in turn.assistant or "没有" in turn.assistant
     assert turn.execution["analysis_rerun"] is False
@@ -367,6 +397,7 @@ def test_visualization_create_missing_source_and_pca_unsupported_friendly(flow_e
 
     turn = send_message(env.project_id, content="画 PCA 图", settings=env.settings)
     assert turn.state == "failed"
+    assert turn.execution_ok is False
     assert "PCA" in turn.assistant
     assert _visualizations(env) == []
 
@@ -419,6 +450,7 @@ def test_visualization_multi_turn_updates_are_immutable_and_no_r(flow_env, monke
     for expected_number, (text, operation, check) in enumerate(updates, start=2):
         turn = send_message(env.project_id, content=text, settings=env.settings)
         assert turn.state == "completed", (text, turn.assistant)
+        assert turn.execution_ok is True
         assert turn.execution["analysis_rerun"] is False
         assert turn.execution["visualization_id"] == viz_id
         assert turn.execution["version_number"] == expected_number
@@ -560,6 +592,7 @@ def test_visualization_restore_list_versions_branch_and_no_previous(flow_env, mo
         env.project_id, content="Restore the previous plot.", settings=env.settings
     )
     assert no_prev.state == "completed", no_prev.assistant
+    assert no_prev.execution_ok is True
     assert "没有可恢复的上一版本" in no_prev.assistant
     assert no_prev.execution["analysis_rerun"] is False
     assert no_prev.execution["visualization_id"] == second_id
@@ -596,6 +629,7 @@ def test_visualization_export_svg_independent_copy(flow_env, monkeypatch):
         env.project_id, content="Export this figure as SVG.", settings=env.settings
     )
     assert turn.state == "completed", turn.assistant
+    assert turn.execution_ok is True
     assert turn.execution["operation"] == "EXPORT"
     assert turn.execution["analysis_rerun"] is False
     assert turn.execution["visualization_id"] == viz_id
@@ -625,6 +659,23 @@ def test_visualization_export_svg_independent_copy(flow_env, monkeypatch):
     assert latest["visualization_id"] == viz_id
     assert latest["current_version_number"] == 2
     assert latest["operation"] == "EXPORT"
+
+    # Format-only export phrases are recognized as export controls too.
+    for phrase in ("导出 SVG", "export SVG"):
+        fmt_turn = send_message(
+            env.project_id, content=phrase, settings=env.settings
+        )
+        assert fmt_turn.state == "completed", (phrase, fmt_turn.assistant)
+        assert fmt_turn.execution_ok is True
+        assert fmt_turn.execution["operation"] == "EXPORT"
+        assert fmt_turn.execution["version_number"] == 2
+        assert f"Visualization: {viz_id} v2" in fmt_turn.assistant
+        assert fmt_turn.artifacts and Path(fmt_turn.artifacts[0]["path"]).is_file()
+        assert fmt_turn.artifacts[0]["format"] == "svg"
+    assert _versions(env, viz_id) == versions_before
+    assert canonical.read_bytes() == canonical_bytes
+    assert seeded.artifact_path.read_bytes() == seeded.source_bytes
+    assert seeded.result_json_path.read_bytes() == result_bytes
     assert calls == []
 
 
@@ -645,6 +696,7 @@ def test_visualization_threshold_clarification_followups_and_cancel(flow_env, mo
     )
     assert asked.message_type == "question"
     assert asked.state == "interview"
+    assert asked.execution_ok is not False
     assert asked.question and "参考线" in asked.question
     assert asked.execution["analysis_rerun"] is False
     assert len(_versions(env, viz_id)) == 1
@@ -795,6 +847,7 @@ def test_visualization_target_ambiguity_errors_and_explicit_id(flow_env, monkeyp
     )
     assert ambiguous.message_type == "question"
     assert ambiguous.state == "interview"
+    assert ambiguous.execution_ok is not False
     assert ambiguous.question and viz1 in ambiguous.question and viz2 in ambiguous.question
     assert ambiguous.question.count("？") <= 1
     assert len(_versions(env, viz1)) == 1
@@ -821,6 +874,7 @@ def test_visualization_target_ambiguity_errors_and_explicit_id(flow_env, monkeyp
         settings=env.settings,
     )
     assert unknown.state == "failed"
+    assert unknown.execution_ok is False
     assert "viz-deadbeef" in unknown.assistant
     assert "未找到" in unknown.assistant or "不存在" in unknown.assistant
     assert len(_versions(env, viz1)) == 1
@@ -883,3 +937,172 @@ def test_visualization_target_resolves_from_result_binding_without_latest_memory
     assert turn.execution["operation"] == "STYLE_UPDATE"
     assert _versions(env, viz_id)[-1]["spec"]["style"]["up_color"] == "#D62728"
     assert _context(env)["latest_visualization"]["visualization_id"] == viz_id
+
+# ---------------------------------------------------------------------------
+# Review fixes: mixed clarification and pending proposal interaction
+# ---------------------------------------------------------------------------
+
+
+def test_visualization_mixed_style_annotation_clarification_followups(flow_env, monkeypatch):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    _seed_de_result(env)
+    first = _create_via_chat(env)
+    viz_id = first.execution["visualization_id"]
+    assert len(_versions(env, viz_id)) == 1
+
+    mixed = send_message(
+        env.project_id,
+        content="把上调基因改成红色并高亮 TP53",
+        settings=env.settings,
+    )
+    assert mixed.message_type == "question"
+    assert mixed.state == "interview"
+    assert mixed.execution_ok is not False
+    assert mixed.question and "样式" in mixed.question and "标注" in mixed.question
+    assert len(_versions(env, viz_id)) == 1
+    pending = _context(env)[PENDING_VISUALIZATION_CLARIFICATION_KEY]
+    assert pending["kind"] == "generic"
+    assert pending["visualization_id"] == viz_id
+
+    style_only = send_message(env.project_id, content="样式", settings=env.settings)
+    assert style_only.state == "completed", style_only.assistant
+    assert style_only.execution_ok is True
+    assert style_only.execution["version_number"] == 2
+    assert style_only.execution["operation"] == "STYLE_UPDATE"
+    spec2 = _versions(env, viz_id)[-1]["spec"]
+    assert spec2["style"]["up_color"] == "#D62728"
+    assert "highlight_genes" not in (spec2.get("annotations") or {})
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY not in _context(env)
+
+    mixed2 = send_message(
+        env.project_id,
+        content="把上调基因改成红色并高亮 TP53",
+        settings=env.settings,
+    )
+    assert mixed2.message_type == "question"
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY in _context(env)
+    annotation_only = send_message(
+        env.project_id, content="标注", settings=env.settings
+    )
+    assert annotation_only.state == "completed", annotation_only.assistant
+    assert annotation_only.execution["version_number"] == 3
+    assert annotation_only.execution["operation"] == "ANNOTATION_UPDATE"
+    spec3 = _versions(env, viz_id)[-1]["spec"]
+    assert spec3["annotations"]["highlight_genes"] == ["TP53"]
+    assert spec3["style"]["up_color"] == "#D62728"
+
+    # English mixed request asks one question; a clean follow-up request works.
+    mixed_en = send_message(
+        env.project_id,
+        content="change upregulated genes to red and highlight TP53",
+        settings=env.settings,
+    )
+    assert mixed_en.message_type == "question"
+    assert len(_versions(env, viz_id)) == 3
+    clean = send_message(
+        env.project_id, content="把下调基因改成蓝色", settings=env.settings
+    )
+    assert clean.state == "completed", clean.assistant
+    assert clean.execution["version_number"] == 4
+    assert clean.execution["operation"] == "STYLE_UPDATE"
+    assert _versions(env, viz_id)[-1]["spec"]["style"]["down_color"] == "#1F77B4"
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY not in _context(env)
+    assert calls == []
+
+
+def test_visualization_flow_pending_proposal_interaction_and_confirm(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    _write_counts_group(env.data_root)
+    _seed_de_result(env)
+    first = _create_via_chat(env)
+    viz_id = first.execution["visualization_id"]
+
+    # A pending visualization threshold clarification falls through for a new
+    # analysis request instead of re-asking and dropping the request.
+    asked = send_message(
+        env.project_id, content="把显著性阈值改为0.01", settings=env.settings
+    )
+    assert asked.message_type == "question"
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY in _context(env)
+    analysis = send_message(
+        env.project_id,
+        content="比较 treated 和 control 做差异分析",
+        settings=env.settings,
+    )
+    assert analysis.state == "awaiting_execution_approval", analysis.assistant
+    assert analysis.skill == "differential_expression"
+    assert analysis.proposal is not None
+    assert (
+        analysis.proposal.get("params", {}).get("padj_cutoff")
+        or analysis.proposal.get("defaults", {}).get("padj_cutoff")
+    ) == 0.05
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY not in _context(env)
+    assert len(_versions(env, viz_id)) == 1
+
+    # With a pending proposal, a padj threshold edit modifies the proposal
+    # instead of being captured as a visualization clarification.
+    modified = send_message(
+        env.project_id, content="padj 阈值改为 0.01", settings=env.settings
+    )
+    assert modified.state == "awaiting_execution_approval", modified.assistant
+    assert modified.proposal is not None
+    assert modified.proposal["params"]["padj_cutoff"] == 0.01
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY not in _context(env)
+    assert len(_versions(env, viz_id)) == 1
+
+    # "确认" reaches the pending proposal confirmation flow (fake executor keeps
+    # this test R-free) rather than re-asking a visualization question.
+    import bioa.agent.project_chat as project_chat_module
+
+    confirmed_calls = []
+
+    def _fake_execute(db, **kwargs):
+        contract = kwargs["contract"]
+        project = kwargs["project"]
+        task = kwargs["task"]
+        confirmed_calls.append(contract.name)
+        clear_pending_proposal(db, project.id)
+        assistant = add_project_message(
+            db,
+            project_id=project.id,
+            task_id=task.id,
+            role="agent",
+            message_type="result",
+            content="confirmed fake execution",
+        )
+        return project_chat_module.ProjectChatResult(
+            project_id=project.id,
+            state="completed",
+            intent="confirm",
+            action="confirm",
+            skill=contract.name,
+            task_id=task.id,
+            assistant=assistant,
+            execution={"ok": True, "skill": contract.name, "analysis_rerun": True},
+            context=list_project_context(db, project.id),
+        )
+
+    monkeypatch.setattr(project_chat_module, "_execute_task", _fake_execute)
+    confirmed = send_message(env.project_id, content="确认", settings=env.settings)
+    assert confirmed_calls == ["differential_expression"]
+    assert confirmed.state == "completed", confirmed.assistant
+    assert confirmed.assistant == "confirmed fake execution"
+    assert len(_versions(env, viz_id)) == 1
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY not in _context(env)
+
+    # Without a pending proposal, "确认" still clears a pending viz question
+    # rather than re-asking it.
+    asked_again = send_message(
+        env.project_id, content="把显著性阈值改为0.01", settings=env.settings
+    )
+    assert asked_again.message_type == "question"
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY in _context(env)
+    confirm_without_proposal = send_message(
+        env.project_id, content="确认", settings=env.settings
+    )
+    assert confirm_without_proposal.message_type != "question"
+    assert PENDING_VISUALIZATION_CLARIFICATION_KEY not in _context(env)
+    assert len(_versions(env, viz_id)) == 1

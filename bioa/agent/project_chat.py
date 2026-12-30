@@ -10111,6 +10111,7 @@ def _handle_project_chat_impl(
             settings=settings,
             roots=roots,
             memory_ctx=memory_ctx,
+            pending=pending,
         )
         if viz_result is not None:
             return viz_result

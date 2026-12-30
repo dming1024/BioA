@@ -22,6 +22,7 @@ from typing import Any, Iterable, Sequence
 
 from sqlalchemy.orm import Session
 
+from bioa.agent.interview import is_affirmative, is_cancel, is_negative
 from bioa.agent.memory import (
     add_project_message,
     delete_project_field,
@@ -47,12 +48,15 @@ from bioa.visualization import (
     export_visualization,
     parse_visualization_intent,
     restore_visualization_version,
+    validate_intent,
 )
 from bioa.visualization import versioning
 from bioa.visualization.intent import (
     _CLARIFICATION_MIXED,
     _CLARIFICATION_THRESHOLD,
     _CLARIFICATION_UNKNOWN,
+    _extract_annotation_patch,
+    _extract_style_patch,
 )
 from bioa.visualization.models import SUPPORTED_CHART_TYPES
 
@@ -104,6 +108,27 @@ _ANALYSIS_REQUEST_RE = re.compile(
 
 _CANCEL_RE = re.compile(
     r"^\s*(?:取消|算了|不要了|不用了|放弃|cancel|never\s*mind)\s*[。.!！?？]*\s*$",
+    re.IGNORECASE,
+)
+
+_THRESHOLD_ANSWER_CUE_RE = re.compile(
+    r"参考线|虚线|参考阈值|(?<![a-z])reference\s*lines?(?![a-z])|"
+    r"(?<![a-z])threshold\s*lines?(?![a-z])|"
+    r"只显示|仅显示|只看|只保留|显示过滤|过滤|筛选|"
+    r"(?<![a-z])show\s+only(?![a-z])|(?<![a-z])only\s+show(?![a-z])|"
+    r"(?<![a-z])filter(?![a-z])",
+    re.IGNORECASE,
+)
+
+_MIXED_STYLE_SELECTOR_RE = re.compile(
+    r"^\s*(?:只?改?样式|只调整?样式|样式(?:部分)?|"
+    r"style(?:\s+only)?|only\s+style)\s*[。.!！?？]*\s*$",
+    re.IGNORECASE,
+)
+_MIXED_ANNOTATION_SELECTOR_RE = re.compile(
+    r"^\s*(?:只?改?标注|只调整?标注|标注(?:部分)?|标签(?:部分)?|"
+    r"annotation(?:\s+only)?|only\s+annotation|"
+    r"highlight(?:\s+only)?|only\s+highlight)\s*[。.!！?？]*\s*$",
     re.IGNORECASE,
 )
 
@@ -479,6 +504,7 @@ def _success_result(
     )
     db.commit()
     execution: dict[str, Any] = {
+        "ok": True,
         "analysis_rerun": False,
         "analysis_rerun_not_performed": True,
         "operation": operation,
@@ -536,6 +562,7 @@ def _terminal_result(
     )
     db.commit()
     execution: dict[str, Any] = {
+        "ok": state != "failed",
         "analysis_rerun": False,
         "analysis_rerun_not_performed": True,
         "operation": operation,
@@ -600,6 +627,7 @@ def _ask_question(
     )
     db.commit()
     execution: dict[str, Any] = {
+        "ok": True,
         "analysis_rerun": False,
         "operation": operation,
         "visualization_id": visualization.id if visualization is not None else None,
@@ -1252,6 +1280,7 @@ def _resolve_pending_threshold(
     content: str,
     settings: Any,
     roots: Sequence[str] | None,
+    has_pending_proposal: bool = False,
 ):
     target = _lookup_project_viz(
         db, project.id, pending.get("visualization_id")
@@ -1268,13 +1297,29 @@ def _resolve_pending_threshold(
             operation="CLARIFICATION",
         )
 
-    if _CANCEL_RE.match(content or ""):
+    if (
+        _CANCEL_RE.match(content or "")
+        or is_cancel(content)
+        or is_affirmative(content)
+        or is_negative(content)
+    ):
         delete_project_field(
             db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
         )
         db.commit()
         return None
-    if _ANALYSIS_FOLLOWUP_RE.search(content or ""):
+    if (
+        _ANALYSIS_FOLLOWUP_RE.search(content or "")
+        or _looks_like_analysis_request(content or "")
+    ):
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return None
+    if has_pending_proposal and not _THRESHOLD_ANSWER_CUE_RE.search(content or ""):
+        # A pending analysis proposal is waiting: unrelated statements (e.g.
+        # "padj 阈值改为 0.01" or new requests) belong to that flow.
         delete_project_field(
             db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
         )
@@ -1330,6 +1375,13 @@ def _resolve_pending_threshold(
             roots=roots,
         )
 
+    if has_pending_proposal:
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return None
+
     attempts = int(pending.get("attempts") or 0) + 1
     if attempts <= 1:
         question = str(pending.get("question") or _CLARIFICATION_THRESHOLD)
@@ -1368,6 +1420,118 @@ def _resolve_pending_threshold(
         visualization=target,
         version=version,
         chart_type=target.chart_type,
+    )
+
+
+def _resolve_pending_generic(
+    db: Session,
+    project: Project,
+    *,
+    pending: dict[str, Any],
+    content: str,
+    settings: Any,
+    roots: Sequence[str] | None,
+    has_pending_proposal: bool = False,
+):
+    target = _lookup_project_viz(
+        db, project.id, pending.get("visualization_id")
+    )
+    text = (content or "").strip()
+    choose_style = bool(_MIXED_STYLE_SELECTOR_RE.match(text))
+    choose_annotation = bool(_MIXED_ANNOTATION_SELECTOR_RE.match(text))
+    if target is None or (not choose_style and not choose_annotation):
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        if target is None:
+            return None if has_pending_proposal else _SENTINEL_FALLTHROUGH
+        if (
+            has_pending_proposal
+            or is_affirmative(text)
+            or is_negative(text)
+            or is_cancel(text)
+            or _looks_like_analysis_request(text)
+            or _ANALYSIS_FOLLOWUP_RE.search(text)
+        ):
+            return None
+        # Let a clean follow-up request (e.g. a single-purpose style edit) be
+        # processed normally by the caller.
+        return _SENTINEL_FALLTHROUGH
+
+    try:
+        current = versioning.get_current_version(db, target.id)
+        spec = versioning.version_spec(current)
+    except (VisualizationError, OSError) as exc:
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return _terminal_result(
+            db,
+            project,
+            message=f"无法读取当前可视化版本：{exc}",
+            operation="CLARIFICATION",
+            visualization=target,
+            chart_type=target.chart_type,
+        )
+
+    original = str(pending.get("original_content") or "")
+    lowered = original.lower()
+    if choose_style:
+        patch = _extract_style_patch(original, lowered, spec)
+        operation = VisualizationOperation.STYLE_UPDATE
+    else:
+        patch = _extract_annotation_patch(original, lowered, spec)
+        operation = VisualizationOperation.ANNOTATION_UPDATE
+    delete_project_field(db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY)
+    db.commit()
+    if not patch:
+        return _terminal_result(
+            db,
+            project,
+            message=(
+                "原请求中没有可应用的"
+                + ("样式" if choose_style else "标注")
+                + "修改，未修改图表；未重新运行分析（未重新运行差异分析）。\n"
+                f"AnalysisResult: {target.analysis_result_id}\n"
+                f"Visualization: {target.id} v{current.version_number}"
+            ),
+            operation="CLARIFICATION",
+            state="completed",
+            message_type="text",
+            visualization=target,
+            version=current,
+            chart_type=target.chart_type,
+        )
+    try:
+        intent = validate_intent(
+            VisualizationIntent(
+                operation=operation,
+                patch=patch,
+                target_visualization_id=target.id,
+                raw_user_request=original,
+            ),
+            chart_type=target.chart_type,
+        )
+    except (VisualizationError, ValueError) as exc:
+        return _terminal_result(
+            db,
+            project,
+            message=f"无法应用选择的修改：{exc}",
+            operation="CLARIFICATION",
+            visualization=target,
+            version=current,
+            chart_type=target.chart_type,
+        )
+    return _apply_executable(
+        db,
+        project,
+        target=target,
+        content=original or text,
+        intent=intent,
+        settings=settings,
+        roots=roots,
     )
 
 
@@ -1550,6 +1714,10 @@ def _handle_target_request(
                 question=question,
                 attempts=0,
             )
+            question = (
+                question
+                + "\n请回复“样式”或“标注”应用其中一类修改，或拆分为单独的一条请求。"
+            )
             return _ask_question(
                 db,
                 project,
@@ -1579,6 +1747,7 @@ def try_handle_visualization_turn(
     settings: Any,
     roots: Sequence[str] | None = None,
     memory_ctx: dict[str, Any] | None = None,
+    pending: dict[str, Any] | None = None,
 ):
     """Handle one conversational visualization turn or return ``None``.
 
@@ -1591,29 +1760,44 @@ def try_handle_visualization_turn(
     if not text or attachments:
         return None
 
+    has_pending_proposal = isinstance(pending, dict) and bool(pending)
+
     # --- pending clarification from the previous visualization turn ------
-    pending = get_project_value(
+    pending_viz = get_project_value(
         db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
     )
-    if isinstance(pending, dict):
-        kind = pending.get("kind")
+    if isinstance(pending_viz, dict):
+        kind = pending_viz.get("kind")
         if kind == "threshold":
             return _resolve_pending_threshold(
                 db,
                 project,
-                pending=pending,
+                pending=pending_viz,
                 content=text,
                 settings=settings,
                 roots=roots,
+                has_pending_proposal=has_pending_proposal,
             )
         if kind == "target":
             outcome = _resolve_pending_target(
                 db,
                 project,
-                pending=pending,
+                pending=pending_viz,
                 content=text,
                 settings=settings,
                 roots=roots,
+            )
+            if outcome is not _SENTINEL_FALLTHROUGH:
+                return outcome
+        elif kind == "generic":
+            outcome = _resolve_pending_generic(
+                db,
+                project,
+                pending=pending_viz,
+                content=text,
+                settings=settings,
+                roots=roots,
+                has_pending_proposal=has_pending_proposal,
             )
             if outcome is not _SENTINEL_FALLTHROUGH:
                 return outcome
@@ -1622,6 +1806,11 @@ def try_handle_visualization_turn(
                 db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
             )
             db.commit()
+
+    # An existing pending analysis proposal owns confirm/modify/new-analysis
+    # turns unless the user was answering a visualization clarification above.
+    if has_pending_proposal:
+        return None
 
     # --- explicit visualization id ---------------------------------------
     match = _VIZ_ID_RE.search(text)

@@ -2503,6 +2503,15 @@ def test_wp2d_conversational_phrases_parse_deterministically():
         assert export.control is VisualizationControl.EXPORT, text
         assert export.control_args == {"format": "svg"}, text
 
+    for text in ("导出 SVG", "export SVG"):
+        export = parse_visualization_intent(text, chart_type="volcano")
+        assert export.control is VisualizationControl.EXPORT, text
+        assert export.control_args == {"format": "svg"}, text
+    for text in ("导出 PNG", "export PDF"):
+        export = parse_visualization_intent(text, chart_type="volcano")
+        assert export.control is VisualizationControl.EXPORT, text
+        assert export.control_args == {"format": "png" if "PNG" in text else "pdf"}, text
+
     for text in (
         "把显著性阈值改为0.01",
         "change the significance threshold to 0.01",
