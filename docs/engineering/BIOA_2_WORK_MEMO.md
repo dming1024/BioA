@@ -1,9 +1,9 @@
 # BioA 2.0 — 开发备忘录（继续）
 
-**日期:** 2026-12-30（Session A + B + C + final review + Session C2 hardening + WP2-A + WP2-B 完成）
+**日期:** 2026-12-30（Session A + B + C + final review + Session C2 hardening + WP2-A + WP2-B + WP2-B final fix wave 完成）
 **分支:** `feature/bioa-2.0`
 **基线 commit:** `b035d1c854ffa7894dccc619b657e2f942f87992`
-**当前状态:** WP0 + WP1 已提交到 `feature/bioa-2.0`：Commit 1 `72cd80c846e40f011629ddbf7aabe2b64dc2cc56`（WP0）、Commit 2 `8c32892b82bb4e9ea6eaa02830789280d74715d6`（WP1）；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复并包含在提交中。WP2-A（可视化持久化）Task 1–4 已提交（4 个 commit，见 §9），Task 5 文档与聚焦验证已完成。WP2-B（operation model / intent / spec patch）Task 1–4 已提交（4 个 commit，见 §10）。WP2-C / WP2-D 尚未开始。最终 Git 状态见 §8。
+**当前状态:** WP0 + WP1 已提交到 `feature/bioa-2.0`：Commit 1 `72cd80c846e40f011629ddbf7aabe2b64dc2cc56`（WP0）、Commit 2 `8c32892b82bb4e9ea6eaa02830789280d74715d6`（WP1）；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复并包含在提交中。WP2-A（可视化持久化）Task 1–4 已提交（4 个 commit，见 §9），Task 5 文档与聚焦验证已完成。WP2-B（operation model / intent / spec patch）Task 1–4 已提交（4 个 commit，见 §10），final review fix wave 已提交（`467b733`，见 §10）。WP2-C / WP2-D 尚未开始。最终 Git 状态见 §8。
 **环境:** 当前本地为 WSL2（项目由云端拉取）。`.venv/bin/python` 原为断链（指向 `/root/miniforge3/bin/python3.13`），已本地重指向 `/home/dongl/miniconda3/bin/python3`（当前 CPython 3.13.2；conda base 因旧测试副作用被更新过）并复用 `.venv/lib/python3.13/site-packages`（依赖版本一致）。无 Linux Rscript（conda base 后来因旧测试副作用装有 R 4.5.3）；R 相关测试使用 Windows R 4.5.0（`/mnt/c/R/R-4.5.0/bin/x64/Rscript.exe`，所需 R 包齐全），经 `/tmp/bioa-rbin/Rscript` 转发并设置 `WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED"`（详见 §4）。Session C2 重新生成的 6 份验证报告记录的 `environment` 为本地环境（Python 3.13.2 / R 4.5.0 / WSL2 Linux-6.6.87.2）；静态哈希/数据集哈希校验只依赖技能包与 fixture 内容。
 
 ---
@@ -104,8 +104,12 @@
   - `validate_intent` 对 executable operation 经 `validate_patch` 校验（要求 `chart_type`，返回规范化副本）；`apply_intent` 仅应用已校验 executable intent 并返回新 spec；澄清/control/`CHART_TYPE_CHANGE`/`ANALYSIS_UPDATE`/`NEW_ANALYSIS`/非法 intent 全部抛 `VisualizationPatchError` 且不改旧 spec。
   - `parse_visualization_intent` 为确定性规则解析（无需 LLM，不调用 R/SkillExecutor/agent/UI）：控制意图、analysis/new-analysis/chart-type change、阈值三分类（reference lines / display filter / scientific recalculation / 裸阈值澄清）、样式（主题/色板/颜色短语→`style.*_color`/字体/网格/尺寸/标题）、标注（高亮/清除/top-N/additive 合并）；裸阈值与冲突/混合请求返回 `needs_clarification=True`、一个问题、空 patch。
 - **Task 4 — 集成/边界测试、文档与聚焦验证**（本 docs commit）：
-  - `tests/test_wp2_operations.py` 由 59 增至 79 个测试，新增真实缺口：highlight 完整 parse → validate_intent → apply_intent 链路（含 additive/清除/旧 spec 不变/其他字段保留）；clarification/混合请求无 patch 且 `apply_intent` 拒绝；crafted intent 的禁止路径/越界/operation 不匹配经 `validate_intent`/`apply_intent` 拒绝；坏输入类型；WP0 风格 spec、JSON 往返（WP2-A persistence 形状）与 `model_copy(update={"annotations": ...})` 兼容及 reference_lines/display filter 独立性。
+  - `tests/test_wp2_operations.py` 由 59 增至 79 个测试（final fix wave 后 87），新增真实缺口：highlight 完整 parse → validate_intent → apply_intent 链路（含 additive/清除/旧 spec 不变/其他字段保留）；clarification/混合请求无 patch 且 `apply_intent` 拒绝；crafted intent 的禁止路径/越界/operation 不匹配经 `validate_intent`/`apply_intent` 拒绝；坏输入类型；WP0 风格 spec、JSON 往返（WP2-A persistence 形状）与 `model_copy(update={"annotations": ...})` 兼容及 reference_lines/display filter 独立性。
   - 更新 `docs/engineering/ADR-002-visualization-separation.md`：记录 WP2-B operation taxonomy、`bioa.visualization_intent/v1`、Patch Allowlist、reference lines vs display filters vs scientific recalculation（owner review revision 3 语义）、`COMPATIBLE_CHART_CONVERSIONS={}`/chart identity、控制意图、无第三套样式词表、可视化 intent 不调用 R；并修正 WP2-A 测试计数为实际 18/8/15。
+- **Final review fix wave（2026-12-30，code/test commit `467b733` + 本 docs commit）：**
+  - 4 个 Important：阈值 `从 X 改为 Y` 取新值（reference line/display filter，padj/logFC）；标题 payload 从样式检测中屏蔽，裸 theme/palette 名称需样式 cue（`深色背景`/`nature 风格` 等保留）；restore 版本选择器必须带恢复动词，LIST/EXPORT 优先于版本号 fallback，支持 `撤销`/`上一个版本`/`上一版`；网格与标签旋转否定支持双向词序。
+  - 健壮性：`ReferenceLines` 拒绝非有限数与巨大 int（`OverflowError` 转 `ValidationError`）；`validate_intent` 重校验与解析 metadata 错误统一包装为 `VisualizationPatchError`；`spec_issues` 的 display_only 拒绝 bool/NaN/Inf；支持 `取消 highlight`、科学计数法阈值（`1e-5`/`2.5e-3`）与共享单值多 key 阈值返回澄清。
+  - 测试：`tests/test_wp2_operations.py` 79 → 87（新增 8 个回归测试）；`ADR-002` 修正 named-color/range/`CHART_TYPE_CHANGE` 措辞与计数，`__init__.py` docstring 更新为 WP0/WP2-A/WP2-B。
 - **文件改动（WP2-B）：** `bioa/visualization/models.py`、`validators.py`、`errors.py`、`operations.py`（新增）、`intent.py`（新增）、`__init__.py`、`tests/test_wp2_operations.py`（新增）、`docs/engineering/{ADR-002,BIOA_2_WORK_MEMO}.md`。
 - **未触碰/范围外：** 真实 `data/bioa.db` 未被读取或修改；未改 `bioa/presentation/rerender.py`、`project_chat.py`、科学代码、`AnalysisResult` schema、DB/migration；未运行 R/conda 测试、`tests/test_visualization_style.py`、`tests/test_phase5_step3_execution.py` 或全量套件（由 controller 在隔离环境验证）。
 
@@ -332,7 +336,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 
 ### Session WP2-B 聚焦验证（2026-12-30，本地 WSL2 环境）
 
-仅执行非 R 聚焦测试（未运行 `tests/test_visualization_style.py`、`tests/test_phase5_step3_execution.py`、R/conda 触发测试或全量套件；phase5/audit/benchmark/全量套件由 controller 在隔离环境单独复跑，本 subagent 未验证其通过）：
+- **Subagent 执行范围（Task 4，HEAD `619cf06`）：** 仅执行非 R 聚焦测试；未运行 `tests/test_visualization_style.py`、`tests/test_phase5_step3_execution.py`、R/conda 触发测试或全量套件。
 
 ```bash
 .venv/bin/python -m pytest -q --tb=short \
@@ -340,17 +344,11 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
   tests/test_wp2_persistence.py tests/test_wp2_concurrency.py tests/test_wp2_service.py \
   tests/test_db_migrations.py
 # 162 passed in 12.45s
-
-.venv/bin/python -m bioa.cli --audit-skills --json
-# exit 0: ok=true, n_skills=27, n_errors=0, n_warnings=0
-
-.venv/bin/python -m bioa.cli --benchmark --json
-# exit 0: total=8, passed=8, all metrics 1.0
 ```
 
-- 聚焦测试实际计数：WP2-B operations 79 + WP0 兼容 25 + 迁移 17 + WP2 持久化 18 + 并发 8 + service 15 = 162，0 failed。
-- `--benchmark` 生成 `benchmarks/reports/latest.json`，已按要求清理（删除 `benchmarks/reports/`），工作区仅保留 Task 4 的文档与测试改动。
-- 未在本 subagent 执行：全量测试、`tests/test_visualization_style.py`、`tests/test_phase5_step3_execution.py`、R 依赖测试；本地已知 9 个 GEO/TCGA 下载测试仍受 Windows R 路径限制（见上文），不得记为通过。真实 `data/bioa.db` 未被读取或修改。
+- 聚焦测试实际计数（Task 4 HEAD）：WP2-B operations 79 + WP0 兼容 25 + 迁移 17 + WP2 持久化 18 + 并发 8 + service 15 = 162，0 failed。
+- **Controller 验证（隔离环境，非 subagent 执行）：** `--audit-skills --json`：`ok=true, n_skills=27, n_errors=0, n_warnings=0`；`--benchmark --json`：`total=8, passed=8`（metrics 全 1.0）；controller 在隔离环境复跑聚焦（fix wave 前 162）+ `tests/test_phase5_step3_execution.py` 10 用例均通过（`benchmarks/reports/` 已清理；fix wave 后聚焦计数更新为 170，见下）。全量套件仍待 controller 复跑；本地已知 9 个 GEO/TCGA 下载测试仍受 Windows R 路径限制（见上文），不得记为通过。
+- **WP2-B final fix wave 后（commit `467b733`）：** subagent 重新执行同一聚焦命令，结果 **170 passed**（WP2-B operations 79 → 87，新增 8 个回归测试；其余 25 + 17 + 18 + 8 + 15 不变），0 failed。未在本 subagent 执行：phase5/audit/benchmark/全量测试/R 依赖测试；由 controller 在隔离环境另行复跑。真实 `data/bioa.db` 未被读取或修改。
 
 ---
 
@@ -359,7 +357,7 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 1. **真实用户库 `data/bioa.db` 尚未迁移**：仍 `user_version=0`、17 表。下次真正运行 BioA 应用时 `init_runtime()` 会按冻结 v1 快照校验旧 schema 并标记 `user_version=1`，随后执行 migration v2 添加 `visualizations` / `visualization_versions`（不改变既有表/行）。升级前请按 ADR-003 备份 `data/bioa.db` 及 `-wal/-shm`。WP2-A 未读取/修改该真实库。
 2. **rerender 行为调整**：以前会原地写回 AnalysisResult；现在不改写，presentation 状态改存 DB `ProvenanceRecord(record_type="presentation_update")`、DB artifacts 行与项目记忆。已更新对应测试；现有 TUI/多轮样式流程测试已通过。
 3. **WP2 必须处理的阈值语义遗留**：`bioa/presentation/rerender.py` 的 `SKILL_PRESENTATION_PARAMS` 目前仍包含 DE 的 `padj_cutoff`/`lfc_cutoff`，且 `_refresh_summary_from_table` 会按展示参数计算项目记忆中的 summary 计数（不改 AnalysisResult 本身）。WP2-B 已定义 reference lines / display filters / scientific recalculation 三分类与 patch allowlist（见 ADR-002 WP2-B），但尚未接入 rerender/对话路由；WP2-D 需清理展示参数阈值语义并接入新路径，避免把分析变更误判为展示变更。
-4. **样式词表仍有多处**：`agent/style.py`、`presentation/style.py`、`execution/plot_style.R`、各 `skill.md`；WP0/WP1/WP2-A 未合并，后续 WP2 处理。
+4. **样式词表仍有多处**：`agent/style.py`、`presentation/style.py`、`execution/plot_style.R`、各 `skill.md`；WP0/WP1/WP2-A/WP2-B 未合并，后续 WP2 处理。
 5. **WP2 数据库与进度状态**：migration v2 已创建 `visualizations` / `visualization_versions` 表（`CURRENT_SCHEMA_VERSION=2`）；仍未建 `analysis_results` 表（永久不建）。真实 `data/bioa.db` 尚未迁移且 WP2-B 未触碰。WP2-B（operation/intent/spec patch）已完成；WP2-C（真实渲染器与 staged filesystem publication，C1 Volcano MVP 起步）、WP2-D（agent/TUI/历史/导出/双写）尚未开始。
 6. **WP1 验证范围与限制**：
    - 只有 `differential_expression` 达到 L2；5 个 Wave A 技能为 L1；其余 21 个技能 `NOT_VALIDATED`。
@@ -547,5 +545,9 @@ WP2-A 聚焦验证结果见 §4 `Session WP2-A 聚焦验证`；全量测试、`t
 - **Task 4 文档/集成测试 commit** — `docs(bioa-2.0): record WP2-B operation model and intent semantics`
   - 仅 `docs/engineering/ADR-002-visualization-separation.md`、`docs/engineering/BIOA_2_WORK_MEMO.md`、`tests/test_wp2_operations.py`（79 tests）。
   - 未修改任何生产代码（集成测试未暴露需修复的 production gap）；未触碰 `data/bioa.db`、真实 workspace、科学代码、`AnalysisResult` schema、`presentation/rerender.py`、`project_chat.py`、DB/migration。
+- **`467b733`** — `fix(bioa-2.0): fix WP2-B intent parser and validation edge cases`
+  - `bioa/visualization/intent.py`、`models.py`、`validators.py`、`tests/test_wp2_operations.py`（79 → 87 tests）。
+- **Final fix-wave 文档 commit** — `docs(bioa-2.0): record WP2-B final review fix wave`
+  - `bioa/visualization/__init__.py`（docstring）、`docs/engineering/ADR-002-visualization-separation.md`、`docs/engineering/BIOA_2_WORK_MEMO.md`。
 
 WP2-B 聚焦验证结果见 §4 `Session WP2-B 聚焦验证`；全量测试、`tests/test_visualization_style.py`、`tests/test_phase5_step3_execution.py` 与 R 依赖测试未在本 Task 4 subagent 中执行，由 controller 在隔离环境单独验证。

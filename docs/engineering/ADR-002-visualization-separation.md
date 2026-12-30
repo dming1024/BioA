@@ -152,8 +152,10 @@ invocation.
      `annotations.reference_lines.logfc_threshold` (number ≥ 0),
      `annotations.highlight_genes` (trimmed, non-empty, deduped list copy),
      `annotations.top_n_up` / `annotations.top_n_down` (int ≥ 0). Color values
-     accept `#RGB`/`#RRGGBB` or the shared named-color set; title must be
-     non-empty; numeric ranges mirror `StyleSpec`/spec validators.
+     accept `#RGB`/`#RRGGBB` or an allowed named-color set defined locally in
+     `operations.py::_ALLOWED_COLOR_NAMES` (mirrored by the intent parser's
+     color map); title must be non-empty; numeric ranges are defined in the
+     `operations.py` patch validator (`_PATH_VALIDATORS`).
    - Other chart types currently allow only `style.*`; PCA/enrichment paths are
      added with their adapters in WP2-C2/C3. `transforms.*` has no allowed paths
      in the MVP, so `PLOT_TRANSFORM` patches are rejected.
@@ -200,8 +202,9 @@ invocation.
      patch; non-clarification intents require `operation` or `control`;
      analysis operations never carry a patch; executable operations require a
      non-empty patch unless clarification-only; `CHART_TYPE_CHANGE` requires a
-     supported `target_chart_type` different from the current chart type and no
-     patch; control intents reject patches; `CREATE_VISUALIZATION` requires
+     supported `target_chart_type` and no patch (`validate_intent` enforces
+     `target_chart_type != chart_type` when `chart_type` is supplied); control
+     intents reject patches; `CREATE_VISUALIZATION` requires
      `target_chart_type` and no args; `RESTORE_VERSION` accepts exactly one of
      `previous=True`, `version_number` (int ≥ 1), `version_id` (non-empty);
      `LIST_VERSIONS` accepts no args; `EXPORT` defaults to
@@ -271,10 +274,13 @@ invocation.
   `apply_patch`), `intent.py` (`bioa.visualization_intent/v1`,
   `VisualizationIntent`, `validate_intent`, `apply_intent`,
   `parse_visualization_intent`), `__init__.py` exports.
-- Tests: `tests/test_wp2_operations.py` (79 tests: annotation/reference-line
+- Tests: `tests/test_wp2_operations.py` (87 tests: annotation/reference-line
   schema, taxonomy/allowlist/forbidden paths/out-of-range/operation mismatch,
   patch application independence, intent schema/rules, deterministic parser for
   style/color/reference lines/display filters/annotations/analysis/controls,
   parse → validate_intent → apply_intent integration for style, reference line,
-  display filter and highlight, clarification/no-patch rejection, and
-  WP0/WP2-A spec + `model_copy(update={"annotations": ...})` compatibility).
+  display filter and highlight, clarification/no-patch rejection,
+  WP0/WP2-A spec + `model_copy(update={"annotations": ...})` compatibility,
+  and final-review regressions for from→to thresholds, title payload masking,
+  restore-verb selectors, grid/rotation negations, non-finite values, error
+  wrapping, scientific notation and shared multi-key clarification).

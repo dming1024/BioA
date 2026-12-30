@@ -1,8 +1,10 @@
-"""BioA 2.0 visualization domain foundation (WP0).
+"""BioA 2.0 visualization domain layer (WP0 foundation, WP2-A/WP2-B).
 
 This package defines the minimal, versioned visualization contract
 (``VisualizationSpec``) and a compatibility reader for legacy
-``bioa.visual_metadata/v1`` metadata.  Rendering remains in
+``bioa.visual_metadata/v1`` metadata (WP0), visualization persistence and
+versioning primitives (WP2-A), and the operation taxonomy, patch allowlist,
+intent schema and deterministic intent parser (WP2-B).  Rendering remains in
 ``bioa.presentation``; no second renderer or style system is introduced here.
 """
 
