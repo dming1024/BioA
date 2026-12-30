@@ -1,0 +1,411 @@
+schema_version: bioa.skill_validation/v1
+skill_name: differential_expression
+skill_version: 0.1.0
+validation_level: L2
+validation_status: validated
+validated_at: '2026-12-30T09:44:02Z'
+contract_hash: sha256:37707f31b3730e8655b231b67a969114a827e673dedb87ce9dc14f8e1cbdab88
+entrypoint_hash: sha256:e11f225921eb9d93c7e3f64beabfaae6e8c320e88c4fbd0a75a43871af96e34d
+package_hash: sha256:babed5944f697bd7b9bf7a2e97d9f32db613c9838d4def36f82ea14d901e2bb4
+test_suite:
+- id: contract
+  status: pass
+  level: L0
+  description: Skill contract parses and exposes entrypoint/inputs/outputs
+  checks:
+  - name: contract_valid
+    passed: true
+    detail: ok
+  - name: entrypoint_exists
+    passed: true
+    detail: lib/analysis.R (exists=True)
+  - name: declared_outputs
+    passed: true
+    detail: n=4
+  - name: declared_inputs
+    passed: true
+    detail: keys=['counts', 'gene_annotation', 'group']
+  details: {}
+- id: l1_required_inputs_and_error_handling
+  status: pass
+  level: L1
+  description: Missing required inputs and invalid parameters fail cleanly
+  checks:
+  - name: missing_required_input_rejected
+    passed: true
+    detail: 'status=FAILED errors=missing required input(s): [''counts'']'
+  - name: missing_input_did_not_emit_outputs
+    passed: true
+    detail: outputs=[]
+  - name: invalid_parameter_rejected
+    passed: true
+    detail: 'status=FAILED errors=unknown param(s): [''__bioa_unknown_param__'']'
+  details: {}
+- id: l1_functional_execution
+  status: pass
+  level: L1
+  description: Required inputs accepted; Skill executes successfully; declared outputs exist with basic integrity and required
+    output schema
+  checks:
+  - name: execution_success
+    passed: true
+    detail: status=SUCCESS exit_code=0
+  - name: artifact_present:de_result
+    passed: true
+    detail: declared path=outputs/DE_result.csv
+  - name: artifact_nonempty:de_result
+    passed: true
+    detail: path=outputs/DE_result.csv size=1655
+  - name: table_columns:de_result
+    passed: true
+    detail: header=['gene', 'genesymbol', 'entrezid', 'logFC', 'pvalue', 'padj'] missing=[]
+  - name: table_types:de_result
+    passed: true
+    detail: rows=20
+  - name: artifact_present:de_summary
+    passed: true
+    detail: declared path=outputs/de_summary.json
+  - name: artifact_nonempty:de_summary
+    passed: true
+    detail: path=outputs/de_summary.json size=3076
+  - name: json_required_keys:de_summary
+    passed: true
+    detail: missing=[]
+  - name: artifact_present:volcano
+    passed: true
+    detail: declared path=outputs/volcano.png
+  - name: artifact_nonempty:volcano
+    passed: true
+    detail: path=outputs/volcano.png size=88990
+  - name: figure_integrity:volcano
+    passed: true
+    detail: path=outputs/volcano.png size=88990
+  details: {}
+  duration_s: 20.512
+- id: l1_provenance
+  status: pass
+  level: L1
+  description: Execution emits complete, hash-bound provenance
+  checks:
+  - name: provenance_present
+    passed: true
+    detail: keys=['constraint_verdict', 'contract_path', 'contract_sha256', 'dataset_id', 'duration_s', 'entrypoint', 'environment',
+      'finished_at', 'input_hashes', 'inputs', 'lifecycle', 'llm_model']
+  - name: provenance_version
+    passed: true
+    detail: bioa.skill_provenance/v1
+  - name: provenance_skill_identity
+    passed: true
+    detail: skill='differential_expression' version='0.1.0'
+  - name: provenance_contract_hash
+    passed: true
+    detail: recorded=37707f31b3730e8655b231b67a969114a827e673dedb87ce9dc14f8e1cbdab88
+  - name: provenance_params
+    passed: true
+    detail: resolved=['batch_column', 'contrast', 'contrasts', 'duplicate_gene_policy', 'expression_type', 'highlight_genes',
+      'inference_type', 'lfc_cutoff', 'method', 'min_count', 'padj_cutoff', 'style', 'subject_column']
+  - name: provenance_input_hashes
+    passed: true
+    detail: input_hashes=['counts', 'group']
+  - name: provenance_output_hashes
+    passed: true
+    detail: output_hashes=['de_result', 'de_summary', 'volcano']
+  - name: provenance_runtime
+    passed: true
+    detail: 'runtime={''python'': ''3.13.2'', ''platform'': ''Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39'',
+      ''r'': ''Rscript (R) version 4.5.0 (2025-04-11)''}'
+  - name: provenance_timestamps
+    passed: true
+    detail: started_at=2026-12-30T09:43:00.529022+00:00 finished_at=2026-12-30T09:43:21.039270+00:00
+  - name: provenance_lifecycle_completed
+    passed: true
+    detail: stages=['DISCOVERED', 'REGISTERED', 'CONTRACT_VALIDATED', 'INPUT_VALIDATED', 'READY', 'RUNNING', 'OUTPUT_VALIDATION',
+      'COMPLETED']
+  details: {}
+- id: l2_statistical_known_answer
+  status: pass
+  level: L2
+  description: 'Known-answer statistical validation: log2 fold changes, direction, p-value/padj bounds, independent BH adjustment,
+    significant gene set, summary consistency and output structure'
+  checks:
+  - name: required_output_fields
+    passed: true
+    detail: header=['gene', 'genesymbol', 'entrezid', 'logFC', 'pvalue', 'padj'] missing=[]
+  - name: tested_gene_set
+    passed: true
+    detail: missing=[] unexpected=[]
+  - name: filtered_gene_excluded
+    passed: true
+    detail: filtered=['GLOW1']
+  - name: no_duplicate_genes
+    passed: true
+    detail: rows=20 unique_genes=20
+  - name: n_tested_matches_expected
+    passed: true
+    detail: observed=20 expected=20
+  - name: log2_fold_change_and_direction
+    passed: true
+    detail: all genes within tolerance
+  - name: pvalue_and_padj_bounds
+    passed: true
+    detail: all bounds satisfied
+  - name: padj_matches_independent_bh
+    passed: true
+    detail: max_relative_difference=3.5e-15
+  - name: significant_gene_set
+    passed: true
+    detail: missing=[] unexpected=[]
+  - name: significant_direction_counts
+    passed: true
+    detail: up=5 down=5 expected up=5 down=5
+  - name: summary_consistent_with_table
+    passed: true
+    detail: all summary fields agree
+  - name: volcano_figure_present
+    passed: true
+    detail: path=/tmp/bioa_validation_banqweft/wp1_validation/_runs/l2_run_1/outputs/volcano.png size=88990
+  details: {}
+- id: l2_volcano_renderer_input
+  status: pass
+  level: L2
+  description: 'Volcano renderer input: required plot fields (gene, logFC, pvalue, padj), point count equals result table
+    rows, and renderer up/down/NS counts correspond to DE_result.csv'
+  checks:
+  - name: volcano_required_fields
+    passed: true
+    detail: header=['gene', 'genesymbol', 'entrezid', 'logFC', 'pvalue', 'padj'] missing=[]
+  - name: volcano_point_count
+    passed: true
+    detail: finite_points=20 table_rows=20 csv_rows=20 expected=20
+  - name: volcano_renderer_input_correspondence
+    passed: true
+    detail: source=DE_result.csv n_points=20 n_up=5 n_down=5 n_ns=10
+  details: {}
+- id: l2_method_integrity
+  status: pass
+  level: L2
+  description: 'Statistical method integrity: unsupported method requests are explicitly rejected without outputs, and an
+    explicitly requested supported method is preserved (no silent substitution)'
+  checks:
+  - name: unsupported_method_rejected
+    passed: true
+    detail: status=FAILED errors=param 'method'='unsupported_method_xyz' not in allowed values ['auto', 'deseq2', 'edger',
+      'limma'] artifacts=[] outputs=[]
+  - name: explicit_method_preserved
+    passed: true
+    detail: method='edger' requested_method='edger' rows=20
+  details: {}
+- id: l2_reproducibility
+  status: pass
+  level: L2
+  description: Fixed-seed deterministic re-run produces byte-identical statistical outputs
+  checks:
+  - name: second_run_success
+    passed: true
+    detail: status=SUCCESS
+  - name: byte_identical:outputs/DE_result.csv
+    passed: true
+    detail: first=1655 second=1655
+  - name: byte_identical:outputs/de_summary.json
+    passed: true
+    detail: first=3076 second=3076
+  details: {}
+datasets:
+- id: counts
+  description: 'checked-in deterministic validation fixture input: counts.csv'
+  path: validation/fixtures/input/counts.csv
+  sha256: sha256:b2ce77a13019dfc80b364c8f019e0b571e8356e238ea56bd73c569929ea432ef
+  provenance: Synthetic known-answer dataset generated analytically from fixed integer counts (replicate pattern 0.9/1.0/1.1/1.0
+    applied to gene-specific bases); no randomness, no expected values copied from Skill execution output.
+  role: input
+- id: group
+  description: 'checked-in deterministic validation fixture input: group.csv'
+  path: validation/fixtures/input/group.csv
+  sha256: sha256:4ecc91d6af888cfd70753400771cae89eb6500844481b90a2a4c14020269709a
+  provenance: Synthetic known-answer dataset generated analytically from fixed integer counts (replicate pattern 0.9/1.0/1.1/1.0
+    applied to gene-specific bases); no randomness, no expected values copied from Skill execution output.
+  role: input
+- id: expected_results
+  description: independently derived expected results and tolerances
+  path: validation/expected/expected_results.yaml
+  sha256: sha256:aedd48424480b0a19e6794f731bcd650aa17cb4c5259028dae274de653c70587
+  provenance: Expected statistical results derived analytically from the synthetic known-answer construction (planted +2 /
+    -2 / 0 log2 fold changes, balanced libraries); never copied from Skill execution output.
+  role: expected_results
+expected_results:
+  fixture_id: synthetic_de_known_answer_v1
+  description: 'Deterministic known-answer bulk RNA-seq counts matrix with 4 biological replicates per group. The expected
+    statistical behavior follows directly from the analytic construction (not from running the Skill under test): 5 genes
+    are multiplied by 4 in treated (true log2FC = +2), 5 genes are divided by 4 in treated (true log2FC = -2), 10 genes have
+    identical distributions in both groups (true log2FC = 0), and 1 very-low-count gene is filtered out. Up and down genes
+    are balanced so total library size and TMM normalization factors are equal between groups.'
+  contrast: treated_vs_control
+  contrast_direction: logFC > 0 means treated up relative to control
+  method: limma
+  expression_type: counts
+  inference_type: confirmatory
+  n_tested: 20
+  n_filtered: 1
+  n_significant: 10
+  n_up: 5
+  n_down: 5
+  up_genes:
+  - GUP1
+  - GUP2
+  - GUP3
+  - GUP4
+  - GUP5
+  down_genes:
+  - GDOWN1
+  - GDOWN2
+  - GDOWN3
+  - GDOWN4
+  - GDOWN5
+  null_genes:
+  - GNUL01
+  - GNUL02
+  - GNUL03
+  - GNUL04
+  - GNUL05
+  - GNUL06
+  - GNUL07
+  - GNUL08
+  - GNUL09
+  - GNUL10
+  filtered_genes:
+  - GLOW1
+  log2_fold_change_targets:
+    up: 2.0
+    down: -2.0
+    'null': 0.0
+  pvalue_bounds:
+    de_max: 1.0e-06
+    null_min: 0.5
+  padj_bounds:
+    de_max: 1.0e-05
+    null_min: 0.5
+  padj_method: Benjamini-Hochberg over all tested genes
+observed_results:
+  status: SUCCESS
+  artifacts:
+  - de_result
+  - de_summary
+  - volcano
+  n_tested: 20
+  de_result:
+    GUP5:
+      logFC: 1.99234367405311
+      pvalue: 4.444342e-317
+      padj: 4.44434183e-316
+    GDOWN5:
+      logFC: -1.99234367405311
+      pvalue: 4.444342e-317
+      padj: 4.44434183e-316
+    GUP4:
+      logFC: 1.99107647052931
+      pvalue: 6.11523498174e-312
+      padj: 3.0576174908703e-311
+    GDOWN4:
+      logFC: -1.99107647052931
+      pvalue: 6.11523498174e-312
+      padj: 3.0576174908703e-311
+    GUP3:
+      logFC: 1.98931478804086
+      pvalue: 2.8113505738841e-305
+      padj: 9.37116857962111e-305
+    GDOWN3:
+      logFC: -1.98931478804085
+      pvalue: 2.81135057388633e-305
+      padj: 9.37116857962111e-305
+    GDOWN2:
+      logFC: -1.9866645900356
+      pvalue: 7.23948569192118e-296
+      padj: 1.80987142298091e-295
+    GUP2:
+      logFC: 1.98666459003559
+      pvalue: 7.23948569192365e-296
+      padj: 1.80987142298091e-295
+    GDOWN1:
+      logFC: -1.98219037388678
+      pvalue: 5.80774626800536e-284
+      padj: 1.16154925360173e-283
+    GUP1:
+      logFC: 1.98219037388678
+      pvalue: 5.80774626800867e-284
+      padj: 1.16154925360173e-283
+    GNUL06:
+      logFC: 3.38847147524584e-15
+      pvalue: 0.999999999994954
+      padj: 0.99999999999985
+    GNUL09:
+      logFC: -2.20500894447312e-15
+      pvalue: 0.999999999995571
+      padj: 0.99999999999985
+    GNUL03:
+      logFC: 2.90714185456642e-15
+      pvalue: 0.999999999997318
+      padj: 0.99999999999985
+    GNUL05:
+      logFC: 1.55649703371165e-15
+      pvalue: 0.999999999997951
+      padj: 0.99999999999985
+    GNUL08:
+      logFC: 1.06721246553392e-15
+      pvalue: 0.999999999998045
+      padj: 0.99999999999985
+    GNUL10:
+      logFC: 8.64872759208667e-16
+      pvalue: 0.999999999998105
+      padj: 0.99999999999985
+    GNUL07:
+      logFC: 3.84679283245837e-16
+      pvalue: 0.999999999999362
+      padj: 0.99999999999985
+    GNUL02:
+      logFC: 2.39876994400811e-16
+      pvalue: 0.999999999999825
+      padj: 0.99999999999985
+    GNUL01:
+      logFC: -2.69116911834603e-16
+      pvalue: 0.99999999999985
+      padj: 0.99999999999985
+    GNUL04:
+      logFC: 1.32523865332053e-16
+      pvalue: 0.99999999999985
+      padj: 0.99999999999985
+  summary:
+    method: limma
+    contrast: treated_vs_control
+    treatment: treated
+    control: control
+    expression_type: counts
+    inference_type: confirmatory
+    n_tested: 20
+    n_significant: 10
+    n_up: 5
+    n_down: 5
+    n_filtered: 1
+    padj_cutoff: 0.05
+    lfc_cutoff: 1
+  validation_level_label: Statistically validated (L2)
+tolerances:
+  logFC_abs: 0.1
+  null_logFC_abs: 0.05
+  de_pvalue_max: 1.0e-06
+  de_padj_max: 1.0e-05
+  null_pvalue_min: 0.5
+  null_padj_min: 0.5
+  bh_relative_tol: 1.0e-06
+  bh_absolute_tol: 0.0
+environment:
+  python_version: 3.13.2
+  platform: Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39
+  r_version: Rscript (R) version 4.5.0 (2025-04-11)
+  profile: bioa-transcriptomics
+reviewer:
+  type: automated
+  name: BioA validation suite
+  notes: Automated validation; not a human domain-expert review (L4).
+notes: L2 statistical known-answer validation on a deterministic synthetic counts dataset with independently derived expectations.
+  No L3 independent real-world dataset validation and no L4 domain-expert review has been performed; the report must not be
+  read as L3/L4.

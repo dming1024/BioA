@@ -1,0 +1,406 @@
+# BioA 2.0 — 开发备忘录（继续）
+
+**日期:** 2026-12-30（Session A + B + C + final review + Session C2 hardening 完成）
+**分支:** `feature/bioa-2.0`
+**基线 commit:** `b035d1c854ffa7894dccc619b657e2f942f87992`
+**当前状态:** WP0（架构与兼容性基础）+ WP1（科学验证框架）实现完成；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复；**尚未 commit**；所有改动在工作区，等待 owner 批准后按两个逻辑 commit 提交（见 §8）。
+**环境:** 当前本地为 WSL2（项目由云端拉取）。`.venv/bin/python` 原为断链（指向 `/root/miniforge3/bin/python3.13`），已本地重指向 `/home/dongl/miniconda3/bin/python3`（当前 CPython 3.13.2；conda base 因旧测试副作用被更新过）并复用 `.venv/lib/python3.13/site-packages`（依赖版本一致）。无 Linux Rscript（conda base 后来因旧测试副作用装有 R 4.5.3）；R 相关测试使用 Windows R 4.5.0（`/mnt/c/R/R-4.5.0/bin/x64/Rscript.exe`，所需 R 包齐全），经 `/tmp/bioa-rbin/Rscript` 转发并设置 `WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED"`（详见 §4）。Session C2 重新生成的 6 份验证报告记录的 `environment` 为本地环境（Python 3.13.2 / R 4.5.0 / WSL2 Linux-6.6.87.2）；静态哈希/数据集哈希校验只依赖技能包与 fixture 内容。
+
+---
+
+## 1. 已完成内容
+
+### Session A — Baseline Audit（已完成，见 `docs/engineering/BIOA_2_BASELINE.md`）
+- 环境/命令基线、17 张 SQLite 表盘点、模块与技能清单、差距表、拟议 ADR、WP0–WP4 测试命令。
+- 基线测试：`729 passed / 0 failed / 0 skipped`（86 个测试文件）。
+- `--doctor` 通过（仅 mamba/conda 未检测告警）；`--audit-skills` 27 技能 0 error/0 warning；`--benchmark` 8/8 通过。
+
+### Session B — WP0 Architecture & Compatibility Foundation（已完成）
+已实现 Task A–E：
+- **Task A 文档：** `BIOA_2_ARCHITECTURE.md` + ADR-001~005。
+- **Task B AnalysisResult 不可变：** `ArtifactStore.save_result` 写一次保护；旧结果兼容读取；`rerender` 不再修改 AnalysisResult。
+- **Task C 可视化领域基础：** `bioa/visualization/` 最小 `VisualizationSpec` + 校验 + 旧 `bioa.visual_metadata/v1` reader。
+- **Task D 数据库迁移基础：** `PRAGMA user_version` + 有序迁移 runner；fresh/legacy 分离；不修改真实 `data/bioa.db`。
+- **Task E 兼容性测试：** 24 个新增测试覆盖全部 10 项要求。
+
+### Session C — WP1 Scientific Validation Framework（已完成）
+- **验证级别模型：** `bioa/validation/validation_levels.py` 定义 L0–L4（Prototype/Functional/Statistical/External dataset/Expert reviewed）及有效状态 `VALID` / `STALE` / `FAILED` / `NOT_VALIDATED`；`parse_level` / `level_rank` / `level_at_least` / `levels_up_to`。
+- **报告 schema：** `bioa/validation/validation_report.py` 实现 `bioa.skill_validation/v1`：严格拒绝未知字段；拒绝 validated 报告含失败测试；拒绝跳级（要求每一级至少一条 passing 记录）；L2+ 必须含 expected/observed/tolerances 及带 sha256+provenance 的数据集；L4 必须有人工 domain expert reviewer 与 reviewed_at/notes。
+- **哈希绑定与 stale 检测：** `bioa/validation/hash_verification.py` 复用 `contract_hash()`（裸 hex → 报告内 `sha256:` 前缀）、`entrypoint_hash()`、`package_hash()`；任一不匹配或 Skill version 不匹配即 `STALE`。
+- **可执行验证套件：** `bioa/validation/skill_suites.py`：
+  - Wave A L1 功能套件：`explore_data`、`normalize_expression`、`deg_heatmap`、`enrichment_analysis`、`gsea_prerank`（结构/契约、必需输入与错误处理、执行成功、产物完整性与必需列、provenance、输出 schema）。
+  - `differential_expression` L2 已知答案统计验证：紧凑合成 counts + 已知 up/down/null 基因 + 固定设计；验证方向符号、up/down 计数、p-value/padj 范围与 BH 校正、无重复基因、summary method/expression_type 与结果表/摘要一致、火山图 PNG 完整性（**未**逐点验证火山图点与结果表对应）、重复执行字节一致性。期望值在 `skills/<skill>/validation/expected/expected_results.yaml`。
+  - 套件通过正常 `SkillExecutor` 在临时 workspace 执行，不改 Skill 算法。
+- **编排与 CLI：** `bioa/validation/skill_validator.py`；`--validate-skill <skill>`（静态报告/哈希/stale 检测）、`--validate-skill-execute`（执行套件）、`--write-validation-report`（成功后写报告）、`--validate-skill-level` / `--level <L0-L4>`（要求报告 VALID 且至少达到指定级别）。无需 LLM key。
+- **技能验证状态：** 已内置报告 6 个：`differential_expression` = L2，`explore_data` / `normalize_expression` / `deg_heatmap` / `enrichment_analysis` / `gsea_prerank` = L1；其余 21 个技能为 `NOT_VALIDATED`；无 L3/L4。
+- **CI 检查脚本：** `scripts/ci_check.sh` 新增步骤校验所有已提交 `skills/*/validation/validation_report.yaml` 的哈希（技能脚本改动会让报告 stale 并使 CI 失败）。
+- **测试：** `tests/test_wp1_validation.py`（28 个测试）：级别定义、报告 schema/晋升规则、哈希校验与 stale、缺失报告、仅 Wave A + DE 有报告、CLI 静态/执行/--level/stale、DE L2 已知答案、Wave A L1 参数化、PCA 能力归属、失败科学测试阻止晋升、既有技能目录与用例回归。
+
+### Session C2 — WP0/WP1 Final Hardening（已完成）
+
+针对 final review 的 blockers / findings 完成了以下修改（TDD：先写失败测试，再实现）：
+
+- **Blocker 1 — 原子不可变结果持久化**：
+  - `AnalysisResult.save()`：唯一临时文件（`tempfile.mkstemp`）+ `os.link()` 原子独占发布；在不支持硬链接的文件系统（`EPERM`/`EOPNOTSUPP`/`ENOTSUP`/`EXDEV`/`ENOSYS`）显式回退到 `O_CREAT|O_EXCL` 独占创建；写入失败清理目标；保留旧格式。
+  - `ArtifactStore.save_result()`：同一 root 的进程内线程锁（跨实例共享）+ 跨进程 `fcntl.flock`（`<root>/.artifact_store.lock`，无 `fcntl` 平台仅线程锁并明确说明）覆盖完整 critical section（检查 → 发布 result → 写 artifacts → 更新 index）；artifact/index 均使用唯一临时文件 + 原子 `replace`；异常时回滚新发布的 result、删除/恢复 artifact 文件（尽力回滚，非跨文件 crash 事务；已在 docstring 明示）。
+  - 新增并发测试：同 `result_id` 多线程（独立 store 实例）仅一个成功、其余抛 `ResultImmutabilityError`；不同 `result_id` 多线程全部成功且 index 不丢失；直接 `AnalysisResult.save` 竞态独占；多进程同/不同 `result_id`；index 写入失败回滚且重试成功；硬链接不支持时的 `O_EXCL` 回退。
+- **Blocker 2 — 版本化迁移**：
+  - `bioa/db/migrations.py` 定义显式冻结的 v1 baseline：`BASELINE_SCHEMA`（17 表列清单）与 `BASELINE_DDL`（17 表 DDL）；`BASELINE_SCHEMA_VERSION = 1`。
+  - `validate_schema(engine, version=...)` 按实际/目标版本校验：v0/v1 用冻结 baseline，>1 用当前 ORM metadata（兼容未来新增 ORM 表/列）；legacy v0 先按 v1 baseline 校验再标记 1；迁移前按当前版本校验、迁移后再校验目标版本。
+  - fresh DB 用 `BASELINE_DDL` 建 v1 baseline 并写 `user_version=1`，再按序执行已注册迁移（每个迁移在同一事务内更新 `user_version`），不再 `create_all()` 最新 metadata 直接跳到 `CURRENT_SCHEMA_VERSION`。
+  - 新增测试：显式 baseline schema 与 fresh v1 DB 一致；v1 DB + 未来 ORM 表 + migration v2 成功迁移且数据保留；legacy v0 + 未来 ORM 表；fresh DB 多版本迁移按序执行/幂等/基线先创建。
+- **WP1 改进**：
+  - **BH 容差**：`skills/differential_expression/validation/expected/expected_results.yaml` 的 `bh_absolute_tol` 从 `1.0e-300` 改为 `0.0`，保留 `bh_relative_tol: 1.0e-6`（非零 BH 值相对比较；max_rel_diff 约 1.85e-15，`abs_tol=0.0` 下仍通过；不削弱断言）。
+  - **数据集哈希校验**：`hash_verification.py` 新增 `verify_report_datasets()`/`is_report_datasets_stale()`；`validate_skill_report()` 重新计算报告中每个 `datasets[]` 条目（fixtures 与 expected_results 文件）的 SHA-256；文件修改、缺失、无 path/sha 记录或错误记录哈希均使报告 `STALE`（不静默视为有效）；JSON `hash_checks["datasets"]` 暴露详情。新增 6 个测试。
+  - **package_hash 包含 resources**：精确规则见 `bioa/skills/base.py` docstring 与 ADR-005：允许列表仅 `skill.md` + 声明的 entrypoint + `lib/**` + `resources/**`；排除 `validation/`、`tests/`、`fixtures/`、`expected/`、`outputs/` 等非允许顶层目录，以及 `__pycache__`/`.git`/`.pytest_cache`/`.mypy_cache`/`.ruff_cache`、隐藏文件、`.pyc/.pyo/.tmp/.swp/.swo/.bak/~`；`contract_hash()` 语义不变。新增资源变更使报告 STALE 的测试与排除规则测试。
+  - **DE L2 覆盖**：`skill_suites.py` 新增 `l2_volcano_renderer_input`（必需绘图字段 `gene/logFC/pvalue/padj`、点数量与 `DE_result.csv` 行数一致、Python volcano renderer 输入来源/上下调/NS 计数与结果表一致，不做像素比较）与 `l2_method_integrity`（不支持的 `method` 显式拒绝且无输出；显式请求 `edger` 时 summary `method`/`requested_method` 保持 edger，无静默替换）。
+  - 重新生成全部 6 份验证报告（新 dataset sha256、新 package hash、DE 新测试记录、BH tol 0.0）。
+
+---
+
+## 2. 新增与修改文件（未提交）
+
+### 生产代码修改
+- `bioa/results/models.py`
+  - 新增 `ResultImmutabilityError`、`SUPPORTED_ANALYSIS_RESULT_SCHEMAS`。
+  - `AnalysisResult` 增加 `analysis_result_id` 只读属性别名；兼容旧 payload（缺失 schema_version、`analysis_result_id`/`id`、嵌套 `skill.name/version`）；拒绝未知 schema version。
+  - `ArtifactRecord` 兼容旧 artifact 字段别名（`path`/`sha256`/`kind`/`artifact`）。
+  - `AnalysisResult.save()` 改为写一次（存在则抛 `ResultImmutabilityError`，原子 temp+replace）。
+- `bioa/results/artifact_store.py`
+  - `save_result()` 增加写一次保护：结果文件或 index 已存在同 `result_id` 时抛 `ResultImmutabilityError`，不改动任何文件。
+- `bioa/results/__init__.py` 导出 `ResultImmutabilityError`。
+- `bioa/presentation/rerender.py`
+  - **移除对已存储 AnalysisResult 的原地更新/保存**（不再改 parameters/summary/artifacts/provenance）。
+  - 展示更新改为写入 DB `provenance_records`（`record_type="presentation_update"`）+ 现有 `artifacts` 行 + 项目记忆（`latest_artifact:*`、`latest_presentation:*`、`params:*`、`summary:*`）。
+  - `_previous_params` / `_previous_summary` 改为项目记忆覆盖旧结果 presentation 状态，保持多轮样式微调；lineage 从 `latest_presentation` 延续。
+  - 返回的 `update.artifacts` 仍合并未改动的表格/摘要产物与最新图件。
+- `bioa/services.py`
+  - `init_runtime()` 从 `Base.metadata.create_all()` 改为 `migrate_database(db_base.engine)`。
+- `bioa/skills/base.py`
+  - 保留 `contract_hash()` 原有语义（`skill.md` 裸 SHA-256 hex）。
+  - 新增 `entrypoint_hash()`、`package_hash()`（`sha256:<hex>` 格式，供 WP1 validation 绑定使用）。
+- `bioa/cli.py`
+  - 新增 `--validate-skill` / `--validate-skill-execute` / `--write-validation-report` / `--validate-skill-level`（别名 `--level`）及对应输出（含 `--json`）。
+- `scripts/ci_check.sh`
+  - 新增 `[2/4] Skill validation report hash audit`，逐个校验已有报告的哈希/状态。
+
+### 新增生产代码
+- `bioa/visualization/__init__.py`
+- `bioa/visualization/models.py`：`VisualizationSpec`（`bioa.visualization_spec/v1`）、`VisualizationDataRef`、`VisualizationFilters`、`RendererConfig`；`style` 直接复用 `bioa.presentation.style.StyleSpec`。
+- `bioa/visualization/validators.py`：`validate_visualization_spec()`、`spec_issues()`、`ensure_valid_spec()`、`VisualizationSpecError`。
+- `bioa/visualization/legacy.py`：`load_legacy_visual_metadata()`、`legacy_metadata_to_spec()`，读取 `bioa.visual_metadata/v1`（width/height → figure_width/figure_height，highlight_genes 等）。
+- `bioa/db/migrations.py`：`CURRENT_SCHEMA_VERSION = 1`、`BASELINE_TABLES`（17 表）、`Migration`、`SchemaMigrationError`、`get_schema_version()`、`validate_schema()`、`migrate_database()`。
+- `bioa/validation/validation_levels.py`
+- `bioa/validation/validation_report.py`
+- `bioa/validation/hash_verification.py`
+- `bioa/validation/skill_suites.py`
+- `bioa/validation/skill_validator.py`
+- `skills/explore_data/validation/`、`skills/normalize_expression/validation/`、`skills/deg_heatmap/validation/`、`skills/enrichment_analysis/validation/`、`skills/gsea_prerank/validation/`、`skills/differential_expression/validation/`：
+  - 各含 `validation_report.yaml`、`fixtures/input/`、`expected/expected_results.yaml`。
+
+### 新增文档
+- `docs/engineering/BIOA_2_ARCHITECTURE.md`
+- `docs/engineering/ADR-001-analysis-result-immutability.md`
+- `docs/engineering/ADR-002-visualization-separation.md`
+- `docs/engineering/ADR-003-db-migration.md`
+- `docs/engineering/ADR-004-renderer-strategy.md`
+- `docs/engineering/ADR-005-skill-validation-levels.md`（含 WP0 helpers 与 WP1 实现说明；本次补充 `--level` 与 CI hash audit）
+
+### 测试
+- 新增 `tests/test_wp0_compatibility.py`（AnalysisResult 首次写入/拒绝覆盖/旧结果读取、旧 visual metadata 读取与转换、VisualizationSpec 校验、Skill hash helpers）。
+- 新增 `tests/test_db_migrations.py`（旧库副本迁移、fresh 初始化、init_runtime 接入、行保留、重复执行、缺列报错、未来版本拒绝、未来有序迁移）。
+- 新增 `tests/test_wp1_validation.py`（28 个测试，见 Session C）。
+- 修改 `tests/test_phase5_step3_execution.py::test_rerender_preserves_result_run_and_artifact_lineage`：断言 AnalysisResult 字节/字段不变，图件 lineage 和 `presentation_update` provenance 在 DB/返回 payload 中验证。
+
+---
+
+## 3. 已批准/已实现的关键设计
+
+- **ADR-001：** ArtifactStore 是 AnalysisResult 唯一真相；不加 `analysis_results` 表；写一次；旧结果可读；rerender 不改 AnalysisResult。
+- **ADR-002：** `bioa/visualization/` 是可视化领域层；复用 `bioa/presentation` 渲染器与 `StyleSpec`；WP0 只做最小 spec + 校验 + 旧 metadata reader；不做 Plotly / 新 SVG / 完整 intent parser / 历史服务。
+- **阈值语义：** display filter/threshold 属于 VisualizationSpec，不得改 AnalysisResult；统计方法/contrast/科学筛选参数变化需新分析提案；歧义澄清。
+- **ADR-003：** SQLite `PRAGMA user_version` + 有序 Python 迁移；只做 additive；fresh 建表后才标记版本；旧库先校验表/列，缺表缺列报 `SchemaMigrationError`，不在已有库上 `create_all`；真实 `data/bioa.db` 未被修改（`user_version=0`，17 表）。
+- **ADR-004：** ggplot2 保留静态渲染、Python SVG 保留细化渲染、Plotly 可选且 WP0 不引入；不新增样式词表。
+- **ADR-005：** `contract_hash` 语义保持；新增 `entrypoint_hash` / `package_hash`；WP1 实现报告 schema、stale 检测、可执行 L1/L2 套件与 `--validate-skill`。
+- **WP1 验证报告字段：** `bioa.skill_validation/v1` 采用扁平字段（`skill_name` / `skill_version` / `validation_level` / `validation_status` / `validated_at` / 三类哈希 / `test_suite` / `datasets` / `expected_results` / `observed_results` / `tolerances` / `environment` / `reviewer` / `notes`）；解析器严格校验并拒绝未知字段。
+- **`--level` 语义：** 作为最低级别要求：要求报告状态 VALID 且 `validation_level >= 指定级别`，否则 `FAILED`（exit 1）；非法级别 exit 2。不改变套件执行级别。
+
+---
+
+## 4. 测试结果（已实际执行）
+
+### WP1 / WP0 新增测试
+```bash
+.venv/bin/python -m pytest -q --tb=short tests/test_wp1_validation.py
+# 28 passed in 45.58s
+
+.venv/bin/python -m pytest -q --tb=short tests/test_wp0_compatibility.py tests/test_db_migrations.py
+# 24 passed in 1.81s
+```
+
+### WP1 相关聚焦回归
+```bash
+.venv/bin/python -m pytest -q --tb=short \
+  tests/test_de_skill_e2e.py tests/test_scientific_qc.py \
+  tests/test_skills_contract.py tests/test_skills_registry.py \
+  tests/test_skill_engine.py tests/test_skill_md.py \
+  tests/test_skill_capability_matrix.py tests/test_skill_capability_engineering.py \
+  tests/test_capability_resolution_and_verdict.py \
+  tests/test_cli_bioa.py tests/test_cli_phase3.py tests/test_skill_guide.py
+# 103 passed in 195.44s (0:03:15)
+```
+
+### 验证套件实际执行（`--validate-skill-execute`）
+- `differential_expression`：exit 0，L2，全部测试通过（contract、L1 输入/错误处理、L1 功能执行、L1 provenance、L2 统计已知答案、L2 可复现性）。
+- `explore_data`、`normalize_expression`、`deg_heatmap`、`enrichment_analysis`、`gsea_prerank`：exit 0，L1，全部测试通过。
+- 调用无 LLM key 依赖。
+
+### 静态验证/审计
+- `.venv/bin/python -m bioa.cli --validate-skill <skill> --json`：
+  - 6 个技能 `VALID`（`differential_expression` L2；其余 5 个 Wave A L1）。
+  - 其余 21 个技能 `NOT_VALIDATED`（exit 1）。
+- `.venv/bin/python -m bioa.cli --validate-skill differential_expression --level L2 --json` → exit 0 / VALID。
+- `.venv/bin/python -m bioa.cli --validate-skill explore_data --level L2 --json` → exit 1 / FAILED（`validation level L1 is below required L2`）。
+- `.venv/bin/python -m bioa.cli --audit-skills --json`：27 技能，0 error / 0 warning。
+- `.venv/bin/python -m bioa.cli --doctor`：通过（仅 mamba/conda warn）。
+- `scripts/ci_check.sh` 的报告哈希审计循环：全部 6 个报告通过。
+
+### Final review 实测（2026-12-30，本地 WSL2 环境）
+
+环境与命令前提见本文头部：Python 3.13.12（本地 miniconda + `.venv` site-packages）；R 使用 Windows R 4.5.0（`/tmp/bioa-rbin/Rscript` 转发），R 相关测试需 `WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED"`。`--doctor` 输出：整体可用；仅 R 环境/profile 未创建 warn。
+
+#### 聚焦测试（实际执行）
+```bash
+.venv/bin/python -m pytest -q --tb=short tests/test_wp0_compatibility.py tests/test_db_migrations.py
+# 24 passed in 1.38s
+.venv/bin/python -m pytest -q --tb=short tests/test_wp1_validation.py
+# 28 passed in 82.27s
+.venv/bin/python -m pytest -q --tb=short tests/test_phase5_step3_execution.py -k rerender_preserves
+# 1 passed (with WSLENV)
+```
+- `.venv/bin/python -m bioa.cli --audit-skills --json`：`ok=true, n_skills=27, n_errors=0, n_warnings=0`（exit 0）。
+- `.venv/bin/python -m bioa.cli --benchmark --json --benchmark-out /tmp/bioa_benchmark_review.json`：8/8 passed，metrics 全 1.0（exit 0）。
+- CI 报告哈希审计（`ci_check.sh` step 2 循环）：6 个有报告的技能全部 exit 0 / VALID；其余 21 个 NOT_VALIDATED（exit 1）符合预期。
+- `--validate-skill differential_expression --level L2 --json` → exit 0 / VALID；`--validate-skill explore_data --level L2 --json` → exit 1 / FAILED（`validation level L1 is below required L2`）。
+
+#### 全量测试（89 文件 / 781 用例，拆两组并发）
+```bash
+# 实际执行（两组并发；A=43 files/353 tests，B=46 files/428 tests）
+.venv/bin/python -m pytest -q --tb=short $(cat /tmp/review_groupA.txt)
+# 349 passed, 4 failed in 1303.07s (0:21:43)
+.venv/bin/python -m pytest -q --tb=short $(cat /tmp/review_groupB.txt)
+# 411 passed, 17 failed in 1511.75s (0:25:11)
+# 合计原始结果：760 passed, 21 failed (0 skipped)
+```
+21 个失败全部定位为本地 WSL2/云端拉取环境差异，不是 WP0/WP1 逻辑回归：
+- **7 个 CLI 子进程测试**（`tests/test_beginner_usability.py::test_cli_new_creates_project_and_exits`、`tests/test_claude_ux.py::test_classic_cli_starts_blank_and_supports_cd`、`tests/test_cli_bioa.py` 5 个）：`.venv` 的 editable finder 仍映射云端 `/root/r_agent/BioA`，`PermissionError: .../root/r_agent/BioA/bioa/__init__.py`。修复本地 `.venv/lib/python3.13/site-packages/__editable___bioa_0_2_0_finder.py` 的 MAPPING 为 `/home/dongl/BioA/bioa` 后重跑：前 2 个 `2 passed`，`test_cli_bioa.py` `6 passed`。
+- **2 个 TUI `/copy` 测试**（`tests/test_tui.py::test_tui_copy_selection_and_slash_copy`、`tests/test_bioa_ux_upgrades.py::test_tui_report_command_and_numbered_copy`）：WSL PATH 暴露 `clip.exe`，走系统剪贴板分支，消息不是测试期望的 OSC 52 文案。用不含 Windows 路径的 sanitized PATH 重跑均 `1 passed`。
+- **3 个 R 运行时/包测试**（`tests/test_r_packages.py::test_install_requires_rscript`、`tests/test_r_packages.py::test_preflight_missing_package_warning_and_auto_install`、`tests/test_r_runtime.py::test_chat_missing_r_guidance_and_proposal_warning`）：当前 shell 激活了 conda base（`CONDA_PREFIX` 设置且 conda 可用）导致走 conda 分支/非 hermetic；unset `CONDA_*` + sanitized PATH（+ WSLENV）重跑 `3 passed`。注意：这些测试在运行期间实际触发了 `conda install -p /home/dongl/miniconda3 ... r-proc` 与 `bioconductor-limma`（16:10），副作用写入了本地 miniconda base（现 base 有 r-base 4.5.3）；这是测试对 conda 环境不 hermetic 的本地环境副作用，未改仓库文件。
+- **9 个下载类测试**（`tests/test_geo_download.py` 4 个、`tests/test_tcga_download.py` 4 个、`tests/test_download_analysis_flow.py::test_geo_download_chains_to_extract_and_de`）：Windows R 访问 WSL 路径 `\\wsl.localhost\...` 时 `file.info()` 产生 warning `cannot resolve owner of file ... 函数不正确`，被技能 R 代码的 `tryCatch(warning=...)` 当作下载失败。已在 Windows R 中单独复现该 warning；这些测试在云端 Linux R 基线（Session A 729 全过）中通过；本机未验证通过。
+- 其余 760 个用例（含 WP0/WP1 全部新增测试、TUI、Skill e2e、replay 等）实际通过。
+
+### WP0 历史全量基线（Session B 已记录）
+- 753 passed / 0 failed / 0 skipped（基线 729 + WP0 新增 24）。
+
+### Session C2 实测（2026-12-30）
+
+隔离环境命令（避免旧测试的非 hermetic conda/剪贴板分支）：
+`unset CONDA_*`；`PATH=/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin`；
+`WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED"`；R 为 Windows R 4.5.0 转发；当前 `.venv/bin/python` 为 CPython 3.13.2。云端 Linux + R 4.5.3 环境本机不可用，**未能在该环境复跑**。
+
+#### 聚焦测试
+```bash
+.venv/bin/python -m pytest -q --tb=short \
+  tests/test_wp0_compatibility.py tests/test_db_migrations.py tests/test_wp1_validation.py
+# 71 passed in 109.34s (0:01:49)
+```
+- 新增测试：WP0 并发/原子性 7 个（线程同/不同 `result_id`、直接 `AnalysisResult.save` 竞态、多进程同/不同 ID、index 写入失败回滚、硬链接不支持回退）与 `package_hash` resources 1 个；迁移 4 个；WP1 数据集哈希 6 个 + 资源变更失效 1 个；DE L2 新增 suite test record 2 个（`l2_volcano_renderer_input`、`l2_method_integrity`）。
+- 新并发测试额外连续重复 5 次（选中的 6 个并发/回退用例）均全部通过。
+
+#### 重新生成全部 6 份验证报告
+```bash
+for s in explore_data normalize_expression deg_heatmap enrichment_analysis gsea_prerank differential_expression; do
+  .venv/bin/python -m bioa.cli --validate-skill "$s" --validate-skill-execute --write-validation-report --json
+done
+# 全部 exit 0：5 个 Wave A L1 VALID，differential_expression L2 VALID
+```
+- 新报告的 `environment` 记录为本地环境：Python 3.13.2 / R 4.5.0 / WSL2 Linux-6.6.87.2；DE 报告包含 8 个 test record，`bh_absolute_tol: 0.0`。
+
+#### 静态验证 / 审计 / 基准
+- 27 技能静态 `--validate-skill`：6 VALID（DE L2 + 5 Wave A L1），21 NOT_VALIDATED（符合预期）。
+- `--audit-skills --json`：`ok=true, n_skills=27, n_errors=0, n_warnings=0`（exit 0）。
+- CI 验证报告哈希审计循环（`ci_check.sh` step 2）：6 份报告全部 exit 0。
+- `--validate-skill differential_expression --level L2 --json`：exit 0 / VALID；`explore_data --level L2`：exit 1 / FAILED。
+- `--doctor`：exit 0，仅 warn「分析环境 profile 尚未创建」；检测到 `/home/dongl/miniconda3/bin/Rscript` R 4.5.3（本地 conda base 副作用）。
+- `--benchmark --json --benchmark-out /tmp/bioa_benchmark_c2.json`：8/8 passed，metrics 全 1.0（exit 0）。
+
+#### 全量测试（89 文件 / 800 用例，拆两组并发，隔离环境）
+```bash
+env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
+  LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color \
+  WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED" \
+  .venv/bin/python -m pytest -q --tb=short $(cat /tmp/review_groupA.txt)
+# 363 passed, 1 failed in 1619.87s (0:26:59)
+
+env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
+  LANG=C.UTF-8 LC_ALL=C.UTF-8 TERM=xterm-256color \
+  WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED" \
+  .venv/bin/python -m pytest -q --tb=short $(cat /tmp/review_groupB.txt)
+# 428 passed, 8 failed in 1799.36s (0:29:59)
+
+# 合计：791 passed, 9 failed, 0 skipped
+```
+9 个失败全部是已知本地环境限制（与 review 阶段相同的 9 个下载测试，无新增回归）：
+- `tests/test_download_analysis_flow.py::test_geo_download_chains_to_extract_and_de`（1）
+- `tests/test_geo_download.py`（4 个）
+- `tests/test_tcga_download.py`（4 个）
+- 根因：Windows R 访问 `\\wsl.localhost\...` 时 `file.info()` 产生 warning `cannot resolve owner of file ... 函数不正确`，被技能 R 代码 `tryCatch(warning=...)` 当作下载失败。云端 Linux + R 环境不可用，**未在本机验证这 9 个通过**；不得记为通过。
+- 其余 791 个用例（含全部 WP0/WP1 新增测试、TUI、Skill e2e、replay 等）实际通过。
+
+---
+
+## 5. 已知限制与必须记住的冲突/后续项
+
+1. **真实用户库 `data/bioa.db` 尚未迁移**：仍 `user_version=0`、17 表。下次真正运行 BioA 应用时 `init_runtime()` 会校验旧 schema 并标记 `user_version=1`（不改变表/行）。升级前请按 ADR-003 备份 `data/bioa.db` 及 `-wal/-shm`。
+2. **rerender 行为调整**：以前会原地写回 AnalysisResult；现在不改写，presentation 状态改存 DB `ProvenanceRecord(record_type="presentation_update")`、DB artifacts 行与项目记忆。已更新对应测试；现有 TUI/多轮样式流程测试已通过。
+3. **WP2 必须处理的阈值语义遗留**：`bioa/presentation/rerender.py` 的 `SKILL_PRESENTATION_PARAMS` 目前仍包含 DE 的 `padj_cutoff`/`lfc_cutoff`，且 `_refresh_summary_from_table` 会按展示参数计算项目记忆中的 summary 计数（不改 AnalysisResult 本身）。WP2 需将它们正式纳入 VisualizationSpec display filters，或对“重新计算阈值”创建新分析提案，避免把分析变更误判为展示变更。
+4. **样式词表仍有多处**：`agent/style.py`、`presentation/style.py`、`execution/plot_style.R`、各 `skill.md`；WP0/WP1 未合并，WP2 处理。
+5. **数据库仅建立迁移基础**：还没有 `visualizations` / `visualization_versions` 表（WP2）；没有 `analysis_results` 表（永久不建）。
+6. **WP1 验证范围与限制**：
+   - 只有 `differential_expression` 达到 L2；5 个 Wave A 技能为 L1；其余 21 个技能 `NOT_VALIDATED`。
+   - 无 L3（独立真实数据集）与 L4（领域专家评审）证据；报告明确不声称 L3/L4，`L4` 要求人工 reviewer 字段。
+   - `differential_expression` 已知答案数据集为合成数据（`skills/differential_expression/validation/fixtures/input/`），非真实数据集。
+   - `--level` 仅作为报告最低级别断言，不提供“按级别选择子套件”；套件级别固定（DE L2，Wave A L1）。
+   - 仓库仍无 `.github/workflows` 云端 CI 配置；本地门禁由 `scripts/ci_check.sh` 覆盖（audit-skills + validation report hash audit + pytest）。
+7. **DataUnderstandingResult、证据列表、确认门接线、路由优先级、任务类别、云 CI** 尚未做；属于 WP3/WP4。
+8. 全量测试耗时较长（本地 WSL2 实测 A 组 21:43 / B 组 25:11，两组并发）；`timeout 1800` 不够，后续建议拆两组并 `timeout 2400+` 后台跑。
+9. 工作区目前有未提交改动（WP0 + WP1）；final review 已完成，等待 owner 批准后按 §8 拆成两个逻辑 commit 提交（不要自动 commit）。
+
+---
+
+### 5.1 Final review findings（2026-12-30）
+
+**需在 WP2 前处理（blockers / important）**
+
+1. **并发写不是原子写一次（WP0/ADR-001 缺陷，已实测复现；✅ 已在 Session C2 修复）**：修复后 `AnalysisResult.save()` 使用唯一临时文件 + `os.link()`（不支持硬链接时 `O_EXCL` 回退）原子独占发布，`ArtifactStore.save_result()` 使用跨实例线程锁 + 跨进程 `fcntl.flock` 覆盖完整 critical section，index/artifacts 使用唯一临时文件 + 原子 replace，异常尽力回滚；新增线程/多进程/回滚/回退测试均通过。以下为原 review 记录：`AnalysisResult.save()` 使用 `target.exists()` 检查后再写固定临时文件 `.{name}.tmp` 并 `replace()`；`ArtifactStore.save_result()` 的 `threading.Lock` 是实例级锁，无法约束不同 `ArtifactStore` 实例/线程/进程。两个并发首次写入同一 `result_id` 时可能同时通过存在性检查并互相覆盖（200 次压力测试中 2 次双方均成功保存，无异常）；`_write_index()` 读-改-写也不是跨实例原子操作（100 次并发写不同 result_id 中 100 次出现 index 条目丢失/损坏）；固定 `.tmp` 文件名还有互相踩踏风险。建议：结果文件用唯一临时文件 + `os.link()`/`O_EXCL` 原子独占创建；`ArtifactStore` 增加跨进程文件锁（如 `fcntl.flock`）覆盖检查+artifact+index 更新，index 使用唯一临时文件；补充并发测试（同一 ID 仅一个成功且另一个抛 `ResultImmutabilityError`；不同 ID 均进入 index）。修复前不要把“写一次”作为并发安全保证对外宣称。
+2. **迁移框架的 schema 校验与未来 ORM 模型冲突（WP2 阻塞项；✅ 已在 Session C2 修复）**：现已冻结 v1 `BASELINE_SCHEMA`/`BASELINE_DDL`，`validate_schema(..., version=...)` 按实际/目标版本校验，fresh DB 建 baseline 后按序应用迁移并逐次更新 user_version；新增未来 ORM 表 + migration v2（v1/legacy v0）与 fresh 多迁移顺序测试均通过。以下为原 review 记录：`bioa/db/migrations.py:_expected_schema()` 取 `Base.metadata.tables` 的全部表，而 `migrate_database()` 在应用迁移前调用 `validate_schema()`。WP2 一旦新增 `visualizations` / `visualization_versions` ORM 模型（或新增列），v1/legacy(v0) 数据库会在迁移 version 2 运行前因“缺少新表”直接抛 `SchemaMigrationError`（已用临时 ORM 表验证复现）。此外 fresh DB 路径 `_init_fresh_database()` 直接 `create_all()` 最新 metadata 并跳到 `CURRENT_SCHEMA_VERSION`，会跳过未来迁移函数（数据/索引迁移不安全）。建议：固定 version 1 baseline 的期望表/列快照（不随 ORM 增长），`validate_schema` 按目标 version 校验；fresh DB 创建 baseline 后按序应用迁移函数（保证迁移幂等）。WP2 添加迁移 2 前必须先修复并补测试（含“新增 ORM 表后 v1 DB 仍能迁移到 v2”）。
+
+**WP1 发现（非阻塞，建议后续处理）**
+
+3. **DE L2 BH 绝对容差过宽（✅ 已在 Session C2 修复）**：`tolerances.bh_absolute_tol: 1.0e-300` 远大于 DE 基因的 `padj`（约 `4.4e-316`），导致 `padj_matches_independent_bh` 对这些基因几乎恒真（任何 `padj <= ~1e-300` 都会通过；10 个 null 基因 `padj≈1.0` 仍受 `rel_tol=1e-6` 严格约束）。建议改为 `bh_absolute_tol: 0.0`（或 ~`1e-320`）并保留 `rel_tol=1e-6`；需重新生成 `expected_results.yaml` hash 与 DE 验证报告（需要 R 环境）。**C2 已改为 `0.0` 并重新生成 expected_results 哈希与 DE 报告；`rel_tol=1e-6` 保留，最大相对差约 1.85e-15。**
+4. **DE L2 未覆盖部分规范 §5.7 项（✅ 已在 Session C2 补齐结构化检查）**：实际套件仅检查 `volcano.png` PNG magic+size（`volcano_figure_present`），未验证“火山图点与结果表对应”；也没有显式验证“请求方法不兼容时拒绝/不静默切换方法”（仅检查 summary 的 `method`/`expression_type` 字段）。后续可补结构化绘图数据校验或明确写入报告限制。**C2 已在 `skill_suites.py` 新增 `l2_volcano_renderer_input`（必需字段/点数量/Python volcano renderer 输入对应）与 `l2_method_integrity`（不支持 method 显式拒绝 + edger 显式保留）并写入报告；未做 R PNG 逐点/像素比对（避免像素比较，使用结构化的渲染器输入与元数据对应）。**
+5. **报告数据集哈希仅记录未校验（✅ 已在 Session C2 修复）**：报告的 `datasets[].sha256`（fixtures 与 `expected_results.yaml`）当前与实际文件一致，但静态 `validate_skill_report()` 只校验 `contract_hash`/`entrypoint_hash`/`package_hash`（`package_hash` 有意排除 `validation/` 以避免自引用）。若修改 fixtures/expected_results 不会使报告变为 STALE；可视需要把这些 dataset hash 纳入 stale 校验。**C2 已实现 `verify_report_datasets()` 并接入 `validate_skill_report()`：修改/缺失/错误记录/无记录哈希均判 STALE；新增 6 个测试通过。**
+6. **`package_hash()` 覆盖范围（✅ 已在 Session C2 修复/扩展）**：只含 `skill.md` + 声明的 entrypoint + `lib/` 下所有文件（排除 `__pycache__`/`.pyc`）；不包含 `resources/`（`enrichment_analysis`/`gsea_prerank` 的 GMT 资源）与 `validation/`。符合 ADR-005 当前定义；若资源应视为技能实现的一部分，需要扩展并重算报告。**C2 已将 `resources/**` 纳入 `package_hash()`（排除 `validation/`/`tests/`/`fixtures/`/`expected/`/`outputs/` 与缓存/临时文件，规则见函数 docstring/ADR-005），新增测试验证修改资源使报告 STALE；全部 6 份报告已重算。**
+7. **真实用户库未被修改**：`data/bioa.db` 保持原始 mtime/size（2026-12-29 22:45:12，16,244,736 bytes）、`user_version=0`、17 表。一次只读 SQLite 检查在本地生成了 `data/bioa.db-wal`（0 字节）与 `data/bioa.db-shm`（32 KiB）sidecar（2026-12-30 15:51）；清理操作被自动权限模式拦截，未删除；owner 可按需删除这两个 sidecar（DB 文件本身未变更）。
+8. **本地环境副作用（非仓库变更）**：`.venv/bin/python` 已重指向本地 miniconda；`.venv/.../__editable___bioa_0_2_0_finder.py` MAPPING 已改向 `/home/dongl/BioA/bioa`；`/tmp/bioa-rbin/Rscript` 为本地测试转发包装；full-suite 中的 R 测试在 conda 环境下实际向 `/home/dongl/miniconda3`（base）安装了 `r-proc`、`bioconductor-limma`、`r-base 4.5.3` 等（16:10，并导致 base Python 更新为 3.13.2）。建议之后跑测试时 unset `CONDA_*` 并使用无 Windows PATH 的环境，避免测试触发真实 conda 安装或剪贴板分支差异。
+
+## 6. 下一步建议
+
+1. **Session C2 hardening 已完成；等待 owner 批准后 commit WP0 / WP1**（不得自动 commit；两个 blocker 与 WP1 findings 已在 C2 修复并通过聚焦测试；按 §8 文件清单拆两个 commit，包含 C2 对同一文件的更新）：
+   - Commit 1：WP0（AnalysisResult 原子不可变、可视化基础、版本化迁移基础、ADR-001~004 与兼容性/并发/迁移测试）。
+   - Commit 2：WP1（验证级别/报告/哈希/dataset 校验/stale、package_hash resources、技能验证套件与报告、`--validate-skill`、`test_wp1_validation.py`、ci_check 更新、ADR-005、最终备忘录）。
+2. **Session D — WP2 Visualization Intelligence MVP**（规范 §6 / §12.5；最终 review 的 blockers 已在 C2 修复，可进入 WP2；注意环境限制：本地 9 个 GEO/TCGA 下载测试未在 Linux R 环境下验证）：
+   - 先追踪现有 `bioa/presentation/rerender.py`、`bioa/presentation/style.py`、`bioa/visualization/{models,validators,legacy}.py` 与 `metadata.json` 路径，复用现有渲染器与 `StyleSpec`。
+   - DB 迁移 version 2：`visualizations` / `visualization_versions`（不可变 version、parent、operation、user request、renderer metadata、output artifact refs）。
+   - 实现 operation taxonomy（STYLE_UPDATE / DISPLAY_FILTER / PLOT_TRANSFORM / ANNOTATION_UPDATE / CHART_TYPE_CHANGE / ANALYSIS_UPDATE / NEW_ANALYSIS）与 intent schema 校验、spec patch allowlist。
+   - 数据适配器与渲染：先 volcano，再 PCA、enrichment dot plot；display filter 不得改源 CSV/JSON 与 AnalysisResult。
+   - 清理 rerender 的阈值语义（见 §5 第 3 项）与样式词表；TUI 明确提示“未重新运行科学分析”/新分析提案。
+   - 验收测试：样式更新不调用 R Skill runner；display filter 不改源产物；视觉版本绑定 AnalysisResult；可从保存 spec 重新渲染；历史列出/恢复；导出元数据含 AnalysisResult ID + spec version。
+3. 每次改动后先跑聚焦测试：
+   ```bash
+   .venv/bin/python -m pytest -q --tb=short tests/test_wp0_compatibility.py tests/test_db_migrations.py tests/test_wp1_validation.py
+   .venv/bin/python -m bioa.cli --audit-skills --json
+   .venv/bin/python -m bioa.cli --validate-skill differential_expression --level L2
+   ```
+4. 完成前再跑全量（拆两组，覆盖全部 `tests/test_*.py`）。
+
+---
+
+## 7. 关键文件索引（快速打开）
+
+- 基线审计：`docs/engineering/BIOA_2_BASELINE.md`
+- 架构：`docs/engineering/BIOA_2_ARCHITECTURE.md`
+- ADR：`docs/engineering/ADR-001..005-*.md`
+- 需求规范：`docs/engineering/BioA_2.0_Engineering_Implementation_Specification_v1.0.md`
+- 结果不可变逻辑：`bioa/results/artifact_store.py`、`bioa/results/models.py`
+- 展示更新逻辑：`bioa/presentation/rerender.py`
+- 迁移：`bioa/db/migrations.py`、`bioa/services.py:init_runtime`
+- 可视化基础：`bioa/visualization/models.py`、`validators.py`、`legacy.py`
+- 验证级别/报告/哈希：`bioa/validation/validation_levels.py`、`validation_report.py`、`hash_verification.py`
+- 验证套件/编排/CLI：`bioa/validation/skill_suites.py`、`skill_validator.py`、`bioa/cli.py`
+- 技能验证证据：`skills/<skill>/validation/validation_report.yaml`、`fixtures/input/`、`expected/expected_results.yaml`
+- 新测试：`tests/test_wp0_compatibility.py`、`tests/test_db_migrations.py`、`tests/test_wp1_validation.py`
+
+---
+
+## 8. 拟提交的两个逻辑 commit（最终 review 准备；等待 owner 批准，尚未执行）
+
+顺序要求：必须先 Commit 1 再 Commit 2（WP1 依赖 WP0 的 `bioa/skills/base.py` 新增 `entrypoint_hash`/`package_hash`）。
+
+### Commit 1 — `feat(bioa-2.0): establish architecture foundation`（WP0）
+
+```text
+bioa/db/migrations.py
+bioa/presentation/rerender.py
+bioa/results/__init__.py
+bioa/results/artifact_store.py
+bioa/results/models.py
+bioa/services.py
+bioa/skills/base.py
+bioa/visualization/__init__.py
+bioa/visualization/legacy.py
+bioa/visualization/models.py
+bioa/visualization/validators.py
+docs/engineering/ADR-001-analysis-result-immutability.md
+docs/engineering/ADR-002-visualization-separation.md
+docs/engineering/ADR-003-db-migration.md
+docs/engineering/ADR-004-renderer-strategy.md
+docs/engineering/BIOA_2_ARCHITECTURE.md
+docs/engineering/BIOA_2_BASELINE.md
+docs/engineering/BioA_2.0_Engineering_Implementation_Specification_v1.0.md
+tests/test_db_migrations.py
+tests/test_phase5_step3_execution.py
+tests/test_wp0_compatibility.py
+```
+
+### Commit 2 — `feat(bioa-2.0): add scientific skill validation framework`（WP1）
+
+```text
+bioa/cli.py
+bioa/validation/hash_verification.py
+bioa/validation/skill_suites.py
+bioa/validation/skill_validator.py
+bioa/validation/validation_levels.py
+bioa/validation/validation_report.py
+docs/engineering/ADR-005-skill-validation-levels.md
+docs/engineering/BIOA_2_WORK_MEMO.md
+scripts/ci_check.sh
+skills/deg_heatmap/validation/expected/expected_results.yaml
+skills/deg_heatmap/validation/fixtures/input/DE_result.csv
+skills/deg_heatmap/validation/fixtures/input/counts.csv
+skills/deg_heatmap/validation/fixtures/input/group.csv
+skills/deg_heatmap/validation/validation_report.yaml
+skills/differential_expression/validation/expected/expected_results.yaml
+skills/differential_expression/validation/fixtures/input/counts.csv
+skills/differential_expression/validation/fixtures/input/group.csv
+skills/differential_expression/validation/validation_report.yaml
+skills/enrichment_analysis/validation/expected/expected_results.yaml
+skills/enrichment_analysis/validation/fixtures/input/DE_result.csv
+skills/enrichment_analysis/validation/fixtures/input/gene_sets.gmt
+skills/enrichment_analysis/validation/validation_report.yaml
+skills/explore_data/validation/expected/expected_results.yaml
+skills/explore_data/validation/fixtures/input/counts.csv
+skills/explore_data/validation/fixtures/input/group.csv
+skills/explore_data/validation/validation_report.yaml
+skills/gsea_prerank/validation/expected/expected_results.yaml
+skills/gsea_prerank/validation/fixtures/input/DE_result.csv
+skills/gsea_prerank/validation/fixtures/input/gene_sets.gmt
+skills/gsea_prerank/validation/validation_report.yaml
+skills/normalize_expression/validation/expected/expected_results.yaml
+skills/normalize_expression/validation/fixtures/input/counts.csv
+skills/normalize_expression/validation/fixtures/input/group.csv
+skills/normalize_expression/validation/validation_report.yaml
+tests/test_wp1_validation.py
+```
+
+未包含：`data/`、`envs/`、`.venv/`、`.pytest_cache/`、`qa/` 等本地状态（均被 `.gitignore` 忽略或不应提交）。提交信息按系统要求以 `Co-Authored-By: Claude Code <noreply@anthropic.com>` 结尾。

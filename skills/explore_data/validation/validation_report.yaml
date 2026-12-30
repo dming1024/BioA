@@ -1,0 +1,231 @@
+schema_version: bioa.skill_validation/v1
+skill_name: explore_data
+skill_version: 0.1.0
+validation_level: L1
+validation_status: validated
+validated_at: '2026-12-30T09:42:29Z'
+contract_hash: sha256:b61cfc1b53b3da40acefc5f7e910248854a7a7a98e0075f70e422ed5a0dbec73
+entrypoint_hash: sha256:a34dc3db51eea02c7c5d7878e494bd57fba62e28880a3a851e7f244e4cbcc40c
+package_hash: sha256:4d97be588fd4afde821e84c584bc990e5513163a7664dcddd4be9d86ca3080ff
+test_suite:
+- id: contract
+  status: pass
+  level: L0
+  description: Skill contract parses and exposes entrypoint/inputs/outputs
+  checks:
+  - name: contract_valid
+    passed: true
+    detail: ok
+  - name: entrypoint_exists
+    passed: true
+    detail: lib/analysis.R (exists=True)
+  - name: declared_outputs
+    passed: true
+    detail: n=3
+  - name: declared_inputs
+    passed: true
+    detail: keys=['counts', 'group']
+  details: {}
+- id: l1_functional_execution
+  status: pass
+  level: L1
+  description: Required inputs accepted; Skill executes successfully; declared outputs exist with basic integrity; required
+    output schema and fixture-derived functional invariants hold
+  checks:
+  - name: execution_success
+    passed: true
+    detail: status=SUCCESS exit_code=0
+  - name: artifact_present:sample_qc
+    passed: true
+    detail: declared path=outputs/sample_qc.csv
+  - name: artifact_nonempty:sample_qc
+    passed: true
+    detail: path=outputs/sample_qc.csv size=194
+  - name: table_columns:sample_qc
+    passed: true
+    detail: header=['sample', 'group', 'library_size', 'detected_genes'] missing=[]
+  - name: table_types:sample_qc
+    passed: true
+    detail: rows=6
+  - name: artifact_present:qc_summary
+    passed: true
+    detail: declared path=outputs/qc_summary.json
+  - name: artifact_nonempty:qc_summary
+    passed: true
+    detail: path=outputs/qc_summary.json size=795
+  - name: json_required_keys:qc_summary
+    passed: true
+    detail: missing=[]
+  - name: artifact_present:pca
+    passed: true
+    detail: declared path=outputs/pca.png
+  - name: artifact_nonempty:pca
+    passed: true
+    detail: path=outputs/pca.png size=97515
+  - name: figure_integrity:pca
+    passed: true
+    detail: path=outputs/pca.png size=97515
+  - name: expected_columns:outputs/sample_qc.csv
+    passed: true
+    detail: missing=[]
+  - name: expected_row_count:outputs/sample_qc.csv
+    passed: true
+    detail: observed=6 expected=6
+  - name: expected_figure:outputs/pca.png
+    passed: true
+    detail: size=97515
+  - name: summary_invariant:n_genes
+    passed: true
+    detail: observed=30 expected=30
+  - name: summary_invariant:n_samples
+    passed: true
+    detail: observed=6 expected=6
+  - name: summary_invariant:n_groups
+    passed: true
+    detail: observed=2 expected=2
+  - name: summary_invariant:groups
+    passed: true
+    detail: 'observed={''control'': 3, ''treated'': 3} expected={''control'': 3, ''treated'': 3}'
+  details: {}
+  duration_s: 6.131
+- id: l1_provenance
+  status: pass
+  level: L1
+  description: Execution emits complete, hash-bound provenance
+  checks:
+  - name: provenance_present
+    passed: true
+    detail: keys=['constraint_verdict', 'contract_path', 'contract_sha256', 'dataset_id', 'duration_s', 'entrypoint', 'environment',
+      'finished_at', 'input_hashes', 'inputs', 'lifecycle', 'llm_model']
+  - name: provenance_version
+    passed: true
+    detail: bioa.skill_provenance/v1
+  - name: provenance_skill_identity
+    passed: true
+    detail: skill='explore_data' version='0.1.0'
+  - name: provenance_contract_hash
+    passed: true
+    detail: recorded=b61cfc1b53b3da40acefc5f7e910248854a7a7a98e0075f70e422ed5a0dbec73
+  - name: provenance_params
+    passed: true
+    detail: resolved=['palette', 'style', 'top_variable_genes']
+  - name: provenance_input_hashes
+    passed: true
+    detail: input_hashes=['counts', 'group']
+  - name: provenance_output_hashes
+    passed: true
+    detail: output_hashes=['pca', 'qc_summary', 'sample_qc']
+  - name: provenance_runtime
+    passed: true
+    detail: 'runtime={''python'': ''3.13.2'', ''platform'': ''Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39'',
+      ''r'': ''Rscript (R) version 4.5.0 (2025-04-11)''}'
+  - name: provenance_timestamps
+    passed: true
+    detail: started_at=2026-12-30T09:42:23.306906+00:00 finished_at=2026-12-30T09:42:29.434613+00:00
+  - name: provenance_lifecycle_completed
+    passed: true
+    detail: stages=['DISCOVERED', 'REGISTERED', 'CONTRACT_VALIDATED', 'INPUT_VALIDATED', 'READY', 'RUNNING', 'OUTPUT_VALIDATION',
+      'COMPLETED']
+  details: {}
+- id: l1_error_handling
+  status: pass
+  level: L1
+  description: Missing/blocked inputs and invalid parameters fail cleanly before analysis
+  checks:
+  - name: missing_required_input_rejected
+    passed: true
+    detail: 'status=FAILED errors=missing required input(s): [''counts'']'
+  - name: missing_input_did_not_emit_outputs
+    passed: true
+    detail: outputs=[]
+  - name: invalid_parameter_rejected
+    passed: true
+    detail: 'status=FAILED errors=unknown param(s): [''__bioa_unknown_param__'']'
+  details: {}
+datasets:
+- id: counts
+  description: 'checked-in deterministic validation fixture input: counts.csv'
+  path: validation/fixtures/input/counts.csv
+  sha256: sha256:42226dbeeb3be4176077fb2890f18dc3ef5f3561910804189a8602e3ede53b34
+  provenance: checked-in deterministic synthetic L1 fixture (not an independent real-world dataset; expected invariants derived
+    from fixture design)
+  role: input
+- id: group
+  description: 'checked-in deterministic validation fixture input: group.csv'
+  path: validation/fixtures/input/group.csv
+  sha256: sha256:4768ef0cde5faf9e70e10d1c12f536e1742a5778629d267522147e582221a794
+  provenance: checked-in deterministic synthetic L1 fixture (not an independent real-world dataset; expected invariants derived
+    from fixture design)
+  role: input
+- id: expected_results
+  description: independently derived expected results and tolerances
+  path: validation/expected/expected_results.yaml
+  sha256: sha256:985c3baf6ffcc68d524ec48075d319433c8c65604cd9ee3ed58dbd3ed4ab32c1
+  provenance: expected invariants derived from the synthetic fixture design, not from Skill output
+  role: expected_results
+expected_results:
+  fixture_id: explore_data_l1_v1
+  description: Deterministic 30-gene x 6-sample counts matrix with two groups (3 vs 3) and 3 up / 3 down planted genes; L1
+    functional fixture only.
+  artifacts:
+  - sample_qc
+  - qc_summary
+  - pca
+  summary_file: outputs/qc_summary.json
+  summary_invariants:
+    n_genes: 30
+    n_samples: 6
+    n_groups: 2
+    groups:
+      control: 3
+      treated: 3
+  table_columns:
+    outputs/sample_qc.csv:
+    - sample
+    - group
+    - library_size
+    - detected_genes
+  table_row_counts:
+    outputs/sample_qc.csv: 6
+  figure_files:
+  - outputs/pca.png
+observed_results:
+  status: SUCCESS
+  artifacts:
+  - pca
+  - qc_summary
+  - sample_qc
+  summary_file: outputs/qc_summary.json
+  summary_values:
+    n_genes: 30
+    n_samples: 6
+    n_groups: 2
+    groups:
+      control: 3
+      treated: 3
+  outputs:
+    sample_qc:
+      path: outputs/sample_qc.csv
+      size_bytes: 194
+    qc_summary:
+      path: outputs/qc_summary.json
+      size_bytes: 795
+    pca:
+      path: outputs/pca.png
+      size_bytes: 97515
+  validation_level_label: Functional (L1)
+tolerances:
+  count_invariants: exact
+  figure_integrity: png magic header and size > 1000 bytes
+environment:
+  python_version: 3.13.2
+  platform: Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39
+  r_version: Rscript (R) version 4.5.0 (2025-04-11)
+  profile: bioa-base
+reviewer:
+  type: automated
+  name: BioA validation suite
+  notes: Automated validation; not a human domain-expert review (L4).
+notes: 'L1 functional validation only: verifies execution, outputs, error handling and provenance; it does not prove statistical
+  correctness. PCA capability is validated through the explore_data ''pca'' output (there is no standalone PCA Skill in the
+  repository).'

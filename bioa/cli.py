@@ -460,6 +460,131 @@ def _run_audit_skills(
     return 0 if not errors else 1
 
 
+def _run_validate_skill(
+    settings: Settings,
+    console: Console,
+    skill_name: str,
+    *,
+    execute: bool = False,
+    write_report: bool = False,
+    json_output: bool = False,
+    level: str | None = None,
+) -> int:
+    from bioa.validation.skill_validator import validate_skill
+    from bioa.validation.validation_levels import (
+        ValidationStatus,
+        level_definition,
+        parse_level,
+    )
+
+    if write_report and not execute:
+        msg = "--write-validation-report 需要配合 --validate-skill-execute 使用"
+        if json_output:
+            print(json.dumps({"ok": False, "error": msg}, ensure_ascii=False))
+        else:
+            console.print(Text(f"错误：{msg}", style=R.ERROR))
+        return 2
+    minimum_level = None
+    if level is not None:
+        try:
+            minimum_level = parse_level(level)
+        except ValueError as exc:
+            if json_output:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+            else:
+                console.print(Text(f"错误：{exc}", style=R.ERROR))
+            return 2
+    result = validate_skill(
+        skill_name,
+        settings=settings,
+        execute=execute,
+        write_report=write_report,
+        minimum_level=minimum_level,
+    )
+    if json_output:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        if not result.skill_found:
+            return 2
+        return 0 if result.ok else 1
+
+    colors = {
+        ValidationStatus.VALID: R.SUCCESS,
+        ValidationStatus.STALE: R.WARNING,
+        ValidationStatus.FAILED: R.ERROR,
+        ValidationStatus.NOT_VALIDATED: R.MUTED,
+    }
+    status_text = result.status.value
+    level_text = result.validation_level or "—"
+    if result.validation_level:
+        try:
+            info = level_definition(result.validation_level)
+            level_text = f"{info.level.value} {info.name} ({info.label})"
+        except Exception:
+            pass
+    console.print(
+        Text(
+            f"技能 {result.skill_name}: {status_text} · 验证级别 {level_text}",
+            style=f"bold {colors.get(result.status, R.TEXT)}",
+        )
+    )
+    if result.report_path:
+        console.print(f"报告: {result.report_path}")
+    if result.required_level:
+        console.print(f"要求级别: {result.required_level}")
+    if result.validated_at:
+        console.print(f"验证时间: {result.validated_at}")
+    if result.report_status:
+        console.print(f"报告状态: {result.report_status}")
+    if result.status == ValidationStatus.NOT_VALIDATED:
+        console.print(Text("该技能尚未有验证报告（未验证）。", style=R.MUTED))
+    if result.status == ValidationStatus.STALE:
+        console.print(
+            Text(
+                "验证报告已过期：技能契约/入口/代码哈希与报告不一致，不能视为已验证。",
+                style=R.WARNING,
+            )
+        )
+    for issue in result.issues:
+        console.print(Text(f"  - {issue}", style=R.ERROR if result.status == ValidationStatus.FAILED else R.WARNING))
+    hash_checks = result.hash_checks or {}
+    actual = hash_checks.get("actual") or {}
+    if actual:
+        console.print(
+            "当前哈希: "
+            + ", ".join(f"{key}={value}" for key, value in actual.items())
+        )
+    execution = result.execution
+    if execution is not None:
+        if execution.get("performed"):
+            verdict = "通过" if execution.get("passed") else "失败"
+            console.print(
+                Text(
+                    f"验证套件执行: {verdict}",
+                    style=R.SUCCESS if execution.get("passed") else R.ERROR,
+                )
+            )
+            for test in execution.get("tests") or []:
+                icon = "✔" if test.get("status") == "pass" else "✖"
+                level = test.get("level") or "—"
+                console.print(
+                    f"  {icon} [{level}] {test.get('id')} ({test.get('status')})"
+                )
+                if test.get("status") != "pass":
+                    for check_item in test.get("checks") or []:
+                        if not check_item.get("passed"):
+                            console.print(
+                                Text(
+                                    f"      - {check_item.get('name')}: {check_item.get('detail')}",
+                                    style=R.ERROR,
+                                )
+                            )
+        else:
+            console.print(Text(f"验证套件未执行: {execution.get('error')}", style=R.WARNING))
+    if not result.skill_found:
+        return 2
+    return 0 if result.ok else 1
+
+
 def _run_doctor(settings: Settings, console: Console) -> int:
     problems: list[str] = []
     warnings: list[str] = []
@@ -1024,6 +1149,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="审计技能契约的输入能力声明（备选输入 / 对话内粘贴输入 / profile）并输出能力矩阵",
     )
     parser.add_argument(
+        "--validate-skill",
+        metavar="SKILL",
+        help="校验技能验证报告（schema/哈希/是否为 stale）并报告 VALID/STALE/FAILED/NOT_VALIDATED",
+    )
+    parser.add_argument(
+        "--validate-skill-execute",
+        action="store_true",
+        help="配合 --validate-skill：执行该技能适用的验证套件（L1 功能 / L2 已知答案统计验证）",
+    )
+    parser.add_argument(
+        "--write-validation-report",
+        action="store_true",
+        help="配合 --validate-skill --validate-skill-execute：执行成功后将新验证报告写入技能包",
+    )
+    parser.add_argument(
+        "--validate-skill-level",
+        "--level",
+        dest="validate_skill_level",
+        metavar="LEVEL",
+        help="配合 --validate-skill：要求验证状态为 VALID 且级别至少达到该级别（L0–L4）",
+    )
+    parser.add_argument(
         "--init",
         action="store_true",
         help="首次初始化：检测环境、生成 R 镜像配置与 Conda 建议脚本",
@@ -1117,6 +1264,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             or args.list_projects
             or args.doctor
             or args.audit_skills
+            or args.validate_skill is not None
             or args.classic
             or args.tui
             or args.no_llm
@@ -1174,6 +1322,26 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.audit_skills:
         return _run_audit_skills(settings, console, json_output=bool(args.json))
+
+    if args.validate_skill is not None:
+        return _run_validate_skill(
+            settings,
+            console,
+            args.validate_skill,
+            execute=bool(args.validate_skill_execute),
+            write_report=bool(args.write_validation_report),
+            json_output=bool(args.json),
+            level=args.validate_skill_level,
+        )
+    if (
+        args.validate_skill_execute
+        or args.write_validation_report
+        or args.validate_skill_level is not None
+    ):
+        parser.error(
+            "--validate-skill-execute / --write-validation-report / "
+            "--validate-skill-level 需要配合 --validate-skill 使用"
+        )
 
     if args.install_r:
         return _run_install_r(settings, console, dry_run=args.dry_run)

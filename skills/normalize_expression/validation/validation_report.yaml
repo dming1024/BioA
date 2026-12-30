@@ -1,0 +1,239 @@
+schema_version: bioa.skill_validation/v1
+skill_name: normalize_expression
+skill_version: 0.1.0
+validation_level: L1
+validation_status: validated
+validated_at: '2026-12-30T09:42:37Z'
+contract_hash: sha256:97755f4ba8b07ea12d24e66a2c98f1fb6b423e941b2ad943e6af2a87a672463b
+entrypoint_hash: sha256:d7afccee28adc49417c465b938749e511804cf14740765289bc22e53e4f2c1dc
+package_hash: sha256:c66293e04601e0481527e0c753bfaf4d3eb824bcab36c5096cb049f53aadc17b
+test_suite:
+- id: contract
+  status: pass
+  level: L0
+  description: Skill contract parses and exposes entrypoint/inputs/outputs
+  checks:
+  - name: contract_valid
+    passed: true
+    detail: ok
+  - name: entrypoint_exists
+    passed: true
+    detail: lib/analysis.R (exists=True)
+  - name: declared_outputs
+    passed: true
+    detail: n=3
+  - name: declared_inputs
+    passed: true
+    detail: keys=['counts', 'gene_lengths', 'group']
+  details: {}
+- id: l1_functional_execution
+  status: pass
+  level: L1
+  description: Required inputs accepted; Skill executes successfully; declared outputs exist with basic integrity; required
+    output schema and fixture-derived functional invariants hold
+  checks:
+  - name: execution_success
+    passed: true
+    detail: status=SUCCESS exit_code=0
+  - name: artifact_present:normalized_matrix
+    passed: true
+    detail: declared path=outputs/normalized_expression.csv
+  - name: artifact_nonempty:normalized_matrix
+    passed: true
+    detail: path=outputs/normalized_expression.csv size=1688
+  - name: table_columns:normalized_matrix
+    passed: true
+    detail: header=['gene', 'S1', 'S2', 'S3', 'S4', 'S5', 'S6'] missing=[]
+  - name: table_types:normalized_matrix
+    passed: true
+    detail: rows=30
+  - name: artifact_present:normalize_summary
+    passed: true
+    detail: declared path=outputs/normalize_summary.json
+  - name: artifact_nonempty:normalize_summary
+    passed: true
+    detail: path=outputs/normalize_summary.json size=848
+  - name: json_required_keys:normalize_summary
+    passed: true
+    detail: missing=[]
+  - name: artifact_present:normalized_pca
+    passed: true
+    detail: declared path=outputs/normalized_pca.png
+  - name: artifact_nonempty:normalized_pca
+    passed: true
+    detail: path=outputs/normalized_pca.png size=100724
+  - name: figure_integrity:normalized_pca
+    passed: true
+    detail: path=outputs/normalized_pca.png size=100724
+  - name: expected_columns:outputs/normalized_expression.csv
+    passed: true
+    detail: missing=[]
+  - name: expected_row_count:outputs/normalized_expression.csv
+    passed: true
+    detail: observed=30 expected=30
+  - name: expected_figure:outputs/normalized_pca.png
+    passed: true
+    detail: size=100724
+  - name: summary_invariant:method
+    passed: true
+    detail: observed='tmm_log2cpm' expected='tmm_log2cpm'
+  - name: summary_invariant:n_input_genes
+    passed: true
+    detail: observed=30 expected=30
+  - name: summary_invariant:n_genes_kept
+    passed: true
+    detail: observed=30 expected=30
+  - name: summary_invariant:n_samples
+    passed: true
+    detail: observed=6 expected=6
+  - name: summary_invariant:min_count
+    passed: true
+    detail: observed=10 expected=10
+  - name: summary_invariant:min_samples
+    passed: true
+    detail: observed=1 expected=1
+  details: {}
+  duration_s: 7.237
+- id: l1_provenance
+  status: pass
+  level: L1
+  description: Execution emits complete, hash-bound provenance
+  checks:
+  - name: provenance_present
+    passed: true
+    detail: keys=['constraint_verdict', 'contract_path', 'contract_sha256', 'dataset_id', 'duration_s', 'entrypoint', 'environment',
+      'finished_at', 'input_hashes', 'inputs', 'lifecycle', 'llm_model']
+  - name: provenance_version
+    passed: true
+    detail: bioa.skill_provenance/v1
+  - name: provenance_skill_identity
+    passed: true
+    detail: skill='normalize_expression' version='0.1.0'
+  - name: provenance_contract_hash
+    passed: true
+    detail: recorded=97755f4ba8b07ea12d24e66a2c98f1fb6b423e941b2ad943e6af2a87a672463b
+  - name: provenance_params
+    passed: true
+    detail: resolved=['method', 'min_count', 'min_samples', 'palette', 'style', 'top_variable_genes']
+  - name: provenance_input_hashes
+    passed: true
+    detail: input_hashes=['counts', 'group']
+  - name: provenance_output_hashes
+    passed: true
+    detail: output_hashes=['normalize_summary', 'normalized_matrix', 'normalized_pca']
+  - name: provenance_runtime
+    passed: true
+    detail: 'runtime={''python'': ''3.13.2'', ''platform'': ''Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39'',
+      ''r'': ''Rscript (R) version 4.5.0 (2025-04-11)''}'
+  - name: provenance_timestamps
+    passed: true
+    detail: started_at=2026-12-30T09:42:30.084367+00:00 finished_at=2026-12-30T09:42:37.317863+00:00
+  - name: provenance_lifecycle_completed
+    passed: true
+    detail: stages=['DISCOVERED', 'REGISTERED', 'CONTRACT_VALIDATED', 'INPUT_VALIDATED', 'READY', 'RUNNING', 'OUTPUT_VALIDATION',
+      'COMPLETED']
+  details: {}
+- id: l1_error_handling
+  status: pass
+  level: L1
+  description: Missing/blocked inputs and invalid parameters fail cleanly before analysis
+  checks:
+  - name: missing_required_input_rejected
+    passed: true
+    detail: 'status=FAILED errors=missing required input(s): [''counts'']'
+  - name: missing_input_did_not_emit_outputs
+    passed: true
+    detail: outputs=[]
+  - name: invalid_parameter_rejected
+    passed: true
+    detail: 'status=FAILED errors=unknown param(s): [''__bioa_unknown_param__'']'
+  details: {}
+datasets:
+- id: counts
+  description: 'checked-in deterministic validation fixture input: counts.csv'
+  path: validation/fixtures/input/counts.csv
+  sha256: sha256:42226dbeeb3be4176077fb2890f18dc3ef5f3561910804189a8602e3ede53b34
+  provenance: checked-in deterministic synthetic L1 fixture (not an independent real-world dataset; expected invariants derived
+    from fixture design)
+  role: input
+- id: group
+  description: 'checked-in deterministic validation fixture input: group.csv'
+  path: validation/fixtures/input/group.csv
+  sha256: sha256:4768ef0cde5faf9e70e10d1c12f536e1742a5778629d267522147e582221a794
+  provenance: checked-in deterministic synthetic L1 fixture (not an independent real-world dataset; expected invariants derived
+    from fixture design)
+  role: input
+- id: expected_results
+  description: independently derived expected results and tolerances
+  path: validation/expected/expected_results.yaml
+  sha256: sha256:eb8683e705c736b82c2965ae8458c93798ab141192d80930b36f235b498a38c2
+  provenance: expected invariants derived from the synthetic fixture design, not from Skill output
+  role: expected_results
+expected_results:
+  fixture_id: normalize_expression_l1_v1
+  description: Deterministic 30-gene x 6-sample counts matrix with two groups (3 vs 3); L1 functional fixture only.
+  artifacts:
+  - normalized_matrix
+  - normalize_summary
+  - normalized_pca
+  summary_file: outputs/normalize_summary.json
+  summary_invariants:
+    method: tmm_log2cpm
+    n_input_genes: 30
+    n_genes_kept: 30
+    n_samples: 6
+    min_count: 10
+    min_samples: 1
+  table_columns_include:
+    outputs/normalized_expression.csv:
+    - gene
+    - S1
+    - S2
+    - S3
+    - S4
+    - S5
+    - S6
+  table_row_counts:
+    outputs/normalized_expression.csv: 30
+  figure_files:
+  - outputs/normalized_pca.png
+observed_results:
+  status: SUCCESS
+  artifacts:
+  - normalize_summary
+  - normalized_matrix
+  - normalized_pca
+  summary_file: outputs/normalize_summary.json
+  summary_values:
+    method: tmm_log2cpm
+    n_input_genes: 30
+    n_genes_kept: 30
+    n_samples: 6
+    min_count: 10
+    min_samples: 1
+  outputs:
+    normalized_matrix:
+      path: outputs/normalized_expression.csv
+      size_bytes: 1688
+    normalize_summary:
+      path: outputs/normalize_summary.json
+      size_bytes: 848
+    normalized_pca:
+      path: outputs/normalized_pca.png
+      size_bytes: 100724
+  validation_level_label: Functional (L1)
+tolerances:
+  count_invariants: exact
+  figure_integrity: png magic header and size > 1000 bytes
+environment:
+  python_version: 3.13.2
+  platform: Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39
+  r_version: Rscript (R) version 4.5.0 (2025-04-11)
+  profile: bioa-transcriptomics
+reviewer:
+  type: automated
+  name: BioA validation suite
+  notes: Automated validation; not a human domain-expert review (L4).
+notes: 'L1 functional validation only: verifies execution, outputs, error handling and provenance; it does not prove statistical
+  correctness. PCA capability is validated through the normalize_expression ''normalized_pca'' output (no standalone PCA Skill
+  exists).'

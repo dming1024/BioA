@@ -1,0 +1,32 @@
+schema_version: bioa.validation_expected/v1
+fixture_id: enrichment_analysis_l1_v1
+description: Deterministic 30-gene DE result (3 up, 2 down) and 3-pathway GMT; L1 functional fixture only.
+expected_results:
+  artifacts:
+  - enrichment_result
+  - enrichment_summary
+  - enrichment_plot
+  summary_file: outputs/enrichment_summary.json
+  summary_invariants:
+    direction: up
+    n_selected_genes: 3
+    n_background_genes: 30
+    n_pathways_tested: 3
+    gene_set_source: gene_sets.gmt
+  table_columns:
+    outputs/enrichment_result.csv:
+    - pathway
+    - n_genes
+    - n_background
+    - n_overlap
+    - expected
+    - fold_enrichment
+    - pvalue
+    - padj
+  table_row_counts:
+    outputs/enrichment_result.csv: 3
+  figure_files:
+  - outputs/enrichment.png
+tolerances:
+  count_invariants: exact
+  figure_integrity: png magic header and size > 1000 bytes

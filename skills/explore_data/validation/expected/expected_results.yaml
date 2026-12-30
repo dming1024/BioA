@@ -1,0 +1,30 @@
+schema_version: bioa.validation_expected/v1
+fixture_id: explore_data_l1_v1
+description: Deterministic 30-gene x 6-sample counts matrix with two groups (3 vs 3) and 3 up / 3 down planted genes; L1 functional
+  fixture only.
+expected_results:
+  artifacts:
+  - sample_qc
+  - qc_summary
+  - pca
+  summary_file: outputs/qc_summary.json
+  summary_invariants:
+    n_genes: 30
+    n_samples: 6
+    n_groups: 2
+    groups:
+      control: 3
+      treated: 3
+  table_columns:
+    outputs/sample_qc.csv:
+    - sample
+    - group
+    - library_size
+    - detected_genes
+  table_row_counts:
+    outputs/sample_qc.csv: 6
+  figure_files:
+  - outputs/pca.png
+tolerances:
+  count_invariants: exact
+  figure_integrity: png magic header and size > 1000 bytes

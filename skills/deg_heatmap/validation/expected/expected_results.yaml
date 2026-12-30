@@ -1,0 +1,33 @@
+schema_version: bioa.validation_expected/v1
+fixture_id: deg_heatmap_l1_v1
+description: Deterministic counts/group/DE_result fixture with 6 significant genes (3 up, 3 down) and 24 non-significant genes;
+  L1 functional fixture only.
+expected_results:
+  artifacts:
+  - deg_genes
+  - deg_heatmap_summary
+  - deg_heatmap
+  summary_file: outputs/deg_heatmap_summary.json
+  summary_invariants:
+    n_genes_input: 30
+    n_significant: 6
+    n_up: 3
+    n_down: 3
+    n_plotted: 6
+    scale: zscore
+    lfc_cutoff: 1.0
+    padj_cutoff: 0.05
+  table_columns:
+    outputs/deg_genes.csv:
+    - gene
+    - logFC
+    - pvalue
+    - padj
+    - direction
+  table_row_counts:
+    outputs/deg_genes.csv: 6
+  figure_files:
+  - outputs/deg_heatmap.png
+tolerances:
+  count_invariants: exact
+  figure_integrity: png magic header and size > 1000 bytes

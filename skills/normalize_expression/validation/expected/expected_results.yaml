@@ -1,0 +1,32 @@
+schema_version: bioa.validation_expected/v1
+fixture_id: normalize_expression_l1_v1
+description: Deterministic 30-gene x 6-sample counts matrix with two groups (3 vs 3); L1 functional fixture only.
+expected_results:
+  artifacts:
+  - normalized_matrix
+  - normalize_summary
+  - normalized_pca
+  summary_file: outputs/normalize_summary.json
+  summary_invariants:
+    method: tmm_log2cpm
+    n_input_genes: 30
+    n_genes_kept: 30
+    n_samples: 6
+    min_count: 10
+    min_samples: 1
+  table_columns_include:
+    outputs/normalized_expression.csv:
+    - gene
+    - S1
+    - S2
+    - S3
+    - S4
+    - S5
+    - S6
+  table_row_counts:
+    outputs/normalized_expression.csv: 30
+  figure_files:
+  - outputs/normalized_pca.png
+tolerances:
+  count_invariants: exact
+  figure_integrity: png magic header and size > 1000 bytes
