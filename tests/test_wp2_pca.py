@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from bioa.visualization.data import (
     ChartAdapter,
     PcaAdapter,
     VisualizationData,
+    VolcanoAdapter,
 )
 from bioa.visualization.errors import (
     VisualizationDataIntegrityError,
@@ -125,6 +127,45 @@ def _write_csv(path: Path, header, rows) -> None:
         writer.writerow(list(header))
         for row in rows:
             writer.writerow(["" if value is None else value for value in row])
+
+
+def _xlsx_column_letter(index: int) -> str:
+    letters = ""
+    number = index + 1
+    while number:
+        number, remainder = divmod(number - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
+
+
+def _write_xlsx(path: Path, header, rows) -> None:
+    all_rows = [list(header)] + [list(row) for row in rows]
+    row_xml: list[str] = []
+    for row_index, row in enumerate(all_rows, start=1):
+        cells: list[str] = []
+        for col_index, value in enumerate(row):
+            ref = f"{_xlsx_column_letter(col_index)}{row_index}"
+            text = str("" if value is None else value)
+            escaped = (
+                text.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            if row_index == 1 or col_index == 0:
+                cells.append(
+                    f'<c r="{ref}" t="inlineStr"><is><t>{escaped}</t></is></c>'
+                )
+            else:
+                cells.append(f'<c r="{ref}"><v>{escaped}</v></c>')
+        row_xml.append(f'<row r="{row_index}">' + "".join(cells) + "</row>")
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        "<sheetData>" + "".join(row_xml) + "</sheetData></worksheet>"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("xl/worksheets/sheet1.xml", sheet)
 
 
 def _set_context(db, *, project_id="p1", skill_name, path: str) -> None:
@@ -1000,6 +1041,106 @@ def test_pca_group_gate_invalid_and_absent_states(db, tmp_path):
     assert group["status"] == "invalid"
     assert group["assignments"] == {}
     assert "cover" in group["reason"].lower() or "S4" in group["reason"]
+
+
+def test_pca_dataset_spec_path_outside_allowed_roots_is_unconfirmed(db, tmp_path):
+    outside_dir = tmp_path / "outside-spec"
+    env = _make_env(
+        db,
+        tmp_path,
+        name="ws-spec-outside",
+        dataset_spec_path=outside_dir / "dataset_spec.json",
+    )
+    group = _load_pca(db, env).metadata["pca"]["group"]
+    assert group["status"] == "unconfirmed"
+    assert group["assignments"] == {}
+    assert "outside" in group["reason"].lower() or "allowed" in group["reason"].lower()
+
+    # Explicitly allowing the DatasetSpec root permits confirmation.
+    allowed_group = _load_pca(
+        db, env, allowed_roots=[outside_dir]
+    ).metadata["pca"]["group"]
+    assert allowed_group["status"] == "confirmed"
+    assert allowed_group["assignments"]["S1"] == "Cancer"
+
+    # Relative DatasetSpec paths resolve against allowed project roots.
+    relative_env = _make_env(db, tmp_path, name="ws-spec-relative")
+    _set_context(
+        db,
+        project_id="p1",
+        skill_name=relative_env.result.skill_name,
+        path="source/dataset_spec.json",
+    )
+    relative_group = _load_pca(db, relative_env).metadata["pca"]["group"]
+    assert relative_group["status"] == "confirmed"
+    assert relative_group["assignments"]["S3"] == "Benign"
+
+
+def test_local_table_reader_preserves_volcano_xlsx_support(tmp_path):
+    volcano_xlsx = tmp_path / "DE_result.xlsx"
+    _write_xlsx(
+        volcano_xlsx,
+        ("gene", "logFC", "pvalue", "padj"),
+        (("TP53", "2.5", "0.001", "0.01"), ("EGFR", "-2.0", "0.01", "0.02")),
+    )
+    source = _direct_source(volcano_xlsx)
+    spec = VisualizationSpec(
+        analysis_result_id=source.result.result_id,
+        chart_type="volcano",
+        data_ref=VisualizationDataRef(
+            artifact_id=source.artifact.artifact_id,
+            content_hash=source.sha256,
+        ),
+    )
+    volcano = VolcanoAdapter()
+    assert volcano.validate(source, spec) == []
+    data = volcano.load(source, spec)
+    assert data.to_table() == (
+        ["gene", "logFC", "pvalue", "padj"],
+        [["TP53", "2.5", "0.001", "0.01"], ["EGFR", "-2.0", "0.01", "0.02"]],
+    )
+
+    pca_xlsx = tmp_path / "pca_matrix.xlsx"
+    _write_xlsx(
+        pca_xlsx,
+        ("gene", "S1", "S2"),
+        (("G1", "10", "20"), ("G2", "11", "21")),
+    )
+    pca_source = _direct_source(pca_xlsx)
+    pca_spec = VisualizationSpec(
+        analysis_result_id=pca_source.result.result_id,
+        chart_type="pca",
+        data_ref=VisualizationDataRef(
+            artifact_id=pca_source.artifact.artifact_id,
+            content_hash=pca_source.sha256,
+        ),
+    )
+    pca_adapter = PcaAdapter()
+    assert pca_adapter.validate(pca_source, pca_spec) == []
+    pca_data = pca_adapter.load(pca_source, pca_spec)
+    assert pca_data.to_table() == (
+        ["gene", "S1", "S2"],
+        [["G1", "10", "20"], ["G2", "11", "21"]],
+    )
+    assert pca_data.metadata["n_features"] == 2
+
+    # A corrupt .xlsx yields a clear read issue, not column confusion.
+    bad_xlsx = tmp_path / "bad.xlsx"
+    bad_xlsx.write_bytes(b"not a zip archive")
+    bad_source = _direct_source(bad_xlsx)
+    bad_spec = VisualizationSpec(
+        analysis_result_id=bad_source.result.result_id,
+        chart_type="volcano",
+        data_ref=VisualizationDataRef(
+            artifact_id=bad_source.artifact.artifact_id,
+            content_hash=bad_source.sha256,
+        ),
+    )
+    issues = VolcanoAdapter().validate(bad_source, bad_spec)
+    assert issues and any(
+        "xlsx" in issue.lower() or "unable to read" in issue.lower()
+        for issue in issues
+    )
 
 
 # ---------------------------------------------------------------------------

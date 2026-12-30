@@ -12,6 +12,8 @@ import csv
 import gzip
 import io
 import math
+import zipfile
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -153,12 +155,153 @@ def _detect_delimiter(first_line: str, suffix: str) -> str:
     return best
 
 
+def _xlsx_col_index(ref: str) -> int:
+    letters: list[str] = []
+    for char in ref:
+        if char.isalpha():
+            letters.append(char.upper())
+        else:
+            break
+    if not letters:
+        return 0
+    value = 0
+    for char in letters:
+        value = value * 26 + (ord(char) - ord("A") + 1)
+    return value - 1
+
+
+def _xlsx_local_name(tag: Any) -> str:
+    return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+
+def _xlsx_shared_strings(zf: zipfile.ZipFile) -> list[str]:
+    try:
+        raw = zf.read("xl/sharedStrings.xml")
+    except KeyError:
+        return []
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError:
+        return []
+    strings: list[str] = []
+    for element in root.iter():
+        if _xlsx_local_name(element.tag) != "si":
+            continue
+        strings.append(
+            "".join(
+                text.text or ""
+                for text in element.iter()
+                if _xlsx_local_name(text.tag) == "t"
+            )
+        )
+    return strings
+
+
+def _xlsx_sheet_path(zf: zipfile.ZipFile) -> str:
+    names = set(zf.namelist())
+    try:
+        rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        for rel in rels.iter():
+            target = rel.attrib.get("Target", "")
+            if "worksheets/sheet" not in target:
+                continue
+            target = target.lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            if target in names:
+                return target
+    except (KeyError, ET.ParseError):
+        pass
+    candidates = sorted(
+        name
+        for name in names
+        if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+    )
+    if not candidates:
+        raise ValueError("xlsx contains no worksheet")
+    return candidates[0]
+
+
+def _read_xlsx_table(path: Path) -> tuple[list[str], list[list[str]]]:
+    if not zipfile.is_zipfile(path):
+        raise ValueError(f"not a valid xlsx file: {path}")
+    try:
+        with zipfile.ZipFile(path) as zf:
+            shared = _xlsx_shared_strings(zf)
+            sheet_path = _xlsx_sheet_path(zf)
+            sheet_xml = zf.read(sheet_path)
+    except (KeyError, zipfile.BadZipFile, OSError) as exc:
+        raise ValueError(f"cannot read xlsx {path}: {exc}") from exc
+    try:
+        root = ET.fromstring(sheet_xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"cannot parse xlsx worksheet {path}: {exc}") from exc
+    raw_rows: list[list[str]] = []
+    for row_el in root.iter():
+        if _xlsx_local_name(row_el.tag) != "row":
+            continue
+        cells: dict[int, str] = {}
+        for cell in row_el:
+            if _xlsx_local_name(cell.tag) != "c":
+                continue
+            ref = cell.attrib.get("r", "")
+            index = (
+                _xlsx_col_index(ref)
+                if ref
+                else (max(cells) + 1 if cells else 0)
+            )
+            cell_type = cell.attrib.get("t", "")
+            value = ""
+            if cell_type == "inlineStr":
+                value = "".join(
+                    text.text or ""
+                    for text in cell.iter()
+                    if _xlsx_local_name(text.tag) == "t"
+                )
+            else:
+                for child in cell:
+                    if _xlsx_local_name(child.tag) == "v":
+                        value = child.text or ""
+                        break
+                if cell_type == "s":
+                    try:
+                        value = shared[int(value)]
+                    except (ValueError, IndexError):
+                        value = ""
+            cells[index] = value
+        if not cells:
+            continue
+        width = max(cells) + 1
+        raw_rows.append([cells.get(i, "").strip() for i in range(width)])
+    if not raw_rows:
+        return [], []
+    header = raw_rows[0]
+    width = len(header)
+    rows: list[list[str]] = []
+    for row in raw_rows[1:]:
+        if not any(cell.strip() for cell in row):
+            continue
+        if len(row) < width:
+            row = row + [""] * (width - len(row))
+        elif len(row) > width:
+            row = row[:width]
+        rows.append(row)
+    return header, rows
+
+
 def _read_local_table(path: Path) -> tuple[list[str], list[list[str]]]:
-    """Read a delimited text table locally with the standard library only."""
+    """Read a CSV/TSV/TXT(.gz)/XLSX table locally with the stdlib only."""
     p = Path(path)
     if not p.is_file():
         raise ValueError(f"file not found: {p}")
     suffix = p.suffix.lower()
+    if suffix in {".xlsx", ".xlsm"}:
+        return _read_xlsx_table(p)
+    if suffix == ".xls":
+        raise ValueError(
+            f"legacy .xls format is not supported ({p.name}); "
+            "please save as .xlsx or .csv"
+        )
     if suffix == ".gz":
         with gzip.open(p, "rb") as handle:
             raw = handle.read()

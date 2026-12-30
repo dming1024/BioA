@@ -404,8 +404,41 @@ def _base_group_metadata(*, dataset_id: str | None) -> dict[str, Any]:
     }
 
 
+def _resolve_allowed_path(
+    raw_path: str, roots: Sequence[Path]
+) -> tuple[Path | None, str | None]:
+    """Resolve a path and require it to stay within the allowed project roots."""
+    path = Path(raw_path)
+    if path.is_absolute():
+        try:
+            resolved = path.resolve()
+        except OSError as exc:
+            return None, f"unable to resolve path {raw_path}: {exc}"
+        if not any(resolved.is_relative_to(root) for root in roots):
+            return None, f"path {raw_path} is outside allowed project roots"
+        return resolved, None
+    inside: list[Path] = []
+    for root in roots:
+        try:
+            resolved = (root / path).resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root):
+            continue
+        if resolved.is_file():
+            return resolved, None
+        inside.append(resolved)
+    if inside:
+        return inside[0], None
+    return None, f"path {raw_path} is outside allowed project roots"
+
+
 def _load_dataset_spec_for_skill(
-    db: Session, *, project_id: str, skill_name: str
+    db: Session,
+    *,
+    project_id: str,
+    skill_name: str,
+    roots: Sequence[Path],
 ) -> tuple[dict[str, Any] | None, str | None]:
     field_key = f"dataset_spec:{skill_name}"
     row = db.execute(
@@ -422,10 +455,9 @@ def _load_dataset_spec_for_skill(
     raw_path = value.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None, f"DatasetSpec context {field_key} has no path"
-    try:
-        resolved = Path(raw_path).resolve()
-    except OSError as exc:
-        return None, f"unable to resolve DatasetSpec path {raw_path}: {exc}"
+    resolved, path_error = _resolve_allowed_path(raw_path, roots)
+    if resolved is None:
+        return None, f"DatasetSpec {path_error}"
     if not resolved.is_file():
         return None, f"DatasetSpec file not found: {raw_path}"
     try:
@@ -489,14 +521,11 @@ def _source_file_matches(
     group_sha: str,
     roots: Sequence[Path],
 ) -> bool:
-    try:
-        source_resolved = Path(raw_source_file).resolve()
-    except OSError:
+    source_resolved, _reason = _resolve_allowed_path(raw_source_file, roots)
+    if source_resolved is None:
         return False
     if source_resolved == group_resolved:
         return True
-    if not any(source_resolved.is_relative_to(root) for root in roots):
-        return False
     if not source_resolved.is_file():
         return False
     try:
@@ -598,7 +627,10 @@ def _resolve_group_provenance(
             }
 
     spec_payload, spec_error = _load_dataset_spec_for_skill(
-        db, project_id=project_id, skill_name=result.skill_name
+        db,
+        project_id=project_id,
+        skill_name=result.skill_name,
+        roots=roots,
     )
     if spec_payload is None:
         return {
