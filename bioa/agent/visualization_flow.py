@@ -15,6 +15,7 @@ analysis/proposal flow should handle it unchanged.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 from collections.abc import Mapping
@@ -34,7 +35,14 @@ from bioa.agent.memory import (
 )
 from bioa.agent.progress import emit_progress
 from bioa.data.table_io import TableIOError, read_any_table
-from bioa.db.models import Project, Visualization, VisualizationVersion
+from bioa.db.models import (
+    Artifact,
+    Project,
+    ProvenanceRecord,
+    Task,
+    Visualization,
+    VisualizationVersion,
+)
 from bioa.execution.outputs import resolve_output_root
 from bioa.results.artifact_store import ArtifactStore
 from bioa.visualization import (
@@ -1613,6 +1621,90 @@ def _apply_combined_visualization_patches(
     return version
 
 
+def _legacy_compat_task(
+    db: Session, project: Project, task_id: Any
+) -> Task | None:
+    if not isinstance(task_id, str) or not task_id.strip():
+        return None
+    task = db.get(Task, task_id.strip())
+    if task is None or task.project_id != project.id:
+        return None
+    return task
+
+
+def _legacy_previous_compat_state(
+    db: Session, version: VisualizationVersion
+) -> tuple[str | None, str | None, int]:
+    """Return (previous_artifact_id, previous_checksum, rerender_version)."""
+    previous_id = version.parent_version_id
+    previous_checksum: str | None = None
+    rerender_version = 1
+    if not previous_id:
+        return previous_id, previous_checksum, rerender_version
+    previous_artifact = db.get(Artifact, previous_id)
+    if previous_artifact is not None:
+        previous_checksum = previous_artifact.sha256
+        previous_meta = (
+            previous_artifact.meta_json
+            if isinstance(previous_artifact.meta_json, dict)
+            else {}
+        )
+        try:
+            rerender_version = int(previous_meta.get("rerender_version") or 0) + 1
+        except (TypeError, ValueError):
+            rerender_version = 1
+        return previous_id, previous_checksum, rerender_version
+    # First compat update after the initial WP2 version: fall back to the
+    # immutable parent version's canonical artifact digest (bare hex).
+    previous_version = db.get(VisualizationVersion, previous_id)
+    if previous_version is not None:
+        refs = previous_version.output_artifact_refs_json or []
+        if isinstance(refs, list):
+            for ref in refs:
+                if isinstance(ref, dict) and ref.get("sha256"):
+                    raw = str(ref["sha256"])
+                    previous_checksum = (
+                        raw.split(":", 1)[1]
+                        if raw.lower().startswith("sha256:")
+                        else raw
+                    )
+                    break
+    return previous_id, previous_checksum, rerender_version
+
+
+def _legacy_file_digest(path: Path) -> tuple[str, int] | None:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return hashlib.sha256(data).hexdigest(), len(data)
+
+
+def _write_legacy_metadata_sidecars(
+    output_root: Path | None, payload: dict[str, Any]
+) -> list[str]:
+    warnings: list[str] = []
+    if output_root is None:
+        return warnings
+    root = Path(output_root)
+    if not root.is_dir():
+        return warnings
+    try:
+        meta_text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    except (TypeError, ValueError) as exc:
+        message = f"metadata sidecar serialization failed: {exc}"
+        logger.warning(message)
+        return [message]
+    for meta_name in ("metadata.json", "metadata_differential_expression.json"):
+        try:
+            (root / meta_name).write_text(meta_text, encoding="utf-8")
+        except OSError as exc:
+            message = f"metadata sidecar write failed ({meta_name}): {exc}"
+            logger.warning(message)
+            warnings.append(message)
+    return warnings
+
+
 def _build_legacy_de_compat_result(
     db: Session,
     project: Project,
@@ -1629,7 +1721,11 @@ def _build_legacy_de_compat_result(
     highlight = _spec_highlight_genes(spec)
     result_id = target.analysis_result_id
     run_id = str(run_ctx.get("run_id") or "") or None
-    task_id = run_ctx.get("task_id") if isinstance(run_ctx.get("task_id"), str) else None
+    raw_task_id = (
+        run_ctx.get("task_id") if isinstance(run_ctx.get("task_id"), str) else None
+    )
+    task_row = _legacy_compat_task(db, project, raw_task_id)
+    task_id = task_row.id if task_row is not None else None
 
     prev_summary = get_project_value(db, project.id, "summary:differential_expression")
     new_summary = dict(prev_summary) if isinstance(prev_summary, dict) else {}
@@ -1650,35 +1746,58 @@ def _build_legacy_de_compat_result(
     new_params["highlight_genes"] = ",".join(highlight)
 
     artifacts = _canonical_artifacts(target, version, output_root)
-    previous_version_id = version.parent_version_id
-    lineage = [
-        {
-            "artifact": "volcano",
-            "artifact_id": version.id,
-            "previous_artifact_id": previous_version_id,
-            "parent_result_id": result_id,
-            "source_result_id": result_id,
-            "source_run_id": run_id,
-            "visualization_id": target.id,
-            "version_id": version.id,
-            "version_number": version.version_number,
-            "analysis_rerun": False,
-        }
+    previous_version_id, previous_checksum, rerender_version = (
+        _legacy_previous_compat_state(db, version)
+    )
+    figure_paths = [
+        str(item.get("path"))
+        for item in artifacts
+        if isinstance(item.get("path"), str) and item.get("path")
     ]
+    canonical_path = figure_paths[0] if figure_paths else None
+    digest = _legacy_file_digest(Path(canonical_path)) if canonical_path else None
+    canonical_sha = digest[0] if digest is not None else None
+    canonical_size = digest[1] if digest is not None else None
+    try:
+        from bioa.presentation.rerender import FIGURE_TITLES
+
+        volcano_title = FIGURE_TITLES.get("volcano", "火山图")
+    except Exception:
+        volcano_title = "火山图"
+    renderer_name = (
+        (version.renderer_metadata_json or {}).get("renderer")
+        if isinstance(version.renderer_metadata_json, dict)
+        else None
+    ) or "volcano"
     figures_meta = [
         {
             "artifact": "volcano",
             "file": Path(str(item.get("path") or "")).name,
             "format": item.get("format") or "svg",
             "bytes": item.get("size_bytes"),
-            "renderer": (
-                (version.renderer_metadata_json or {}).get("renderer")
-                if isinstance(version.renderer_metadata_json, dict)
-                else None
-            )
-            or "volcano",
+            "renderer": renderer_name,
+            "title": volcano_title,
         }
         for item in artifacts
+    ]
+    new_summary["figures"] = figures_meta
+    lineage = [
+        {
+            "artifact": "volcano",
+            "artifact_id": version.id,
+            "previous_artifact_id": previous_version_id,
+            "previous_checksum": previous_checksum,
+            "parent_result_id": result_id,
+            "source_result_id": result_id,
+            "source_run_id": run_id,
+            "rerender_version": rerender_version,
+            "analysis_rerun": False,
+            "sha256": canonical_sha,
+            "path": canonical_path,
+            "visualization_id": target.id,
+            "version_id": version.id,
+            "version_number": version.version_number,
+        }
     ]
 
     _record_latest_visualization(db, project, target, version, operation)
@@ -1761,6 +1880,117 @@ def _build_legacy_de_compat_result(
                 source="presentation",
             )
 
+    # --- Legacy compatibility DB dual-write -----------------------------
+    # A valid Task row is required for Artifact/ProvenanceRecord foreign keys;
+    # when the legacy run context has no existing task we skip DB rows without
+    # failing the visualization turn.
+    if task_id is not None and canonical_path and canonical_sha is not None:
+        artifact_id = version.id
+        artifact_meta = {
+            "artifact": "volcano",
+            "artifact_id": artifact_id,
+            "skill": "differential_expression",
+            "run_id": run_id,
+            "rerendered": True,
+            "analysis_rerun": False,
+            "style": style_summary,
+            "source_result_id": result_id,
+            "source_run_id": run_id,
+            "parent_result_id": result_id,
+            "previous_artifact_id": previous_version_id,
+            "previous_checksum": previous_checksum,
+            "rerender_version": rerender_version,
+            "lineage": lineage[0],
+            "visualization_id": target.id,
+            "version_id": version.id,
+            "version_number": version.version_number,
+        }
+        existing_artifact = db.get(Artifact, artifact_id)
+        if existing_artifact is None:
+            db.add(
+                Artifact(
+                    id=artifact_id,
+                    task_id=task_id,
+                    kind="figure",
+                    path=canonical_path,
+                    sha256=canonical_sha,
+                    size_bytes=canonical_size or 0,
+                    meta_json=artifact_meta,
+                )
+            )
+            db.flush()
+        presentation_payload = {
+            "task_id": task_id,
+            "updated_at": _now_iso(),
+            "analysis_rerun": False,
+            "source_result_id": result_id,
+            "source_run_id": run_id,
+            "result_id": result_id,
+            "run_id": run_id,
+            "skill": "differential_expression",
+            "style": style_summary,
+            "figures": figure_paths,
+            "artifact_ids": [artifact_id],
+            "lineage": lineage,
+            "parameters": new_params,
+            "visualization_id": target.id,
+            "version_id": version.id,
+            "version_number": version.version_number,
+        }
+        existing_updates = (
+            db.query(ProvenanceRecord)
+            .filter_by(task_id=task_id, record_type="presentation_update")
+            .all()
+        )
+        already_recorded = any(
+            isinstance(record.payload_json, dict)
+            and (
+                record.payload_json.get("version_id") == version.id
+                or version.id in (record.payload_json.get("artifact_ids") or [])
+            )
+            for record in existing_updates
+        )
+        if not already_recorded:
+            db.add(
+                ProvenanceRecord(
+                    task_id=task_id,
+                    record_type="presentation_update",
+                    payload_json=presentation_payload,
+                )
+            )
+            db.flush()
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="latest_artifact:volcano",
+            value={
+                "artifact_id": artifact_id,
+                "artifact": "volcano",
+                "kind": "figure",
+                "path": canonical_path,
+                "sha256": canonical_sha,
+                "task_id": task_id,
+                "skill": "differential_expression",
+                "visualization_id": target.id,
+                "version_id": version.id,
+                "version_number": version.version_number,
+            },
+            status="file_verified",
+            source="presentation",
+        )
+
+    metadata_payload = {
+        "format": "bioa.visual_metadata/v1",
+        "style": style_summary,
+        "figures": figures_meta,
+        "highlight_genes": list(highlight),
+        "analysis_summary": new_summary,
+        "visualization_id": target.id,
+        "version_id": version.id,
+        "version_number": version.version_number,
+        "analysis_rerun": False,
+    }
+
     execution = {
         "ok": True,
         "task_id": task_id,
@@ -1837,6 +2067,9 @@ def _build_legacy_de_compat_result(
         payload=payload,
     )
     db.commit()
+    sidecar_warnings = _write_legacy_metadata_sidecars(output_root, metadata_payload)
+    if sidecar_warnings:
+        execution["warnings"] = sidecar_warnings
     return _make_result(
         db,
         project,
@@ -1851,7 +2084,6 @@ def _build_legacy_de_compat_result(
         degraded=False,
         note=note or f"legacy-compatible visualization {operation} {target.id} v{version.version_number}",
     )
-
 
 def _maybe_handle_legacy_de_compat(
     db: Session,
