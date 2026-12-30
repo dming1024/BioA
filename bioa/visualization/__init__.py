@@ -64,6 +64,7 @@ from bioa.visualization.validators import (
 from bioa.visualization.data import (
     ADAPTER_VERSION,
     ChartAdapter,
+    EnrichmentDotplotAdapter,
     ResultArtifactSource,
     VisualizationData,
     VolcanoAdapter,
@@ -99,6 +100,7 @@ __all__ = [
     "VISUALIZATION_SPEC_SCHEMA_VERSION",
     "ChartAdapter",
     "ChartRegistration",
+    "EnrichmentDotplotAdapter",
     "ReferenceLines",
     "RendererConfig",
     "ResultArtifactSource",

@@ -33,6 +33,38 @@ _LOGFC_ALIASES = ("logfc", "log2foldchange", "lfc")
 _PADJ_ALIASES = ("padj", "fdr", "qvalue")
 _PVALUE_ALIASES = ("pvalue", "pval")
 
+_ENRICHMENT_PATHWAY_ALIASES = (
+    "pathway",
+    "term",
+    "description",
+    "name",
+    "gene_set",
+    "term_name",
+    "id",
+)
+_ENRICHMENT_GENE_COUNT_ALIASES = (
+    "n_genes",
+    "n_overlap",
+    "gene_count",
+    "count",
+    "overlap_size",
+    "size",
+    "ngenes",
+)
+_ENRICHMENT_FOLD_ALIASES = (
+    "fold_enrichment",
+    "fold",
+    "fold_ratio",
+    "enrichment_factor",
+)
+_ENRICHMENT_PADJ_ALIASES = (
+    "padj",
+    "p_adj",
+    "fdr",
+    "qvalue",
+    "adjusted_pvalue",
+)
+
 
 class ResultArtifactSource(Protocol):
     """Duck-typed source matching ``service.ValidatedResultArtifact``.
@@ -910,9 +942,303 @@ class PcaAdapter(ChartAdapter):
         )
 
 
+@dataclass(frozen=True)
+class _EnrichmentTermRow:
+    cells: tuple[str, ...]
+    pathway: str
+    n_genes: int
+    fold_enrichment: float
+    padj: float
+    index: int
+
+
+@dataclass(frozen=True)
+class _InspectedEnrichment:
+    header: tuple[str, ...]
+    pathway_idx: int | None
+    n_genes_idx: int | None
+    fold_enrichment_idx: int | None
+    padj_idx: int | None
+    valid_rows: tuple[_EnrichmentTermRow, ...]
+    n_invalid_skipped: int
+    issues: tuple[str, ...]
+
+
+def _parse_gene_count(value: str) -> int | None:
+    number = _parse_cell(value)
+    if number is None or number < 0.0:
+        return None
+    rounded = int(round(number))
+    if abs(number - rounded) > 1e-9:
+        return None
+    return rounded
+
+
+class EnrichmentDotplotAdapter(ChartAdapter):
+    """Adapter for enrichment result tables (enrichment dotplot MVP).
+
+    Primary columns are ``pathway``, ``n_genes``, ``fold_enrichment`` and
+    ``padj``.  Documented lenient aliases are accepted (``term`` /
+    ``description`` for pathway, ``n_overlap`` / ``gene_count`` for n_genes,
+    ``fdr`` / ``qvalue`` for padj).  Invalid/non-finite rows are skipped and
+    counted; display filters only hide rows from the in-memory view.
+    """
+
+    chart_type = "enrichment_dotplot"
+    adapter_version = ADAPTER_VERSION
+
+    def validate(
+        self, source: ResultArtifactSource, spec: VisualizationSpec
+    ) -> list[str]:
+        inspected = self._inspect(source)
+        display_filters, filter_issues = self._display_filters(spec)
+        issues = list(inspected.issues) + list(filter_issues)
+        if not issues:
+            visible = self._apply_display_filters(
+                inspected.valid_rows, display_filters
+            )
+            if not visible:
+                issues.append("display filters exclude all enrichment terms")
+        return issues
+
+    def load(
+        self, source: ResultArtifactSource, spec: VisualizationSpec
+    ) -> VisualizationData:
+        inspected = self._inspect(source)
+        display_filters, filter_issues = self._display_filters(spec)
+        issues = list(inspected.issues) + list(filter_issues)
+        visible: list[_EnrichmentTermRow] = []
+        if not issues:
+            visible = self._apply_display_filters(
+                inspected.valid_rows, display_filters
+            )
+            if not visible:
+                issues.append("display filters exclude all enrichment terms")
+        if issues:
+            raise VisualizationDataIntegrityError(
+                "enrichment dotplot source data is invalid: "
+                + "; ".join(issues)
+            )
+        assert inspected.pathway_idx is not None
+        assert inspected.n_genes_idx is not None
+        assert inspected.fold_enrichment_idx is not None
+        assert inspected.padj_idx is not None
+
+        n_total = len(inspected.valid_rows)
+        n_visible = len(visible)
+        metadata: dict[str, Any] = {
+            "adapter_version": self.adapter_version,
+            "source_sha256": getattr(source, "sha256", None),
+            "source_path": str(Path(source.artifact_path)),
+            "display_filters": dict(display_filters),
+            "n_total": n_total,
+            "n_visible": n_visible,
+            "n_filtered_out": n_total - n_visible,
+            "n_invalid_rows_skipped": inspected.n_invalid_skipped,
+            "max_padj": display_filters.get("max_padj"),
+            "min_gene_count": display_filters.get("min_gene_count"),
+            "top_n": display_filters.get("top_n"),
+            "columns": {
+                "pathway": inspected.header[inspected.pathway_idx],
+                "n_genes": inspected.header[inspected.n_genes_idx],
+                "fold_enrichment": inspected.header[
+                    inspected.fold_enrichment_idx
+                ],
+                "padj": inspected.header[inspected.padj_idx],
+            },
+            "terms": [
+                {
+                    "pathway": row.pathway,
+                    "n_genes": row.n_genes,
+                    "fold_enrichment": row.fold_enrichment,
+                    "padj": row.padj,
+                }
+                for row in visible
+            ],
+        }
+        return VisualizationData(
+            chart_type=self.chart_type,
+            adapter_version=self.adapter_version,
+            header=inspected.header,
+            rows=tuple(row.cells for row in visible),
+            metadata=metadata,
+        )
+
+    def _inspect(self, source: ResultArtifactSource) -> _InspectedEnrichment:
+        artifact_path = Path(source.artifact_path)
+        try:
+            raw_header, raw_rows = _read_local_table(artifact_path)
+        except (OSError, ValueError, UnicodeError, csv.Error) as exc:
+            return _InspectedEnrichment(
+                header=(),
+                pathway_idx=None,
+                n_genes_idx=None,
+                fold_enrichment_idx=None,
+                padj_idx=None,
+                valid_rows=(),
+                n_invalid_skipped=0,
+                issues=(
+                    f"unable to read enrichment dotplot source table: {exc}",
+                ),
+            )
+        header = tuple(str(cell) for cell in raw_header)
+        normalized = [_normalize_name(cell) for cell in header]
+        pathway_idx = _find_column(normalized, _ENRICHMENT_PATHWAY_ALIASES)
+        n_genes_idx = _find_column(normalized, _ENRICHMENT_GENE_COUNT_ALIASES)
+        fold_idx = _find_column(normalized, _ENRICHMENT_FOLD_ALIASES)
+        padj_idx = _find_column(normalized, _ENRICHMENT_PADJ_ALIASES)
+
+        issues: list[str] = []
+        if pathway_idx is None:
+            issues.append("missing pathway/term column")
+        if n_genes_idx is None:
+            issues.append("missing n_genes column")
+        if fold_idx is None:
+            issues.append("missing fold_enrichment column")
+        if padj_idx is None:
+            issues.append("missing padj/FDR column")
+        if issues:
+            return _InspectedEnrichment(
+                header=header,
+                pathway_idx=pathway_idx,
+                n_genes_idx=n_genes_idx,
+                fold_enrichment_idx=fold_idx,
+                padj_idx=padj_idx,
+                valid_rows=(),
+                n_invalid_skipped=0,
+                issues=tuple(issues),
+            )
+
+        width = len(header)
+        valid_rows: list[_EnrichmentTermRow] = []
+        n_invalid_skipped = 0
+        for index, raw_row in enumerate(raw_rows):
+            cells = tuple(str(cell) for cell in raw_row)
+            if len(cells) < width:
+                cells = cells + ("",) * (width - len(cells))
+            elif len(cells) > width:
+                cells = cells[:width]
+            pathway = cells[pathway_idx].strip()
+            n_genes = _parse_gene_count(cells[n_genes_idx])
+            fold = _parse_cell(cells[fold_idx])
+            padj = _parse_cell(cells[padj_idx])
+            if (
+                not pathway
+                or n_genes is None
+                or fold is None
+                or fold < 0.0
+                or padj is None
+                or not (0.0 <= padj <= 1.0)
+            ):
+                n_invalid_skipped += 1
+                continue
+            valid_rows.append(
+                _EnrichmentTermRow(
+                    cells=cells,
+                    pathway=pathway,
+                    n_genes=n_genes,
+                    fold_enrichment=fold,
+                    padj=padj,
+                    index=index,
+                )
+            )
+        if not valid_rows:
+            issues.append("enrichment dotplot source contains no valid term rows")
+        return _InspectedEnrichment(
+            header=header,
+            pathway_idx=pathway_idx,
+            n_genes_idx=n_genes_idx,
+            fold_enrichment_idx=fold_idx,
+            padj_idx=padj_idx,
+            valid_rows=tuple(valid_rows),
+            n_invalid_skipped=n_invalid_skipped,
+            issues=tuple(issues),
+        )
+
+    def _display_filters(
+        self, spec: VisualizationSpec
+    ) -> tuple[dict[str, Any], list[str]]:
+        filters = getattr(spec, "filters", None)
+        raw = getattr(filters, "display_only", None)
+        if not isinstance(raw, Mapping):
+            return {}, []
+        applied: dict[str, Any] = {}
+        issues: list[str] = []
+        if "max_padj" in raw:
+            value = raw["max_padj"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                issues.append(
+                    "filters.display_only.max_padj must be a finite number"
+                )
+            else:
+                try:
+                    number: float | None = float(value)
+                except OverflowError:
+                    number = None
+                if number is None or not math.isfinite(number):
+                    issues.append(
+                        "filters.display_only.max_padj must be a finite number"
+                    )
+                elif not (0.0 <= number <= 1.0):
+                    issues.append(
+                        "filters.display_only.max_padj must be within [0, 1]"
+                    )
+                else:
+                    applied["max_padj"] = number
+        if "min_gene_count" in raw:
+            value = raw["min_gene_count"]
+            if isinstance(value, bool) or not isinstance(value, int):
+                issues.append(
+                    "filters.display_only.min_gene_count must be an integer"
+                )
+            elif value < 0:
+                issues.append(
+                    "filters.display_only.min_gene_count must be >= 0"
+                )
+            else:
+                applied["min_gene_count"] = value
+        if "top_n" in raw:
+            value = raw["top_n"]
+            if isinstance(value, bool) or not isinstance(value, int):
+                issues.append("filters.display_only.top_n must be an integer")
+            elif value < 1:
+                issues.append("filters.display_only.top_n must be >= 1")
+            else:
+                applied["top_n"] = value
+        return applied, issues
+
+    def _apply_display_filters(
+        self,
+        rows: Sequence[_EnrichmentTermRow],
+        display_filters: Mapping[str, Any],
+    ) -> list[_EnrichmentTermRow]:
+        max_padj = display_filters.get("max_padj")
+        min_gene_count = display_filters.get("min_gene_count")
+        top_n = display_filters.get("top_n")
+        filtered = [
+            row
+            for row in rows
+            if (max_padj is None or row.padj <= max_padj)
+            and (min_gene_count is None or row.n_genes >= min_gene_count)
+        ]
+        ordered = sorted(
+            filtered,
+            key=lambda row: (
+                row.padj,
+                -row.fold_enrichment,
+                row.pathway,
+                row.index,
+            ),
+        )
+        if top_n is not None:
+            ordered = ordered[:top_n]
+        return ordered
+
+
 __all__ = [
     "ADAPTER_VERSION",
     "ChartAdapter",
+    "EnrichmentDotplotAdapter",
     "PcaAdapter",
     "ResultArtifactSource",
     "VisualizationData",

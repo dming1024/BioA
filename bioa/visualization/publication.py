@@ -117,6 +117,10 @@ def _chart_specific_required_metadata_keys(
         return _PCA_REQUIRED_METADATA_KEYS
     if chart_type == "volcano":
         return _VOLCANO_REQUIRED_METADATA_KEYS
+    if chart_type == "enrichment_dotplot":
+        # Common metadata + counts (n_total/n_visible/n_filtered_out) suffice;
+        # enrichment_dotplot adds no chart-specific required metadata keys.
+        return ()
     return ()
 
 
@@ -555,6 +559,18 @@ def _render_staging(
             params["top_n_up"] = annotations["top_n_up"]
         if annotations.get("top_n_down") is not None:
             params["top_n_down"] = annotations["top_n_down"]
+        params["display_filters"] = display_filters
+        params["extra_metadata"] = renderer_extra
+    elif chart_type == "enrichment_dotplot":
+        try:
+            annotation_model = VisualizationAnnotations.model_validate(
+                annotations
+            )
+        except ValidationError as exc:
+            raise VisualizationPublicationError(
+                f"invalid enrichment annotations: {exc}"
+            ) from exc
+        params["highlight_terms"] = list(annotation_model.highlight_terms)
         params["display_filters"] = display_filters
         params["extra_metadata"] = renderer_extra
     else:

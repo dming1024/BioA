@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from bioa.visualization.data import (
     ADAPTER_VERSION,
     ChartAdapter,
+    EnrichmentDotplotAdapter,
     PcaAdapter,
     VolcanoAdapter,
 )
@@ -101,6 +102,15 @@ register_chart(
         chart_type=PcaAdapter.chart_type,
         adapter=PcaAdapter(),
         renderer_name="pca",
+        adapter_version=ADAPTER_VERSION,
+    )
+)
+
+register_chart(
+    ChartRegistration(
+        chart_type=EnrichmentDotplotAdapter.chart_type,
+        adapter=EnrichmentDotplotAdapter(),
+        renderer_name="enrichment_dotplot",
         adapter_version=ADAPTER_VERSION,
     )
 )

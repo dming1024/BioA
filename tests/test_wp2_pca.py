@@ -511,7 +511,11 @@ def test_pca_registry_registers_pca_and_rejects_unknown():
     assert isinstance(registration.adapter, ChartAdapter)
     assert registration.adapter.chart_type == "pca"
     assert registration.adapter.adapter_version == "bioa.viz_adapter/v1"
-    assert supported_visualization_charts() == ("pca", "volcano")
+    assert supported_visualization_charts() == (
+        "enrichment_dotplot",
+        "pca",
+        "volcano",
+    )
     with pytest.raises(VisualizationValidationError):
         get_chart_registration("does_not_exist")
 

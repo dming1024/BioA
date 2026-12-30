@@ -375,7 +375,11 @@ def test_chart_registry_registers_volcano_and_rejects_unknown_chart():
     with pytest.raises(VisualizationValidationError):
         get_chart_registration("does_not_exist")
 
-    assert supported_visualization_charts() == ("pca", "volcano")
+    assert supported_visualization_charts() == (
+        "enrichment_dotplot",
+        "pca",
+        "volcano",
+    )
 
     with pytest.raises(VisualizationValidationError):
         register_chart("not-a-registration")  # type: ignore[arg-type]
@@ -399,7 +403,11 @@ def test_chart_registry_registers_volcano_and_rejects_unknown_chart():
                 adapter_version=ADAPTER_VERSION,
             )
         )
-    assert supported_visualization_charts() == ("pca", "volcano")
+    assert supported_visualization_charts() == (
+        "enrichment_dotplot",
+        "pca",
+        "volcano",
+    )
 
 
 def _volcano_table(rows, header=("gene", "logFC", "pvalue", "padj")):

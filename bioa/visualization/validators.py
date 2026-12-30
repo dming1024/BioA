@@ -111,6 +111,18 @@ def spec_issues(spec: VisualizationSpec) -> list[str]:
                     )
                     break
     for key, value in spec.filters.display_only.items():
+        if key in ("min_gene_count", "top_n"):
+            if isinstance(value, bool) or not isinstance(value, int):
+                issues.append(
+                    f"filters.display_only.{key} must be an integer"
+                )
+            elif key == "min_gene_count" and value < 0:
+                issues.append(
+                    "filters.display_only.min_gene_count must be >= 0"
+                )
+            elif key == "top_n" and value < 1:
+                issues.append("filters.display_only.top_n must be >= 1")
+            continue
         if key not in ("min_abs_logfc", "max_padj"):
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):

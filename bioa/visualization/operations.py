@@ -115,9 +115,26 @@ _PCA_ANNOTATION_PATHS: frozenset[str] = frozenset(
     }
 )
 
+_ENRICHMENT_FILTER_PATHS: frozenset[str] = frozenset(
+    {
+        "filters.display_only.max_padj",
+        "filters.display_only.min_gene_count",
+        "filters.display_only.top_n",
+    }
+)
+
+_ENRICHMENT_ANNOTATION_PATHS: frozenset[str] = frozenset(
+    {
+        "annotations.highlight_terms",
+    }
+)
+
 _CHART_SPECIFIC_PATHS: dict[str, frozenset[str]] = {
     "volcano": _VOLCANO_FILTER_PATHS | _VOLCANO_ANNOTATION_PATHS,
     "pca": _PCA_FILTER_PATHS | _PCA_ANNOTATION_PATHS,
+    "enrichment_dotplot": (
+        _ENRICHMENT_FILTER_PATHS | _ENRICHMENT_ANNOTATION_PATHS
+    ),
 }
 
 _OPERATION_PREFIXES: dict[VisualizationOperation, tuple[str, ...]] = {
@@ -269,6 +286,10 @@ def _validate_highlight_samples(value: Any) -> list[str]:
     return _validate_string_list(value, allow_empty=True)
 
 
+def _validate_highlight_terms(value: Any) -> list[str]:
+    return _validate_string_list(value, allow_empty=True)
+
+
 def _int_validator(minimum: int | None = None, maximum: int | None = None) -> Callable[[Any], int]:
     def validate(value: Any) -> int:
         if not _is_int(value):
@@ -321,6 +342,8 @@ _PATH_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "style.title": _validate_title,
     "filters.display_only.max_padj": _number_validator(0, 1),
     "filters.display_only.min_abs_logfc": _number_validator(0, None),
+    "filters.display_only.min_gene_count": _int_validator(0, None),
+    "filters.display_only.top_n": _int_validator(1, None),
     "annotations.reference_lines.padj_threshold": _number_validator(0, 1),
     "annotations.reference_lines.logfc_threshold": _number_validator(0, None),
     "annotations.highlight_genes": _validate_highlight_genes,
@@ -328,6 +351,7 @@ _PATH_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "annotations.top_n_down": _int_validator(0, None),
     "filters.display_only.groups": _validate_groups,
     "annotations.highlight_samples": _validate_highlight_samples,
+    "annotations.highlight_terms": _validate_highlight_terms,
     "annotations.show_labels": _validate_bool,
 }
 
