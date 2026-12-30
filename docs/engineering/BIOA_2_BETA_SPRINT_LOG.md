@@ -1,0 +1,47 @@
+# BioA 2.0 Beta Sprint Log
+
+**Sprint window:** 2026-12-31 00:12 CST → 2026-12-31 10:12 CST (10 hours, max)
+**Branch:** `feature/bioa-2.0`
+**Working principle:** End-to-end DE workflow first; reuse existing validated Skills and WP2 visualization services; no real `data/bioa.db` or real user data modifications; no scientific algorithm or AnalysisResult schema changes; no R execution for display-only visualization updates.
+
+## Milestone 0 — Baseline & C2 completion (00:12 CST)
+
+- Baseline HEAD: `5ea0fe4` (`docs(bioa-2.0): record WP2-C2 controller verification results`) on `feature/bioa-2.0`.
+- WP0/WP1/WP2-A/WP2-B/WP2-C1/WP2-C2 implemented, reviewed, and committed earlier in this session.
+- WP2-C2 final close-out:
+  - Final whole-branch review (`5cdc24d..062e976`, opus): With fixes — Critical PCA zero-variance power-iteration defect; Important duplicate CSV-only service table reader lacking XLSX.
+  - Final fix wave: `9958e3a` deterministic symmetric Jacobi PCA eigen computation + shared xlsx-capable table reader; `ae8ff2b` docs.
+  - Scoped re-review (`062e976..ae8ff2b`, opus): all findings addressed, no new Critical/Important.
+  - Controller isolated sanitized verification at `ae8ff2b`: focused 244 passed (11.71s); `tests/test_phase5_step3_execution.py` 10 passed (11.93s); audit-skills 27 skills/0 errors/0 warnings; benchmark 8/8; full suite 97 files split 51+46: Group A 564 passed / 1 failed (15:40), Group B 428 passed / 8 failed (16:46) = **992 passed / 9 failed**, all 9 known local Windows R/UNC GEO/TCGA environment failures; no new regressions.
+  - `benchmarks/reports/` not left in repo; real `data/bioa.db` untouched.
+- C2 SDD workspace deleted after review clean and docs/verification recorded.
+- Rulings carried into Beta record:
+  1. Preserve pre-existing `PCARenderer` math (Task 3 ruling) — later superseded by final-review ruling below.
+  2. Final-review ruling: fix deterministic PCA eigen computation and tests/docs rather than ship degenerate zero-variance PCA — spec §5.3.2/§5.3.7 require variance/coordinates; display-renderer computation only, no AnalysisResult/scientific-pipeline changes. Cost if wrong: legacy PCA renderer numeric output changes from degenerate zeros to real PCA (desired).
+- WP2-C3 (enrichment dot plot) and WP2-D (agent/TUI/history/restore/export integration) not yet implemented. WP3 data understanding and WP4 integration/Beta remain planned.
+
+## Reconnaissance (complete, 00:16 CST)
+
+### DE end-to-end workflow
+- Existing validated DE skill (`differential_expression`, L2) already runs via CLI/TUI/chat proposal→confirm→execution→AnalysisResult save. `tests/test_de_skill_e2e.py`, `tests/test_service_flow.py`, `tests/test_cli_bioa.py` exercise real skill.
+- Gaps: chat does not auto-show volcano; WP2 visualization service has no production callers; `/view` only supports raster, not SVG; validation status not surfaced/enforced in chat/execution; explicit group confirmation is only generic plan approval when a group file is supplied; result message doesn't carry visualization IDs/version.
+
+### WP3 data understanding
+- Strong existing base: `DataProfiler` (`ProfileResult`, numeric scale evidence, warnings), `DatasetSpec` (`FieldStatus`, `requires_confirmation`), `DataInterviewer` (design/scale questions), `dataset_flow.build_dataset_flow`, `group_table.rank_group_columns`, `preflight` alignment/diagnostics, chat `data_interview` persistence/resume.
+- Gaps: no unified `DataUnderstandingResult` (`bioa.data_understanding/v1`) with file_id/file_type/dimensions/column_profiles/confidence HIGH-MEDIUM-LOW/structured evidence/candidates/required_user_confirmations; profiler discards per-column profiles; group table auto-pick not persisted as explicit candidate evidence; proposal display lacks data-understanding/confirmation summary; understanding not persisted with DatasetSpec; validation not wired at proposal boundary; chat scale inference can label small integers `counts` while profiler treats them ambiguous.
+
+### WP2-D conversation/TUI integration
+- WP2 domain complete for volcano/PCA: deterministic intent parser, service create/apply-intent/restore, export, versioning, errors; zero production callers. `project_chat._apply_style_refinement`/legacy `apply_presentation_update` still handles style only; threshold cutoffs still legacy presentation params.
+- `services.send_message` → `handle_project_chat`; `ProjectChatResult` supports question/result/artifacts/execution; TUI/classic render payload image descriptor; project memory uses `project_contexts` JSON (`upsert_project_field`), no `latest_visualization` yet; no pending visualization clarification namespace; no `/viz` command.
+- Gap: add `bioa/agent/visualization_flow.py` and one early hook in `_handle_project_chat_impl` before planning/legacy style route; target resolution + create/apply/restore/list/export + pending clarification + no-R guarantee; auto-create volcano after DE and attach result image; minimal memory/artifact dual-write; prompt/response includes `AnalysisResult: ... / Visualization: ... vN` and “未重新运行分析”.
+
+### Beta sprint backlog (prioritized)
+
+- **P0 / B1 (WP2-D core):** new `bioa/agent/visualization_flow.py` + minimal hook in `project_chat.py`; route style/highlight/topN/display filter/reference line/restore/list/export for existing visualizations; create volcano from saved DE result; pending ambiguity clarification; analysis recalculation returns to normal proposal flow; no R; `latest_visualization` memory; response/artifacts IDs/version/paths; tests with temp DB/output.
+- **P0 / B2 (WP3 practical understanding):** new `bioa/data/understanding.py` `DataUnderstandingResult` built deterministically from ProfileResult/DatasetSpec/group candidate evidence; enrich `ProfileResult`/understanding with column profiles/dimensions; confidence levels + structured evidence + warnings + required confirmations; persist `datasets/<dataset_id>.understanding.json` and surface compact summary/hash in dataset_flow/proposal data; keep existing dataset/group tests green.
+- **P0 / B3 (WP4 integration):** hook B1/B2 into chat flow; auto-create Volcano v1 after successful DE and attach existing volcano PNG to result message; show DataUnderstanding summary/required confirmations in proposal; end-to-end tests Scenario A (confirm groups → real DE → AnalysisResult → Volcano shown) and Scenario B (style/filter/highlight/restore/export without R/source mutation); TUI/classic feedback paths.
+- **P1 (if time):** WP2-C3 enrichment dotplot basic adapter/renderer/service+tests; `/viz history|restore|export` slash command; compatibility dual-write DB artifacts/provenance/metadata beyond memory/result artifacts.
+- **P2 / deferred:** exhaustive legacy threshold cleanup beyond routed migrated charts, broad skill coverage, complex design inference, web frontend.
+
+### Execution method
+- Sequential focused subagent tasks with TDD and file-scope ownership; controller runs targeted regressions after each; final stabilization runs focused, audit, benchmark, full suite split in isolated sanitized env and records actual evidence; update sprint log after each milestone.
