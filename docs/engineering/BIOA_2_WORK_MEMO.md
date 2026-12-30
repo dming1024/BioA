@@ -1,9 +1,9 @@
 # BioA 2.0 — 开发备忘录（继续）
 
-**日期:** 2026-12-30（Session A + B + C + final review + Session C2 hardening 完成）
+**日期:** 2026-12-30（Session A + B + C + final review + Session C2 hardening + WP2-A 完成）
 **分支:** `feature/bioa-2.0`
 **基线 commit:** `b035d1c854ffa7894dccc619b657e2f942f87992`
-**当前状态:** WP0（架构与兼容性基础）+ WP1（科学验证框架）实现完成；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复；**尚未 commit**；所有改动在工作区，等待 owner 批准后按两个逻辑 commit 提交（见 §8）。
+**当前状态:** WP0 + WP1 已提交到 `feature/bioa-2.0`：Commit 1 `72cd80c846e40f011629ddbf7aabe2b64dc2cc56`（WP0）、Commit 2 `8c32892b82bb4e9ea6eaa02830789280d74715d6`（WP1）；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复并包含在提交中。WP2-A（可视化持久化）Task 1–4 已提交（4 个 commit，见 §9），Task 5 文档与聚焦验证包含在本 docs commit 中。WP2-B / WP2-C / WP2-D 尚未开始。最终 Git 状态见 §8。
 **环境:** 当前本地为 WSL2（项目由云端拉取）。`.venv/bin/python` 原为断链（指向 `/root/miniforge3/bin/python3.13`），已本地重指向 `/home/dongl/miniconda3/bin/python3`（当前 CPython 3.13.2；conda base 因旧测试副作用被更新过）并复用 `.venv/lib/python3.13/site-packages`（依赖版本一致）。无 Linux Rscript（conda base 后来因旧测试副作用装有 R 4.5.3）；R 相关测试使用 Windows R 4.5.0（`/mnt/c/R/R-4.5.0/bin/x64/Rscript.exe`，所需 R 包齐全），经 `/tmp/bioa-rbin/Rscript` 转发并设置 `WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED"`（详见 §4）。Session C2 重新生成的 6 份验证报告记录的 `environment` 为本地环境（Python 3.13.2 / R 4.5.0 / WSL2 Linux-6.6.87.2）；静态哈希/数据集哈希校验只依赖技能包与 fixture 内容。
 
 ---
@@ -56,9 +56,34 @@
   - **DE L2 覆盖**：`skill_suites.py` 新增 `l2_volcano_renderer_input`（必需绘图字段 `gene/logFC/pvalue/padj`、点数量与 `DE_result.csv` 行数一致、Python volcano renderer 输入来源/上下调/NS 计数与结果表一致，不做像素比较）与 `l2_method_integrity`（不支持的 `method` 显式拒绝且无输出；显式请求 `edger` 时 summary `method`/`requested_method` 保持 edger，无静默替换）。
   - 重新生成全部 6 份验证报告（新 dataset sha256、新 package hash、DE 新测试记录、BH tol 0.0）。
 
+### Session WP2-A — Visualization Persistence（已完成）
+
+已实现 WP2-A Task 1–4（4 个 commit，见 §9）与 Task 5 文档/聚焦验证；范围仅限持久化基础，未实现 WP2-B/C/D。
+
+- **Task 1 — 冻结 schema 快照 + 可视化表 + migration v2**（`6c7be1c`）：
+  - `bioa/db/migrations.py`：`SCHEMA_SNAPSHOTS`（v1 = `BASELINE_SCHEMA` 17 表；v2 = `V2_SCHEMA` = v1 + `visualizations` + `visualization_versions`）；`CURRENT_SCHEMA_VERSION = 2`；移除了运行时 ORM/`Base.metadata` 校验，`expected_schema_for_version()` 仅查冻结快照，缺失抛 `SchemaMigrationError`。
+  - `_validate_snapshot_coverage()` 在每次 `migrate_database()` 开头校验 `1..CURRENT` 快照齐全且 `2..CURRENT` 每个版本恰有一个迁移；缺失/重复抛 `SchemaMigrationError`。
+  - Fresh DB：冻结 v1 `BASELINE_DDL` → `user_version=1` → 顺序迁移到 v2（每步 `engine.begin()` 同事务写 `user_version`）；legacy v0 先按 v1 快照校验再升级；已有 v1/v2 按实际版本快照校验；额外表/列容忍，缺表/缺列/更新版本拒绝。
+  - Migration v2 `_add_visualization_tables`：幂等 `CREATE TABLE IF NOT EXISTS`，含 FK 与 `uq_viz_version_number UNIQUE(visualization_id, version_number)`。
+  - `bioa/db/models.py`：新增 `Visualization` / `VisualizationVersion` ORM（`viz-` / `vviz-` 默认 id）；ORM 不参与迁移校验。
+- **Task 2 — 不可变可视化版本 repository**（`955158d`）：
+  - `bioa/visualization/errors.py`、`versioning.py`、`models.py`（`new_version_id`）。
+  - 只提供创建/读取 API（`create_visualization`、`create_version`、get/list、`restore_version`、`version_spec`），没有版本 update/delete API；版本行只插入；仅 `visualizations.current_version_id/current_version_number/updated_at` 可变。
+  - `restore_version` 只切换当前指针，不改历史；恢复后新建版本形成分支（parent = 恢复的当前版本，version_number = `max+1`）。
+  - Chart identity：一个 visualization 固定一个 `chart_type`；spec 的 `chart_type`/`analysis_result_id`/`visualization_id` 必须匹配，否则拒绝。
+- **Task 3 — 并发版本创建控制**（`f5a403f`）：
+  - `visualization_write_lock`：按 visualization 的进程内 `threading.Lock` + 可选 `lock_root` 下 `fcntl.flock`（`.viz_<id>.lock`）跨进程锁；`lock_root=None` 或无 `fcntl` 时仅线程锁（已在文档注明）。
+  - 写函数拥有短 SQLite `BEGIN IMMEDIATE` 事务（先回滚调用方未提交事务；locked/busy 有界重试），在锁内重新读取状态，校验 `expected_parent_version_id` / `expected_version_number`，分配 `max+1` 并更新 current 指针；冲突/唯一约束竞争抛 `VisualizationVersionConflictError`（携带 expected/actual 属性）。渲染在事务外。
+  - 新增线程与 4 子进程跨进程并发测试、restore-then-branch 测试。
+- **Task 4 — ownership/integrity 校验与初始 v1 publisher gate**（`449ea34`）：
+  - `bioa/visualization/service.py`：`load_and_validate_result_artifact` 校验 project 存在、result 属于 project、artifact 属于 result、文件存在且为普通文件、分块计算 SHA-256；recorded checksum 与 `data_ref.content_hash` 同时缺失或 recorded 不匹配抛 `VisualizationDataIntegrityError`，`data_ref.content_hash` 不匹配抛 `VisualizationStaleError`，所有权失败抛 `VisualizationOwnershipError`；`normalize_sha256` 接受裸 hex / `sha256:` 前缀并规范为小写。
+  - `create_initial_visualization`：先校验 ownership/integrity 与 spec，预生成 `version_id`，在**任何 DB 写入之前**调用注入的 `publisher(PublicationRequest)`；publisher 异常原样传播，返回类型/字段非法抛 `VisualizationValidationError`，均不留 DB 行且可重试；成功后以同一 `version_id` 持久化 visualization 与不可变 v1。未提供 `analysis_result_id` 时从 `data_ref.artifact_id` 推断（未知/歧义抛 `VisualizationOwnershipError`）。
+- **文件改动（WP2-A）：** `bioa/db/migrations.py`、`bioa/db/models.py`、`bioa/visualization/{errors.py,versioning.py,service.py,models.py,__init__.py}`、`tests/test_db_migrations.py`、`tests/test_wp2_{persistence,concurrency,service}.py`、`docs/engineering/{ADR-002,ADR-003,BIOA_2_WORK_MEMO}.md`。
+- **限制（WP2-A 范围外）：** 真实渲染器与 staged filesystem publication（唯一 staging 渲染 → hash/校验 → 提交、孤儿清理）属于 **WP2-C1**；operation/intent taxonomy 与 spec patch 属于 WP2-B；agent/TUI/历史/导出路由属于 WP2-D；`bioa/presentation/rerender.py` 行为未改。WP2-B/C/D 尚未开始，真实 `data/bioa.db` 未被读取或修改。
+
 ---
 
-## 2. 新增与修改文件（未提交）
+## 2. WP0/WP1 新增与修改文件（已包含在 Commit 1/2；WP2-A 文件见 Session WP2-A 与 §9）
 
 ### 生产代码修改
 - `bioa/results/models.py`
@@ -257,15 +282,35 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 - 根因：Windows R 访问 `\\wsl.localhost\...` 时 `file.info()` 产生 warning `cannot resolve owner of file ... 函数不正确`，被技能 R 代码 `tryCatch(warning=...)` 当作下载失败。云端 Linux + R 环境不可用，**未在本机验证这 9 个通过**；不得记为通过。
 - 其余 791 个用例（含全部 WP0/WP1 新增测试、TUI、Skill e2e、replay 等）实际通过。
 
+### Session WP2-A 聚焦验证（2026-12-30，本地 WSL2 环境）
+
+仅执行非 R 聚焦测试（未运行 `tests/test_phase5_step3_execution.py` 或全量套件；后者由 controller 在隔离 sanitized 环境单独复跑，本 subagent 未验证其通过）：
+
+```bash
+.venv/bin/python -m pytest -q --tb=short \
+  tests/test_db_migrations.py tests/test_wp0_compatibility.py \
+  tests/test_wp2_persistence.py tests/test_wp2_concurrency.py tests/test_wp2_service.py
+# 75 passed in 10.80s
+
+.venv/bin/python -m bioa.cli --audit-skills --json
+# exit 0: ok=true, n_skills=27, n_errors=0, n_warnings=0
+
+.venv/bin/python -m bioa.cli --benchmark --json
+# exit 0: total=8, passed=8, all metrics 1.0
+```
+
+- 聚焦测试实际计数：迁移 17 + WP0 兼容 24 + WP2 持久化 17 + 并发 6 + service 10（合计 75，0 failed）。
+- 未在本 subagent 执行：全量测试、`tests/test_phase5_step3_execution.py`、R 依赖测试；本地已知 9 个 GEO/TCGA 下载测试仍受 Windows R 路径限制（见上文），不得记为通过。
+
 ---
 
 ## 5. 已知限制与必须记住的冲突/后续项
 
-1. **真实用户库 `data/bioa.db` 尚未迁移**：仍 `user_version=0`、17 表。下次真正运行 BioA 应用时 `init_runtime()` 会校验旧 schema 并标记 `user_version=1`（不改变表/行）。升级前请按 ADR-003 备份 `data/bioa.db` 及 `-wal/-shm`。
+1. **真实用户库 `data/bioa.db` 尚未迁移**：仍 `user_version=0`、17 表。下次真正运行 BioA 应用时 `init_runtime()` 会按冻结 v1 快照校验旧 schema 并标记 `user_version=1`，随后执行 migration v2 添加 `visualizations` / `visualization_versions`（不改变既有表/行）。升级前请按 ADR-003 备份 `data/bioa.db` 及 `-wal/-shm`。WP2-A 未读取/修改该真实库。
 2. **rerender 行为调整**：以前会原地写回 AnalysisResult；现在不改写，presentation 状态改存 DB `ProvenanceRecord(record_type="presentation_update")`、DB artifacts 行与项目记忆。已更新对应测试；现有 TUI/多轮样式流程测试已通过。
-3. **WP2 必须处理的阈值语义遗留**：`bioa/presentation/rerender.py` 的 `SKILL_PRESENTATION_PARAMS` 目前仍包含 DE 的 `padj_cutoff`/`lfc_cutoff`，且 `_refresh_summary_from_table` 会按展示参数计算项目记忆中的 summary 计数（不改 AnalysisResult 本身）。WP2 需将它们正式纳入 VisualizationSpec display filters，或对“重新计算阈值”创建新分析提案，避免把分析变更误判为展示变更。
-4. **样式词表仍有多处**：`agent/style.py`、`presentation/style.py`、`execution/plot_style.R`、各 `skill.md`；WP0/WP1 未合并，WP2 处理。
-5. **数据库仅建立迁移基础**：还没有 `visualizations` / `visualization_versions` 表（WP2）；没有 `analysis_results` 表（永久不建）。
+3. **WP2 必须处理的阈值语义遗留**：`bioa/presentation/rerender.py` 的 `SKILL_PRESENTATION_PARAMS` 目前仍包含 DE 的 `padj_cutoff`/`lfc_cutoff`，且 `_refresh_summary_from_table` 会按展示参数计算项目记忆中的 summary 计数（不改 AnalysisResult 本身）。后续 WP2-B/WP2-D 需将它们正式纳入 VisualizationSpec display filters，或对“重新计算阈值”创建新分析提案，避免把分析变更误判为展示变更。
+4. **样式词表仍有多处**：`agent/style.py`、`presentation/style.py`、`execution/plot_style.R`、各 `skill.md`；WP0/WP1/WP2-A 未合并，后续 WP2 处理。
+5. **WP2-A 数据库状态**：migration v2 已创建 `visualizations` / `visualization_versions` 表（`CURRENT_SCHEMA_VERSION=2`）；仍未建 `analysis_results` 表（永久不建）。真实 `data/bioa.db` 尚未迁移；WP2-B（operation/intent/spec patch）、WP2-C（真实渲染器与 staged filesystem publication，C1 Volcano MVP 起步）、WP2-D（agent/TUI/历史/导出/双写）均尚未开始。
 6. **WP1 验证范围与限制**：
    - 只有 `differential_expression` 达到 L2；5 个 Wave A 技能为 L1；其余 21 个技能 `NOT_VALIDATED`。
    - 无 L3（独立真实数据集）与 L4（领域专家评审）证据；报告明确不声称 L3/L4，`L4` 要求人工 reviewer 字段。
@@ -274,7 +319,13 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
    - 仓库仍无 `.github/workflows` 云端 CI 配置；本地门禁由 `scripts/ci_check.sh` 覆盖（audit-skills + validation report hash audit + pytest）。
 7. **DataUnderstandingResult、证据列表、确认门接线、路由优先级、任务类别、云 CI** 尚未做；属于 WP3/WP4。
 8. 全量测试耗时较长（本地 WSL2 实测 A 组 21:43 / B 组 25:11，两组并发）；`timeout 1800` 不够，后续建议拆两组并 `timeout 2400+` 后台跑。
-9. 工作区目前有未提交改动（WP0 + WP1）；final review 已完成，等待 owner 批准后按 §8 拆成两个逻辑 commit 提交（不要自动 commit）。
+9. WP0/WP1 已按 §8 提交；WP2-A Task 1–4 已按 §9 提交，Task 5 文档提交后工作区应仅剩未跟踪的 `docs/superpowers/`（design/plan，按约定不提交）。原工作区中未提交的本备忘录更新（WP0/WP1 commit hash 状态与 §8）已并入本次 WP2-A docs commit。
+10. **WP2-A 已知限制/边界**：
+   - WP2-A 只实现持久化基础，不含真实渲染器、staged filesystem publication 或孤儿清理；`create_initial_visualization()` 需要调用方注入 `publisher`，`create_version()` 需要调用方在事务外完成渲染并提供 metadata/artifact refs。真实 staged publication 与 Volcano MVP 属于 WP2-C1。
+   - 跨进程并发锁要求提供 `lock_root` 且平台有 `fcntl`；否则只保证进程内线程串行（`BEGIN IMMEDIATE` 与唯一约束仍提供 SQLite 层面的冲突保护）。
+   - repository 写函数拥有短事务：会先回滚调用方 session 中未提交的事务，调用方不得期望未提交状态跨写调用保留。
+   - `_THREAD_LOCKS` 按 visualization id 在进程生命周期内累积锁对象（当前范围内可接受）。
+   - 未提供跨 chart type 转换；chart_type 不一致必须创建新 visualization。
 
 ---
 
@@ -296,23 +347,21 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 
 ## 6. 下一步建议
 
-1. **Session C2 hardening 已完成；等待 owner 批准后 commit WP0 / WP1**（不得自动 commit；两个 blocker 与 WP1 findings 已在 C2 修复并通过聚焦测试；按 §8 文件清单拆两个 commit，包含 C2 对同一文件的更新）：
-   - Commit 1：WP0（AnalysisResult 原子不可变、可视化基础、版本化迁移基础、ADR-001~004 与兼容性/并发/迁移测试）。
-   - Commit 2：WP1（验证级别/报告/哈希/dataset 校验/stale、package_hash resources、技能验证套件与报告、`--validate-skill`、`test_wp1_validation.py`、ci_check 更新、ADR-005、最终备忘录）。
-2. **Session D — WP2 Visualization Intelligence MVP**（规范 §6 / §12.5；最终 review 的 blockers 已在 C2 修复，可进入 WP2；注意环境限制：本地 9 个 GEO/TCGA 下载测试未在 Linux R 环境下验证）：
-   - 先追踪现有 `bioa/presentation/rerender.py`、`bioa/presentation/style.py`、`bioa/visualization/{models,validators,legacy}.py` 与 `metadata.json` 路径，复用现有渲染器与 `StyleSpec`。
-   - DB 迁移 version 2：`visualizations` / `visualization_versions`（不可变 version、parent、operation、user request、renderer metadata、output artifact refs）。
-   - 实现 operation taxonomy（STYLE_UPDATE / DISPLAY_FILTER / PLOT_TRANSFORM / ANNOTATION_UPDATE / CHART_TYPE_CHANGE / ANALYSIS_UPDATE / NEW_ANALYSIS）与 intent schema 校验、spec patch allowlist。
-   - 数据适配器与渲染：先 volcano，再 PCA、enrichment dot plot；display filter 不得改源 CSV/JSON 与 AnalysisResult。
-   - 清理 rerender 的阈值语义（见 §5 第 3 项）与样式词表；TUI 明确提示“未重新运行科学分析”/新分析提案。
+1. **WP0 / WP1 已提交**（见 §8）；**WP2-A Task 1–4 已提交、Task 5 文档/聚焦验证已完成**（见 §9）。WP2-A 的聚焦测试与审计/基准已通过；phase5、全量套件与 R 依赖测试由 controller 在隔离环境另行验证。
+2. **下一步：WP2-B — Visualization Operation Model**（尚未开始；WP2-C1/C2/C3、WP2-D 亦未开始；规范 §6 / §12.5；注意环境限制：本地 9 个 GEO/TCGA 下载测试未在 Linux R 环境下验证）：
+   - WP2-B：实现 operation taxonomy（STYLE_UPDATE / DISPLAY_FILTER / PLOT_TRANSFORM / ANNOTATION_UPDATE / CHART_TYPE_CHANGE / ANALYSIS_UPDATE / NEW_ANALYSIS）、intent schema 校验与 spec patch allowlist；写计划前先读设计文档 §5.2。
+   - WP2-C1：staged filesystem publication 协调器、Volcano 数据适配器与渲染；display filter 不得改源 CSV/JSON 与 AnalysisResult；随后 C2 PCA、C3 enrichment dot plot。
+   - WP2-D：接入多轮对话/TUI/历史/恢复/导出与迁移期兼容双写；清理 rerender 的阈值语义（见 §5 第 3 项）与样式词表；TUI 明确提示“未重新运行科学分析”/新分析提案。
    - 验收测试：样式更新不调用 R Skill runner；display filter 不改源产物；视觉版本绑定 AnalysisResult；可从保存 spec 重新渲染；历史列出/恢复；导出元数据含 AnalysisResult ID + spec version。
 3. 每次改动后先跑聚焦测试：
    ```bash
-   .venv/bin/python -m pytest -q --tb=short tests/test_wp0_compatibility.py tests/test_db_migrations.py tests/test_wp1_validation.py
+   .venv/bin/python -m pytest -q --tb=short \
+     tests/test_db_migrations.py tests/test_wp0_compatibility.py \
+     tests/test_wp2_persistence.py tests/test_wp2_concurrency.py tests/test_wp2_service.py
    .venv/bin/python -m bioa.cli --audit-skills --json
-   .venv/bin/python -m bioa.cli --validate-skill differential_expression --level L2
+   .venv/bin/python -m bioa.cli --benchmark --json
    ```
-4. 完成前再跑全量（拆两组，覆盖全部 `tests/test_*.py`）。
+4. 完成前再跑全量（拆两组，覆盖全部 `tests/test_*.py`；使用 sanitized 环境避免本地 conda/剪贴板副作用）。
 
 ---
 
@@ -326,16 +375,22 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 - 展示更新逻辑：`bioa/presentation/rerender.py`
 - 迁移：`bioa/db/migrations.py`、`bioa/services.py:init_runtime`
 - 可视化基础：`bioa/visualization/models.py`、`validators.py`、`legacy.py`
+- 可视化持久化/版本/校验（WP2-A）：`bioa/visualization/errors.py`、`versioning.py`、`service.py`
+- 可视化表/迁移 v2：`bioa/db/migrations.py`（`SCHEMA_SNAPSHOTS`）、`bioa/db/models.py`（`Visualization`、`VisualizationVersion`）
 - 验证级别/报告/哈希：`bioa/validation/validation_levels.py`、`validation_report.py`、`hash_verification.py`
 - 验证套件/编排/CLI：`bioa/validation/skill_suites.py`、`skill_validator.py`、`bioa/cli.py`
 - 技能验证证据：`skills/<skill>/validation/validation_report.yaml`、`fixtures/input/`、`expected/expected_results.yaml`
-- 新测试：`tests/test_wp0_compatibility.py`、`tests/test_db_migrations.py`、`tests/test_wp1_validation.py`
+- 新测试：`tests/test_wp0_compatibility.py`、`tests/test_db_migrations.py`、`tests/test_wp1_validation.py`、`tests/test_wp2_persistence.py`、`tests/test_wp2_concurrency.py`、`tests/test_wp2_service.py`
 
 ---
 
-## 8. 拟提交的两个逻辑 commit（最终 review 准备；等待 owner 批准，尚未执行）
+## 8. 已提交的两个逻辑 commit（2026-12-30，owner 批准后执行）
 
-顺序要求：必须先 Commit 1 再 Commit 2（WP1 依赖 WP0 的 `bioa/skills/base.py` 新增 `entrypoint_hash`/`package_hash`）。
+- **Commit 1:** `72cd80c846e40f011629ddbf7aabe2b64dc2cc56` — `feat(bioa-2.0): establish architecture foundation`（WP0，21 files，+5202/−145）
+- **Commit 2:** `8c32892b82bb4e9ea6eaa02830789280d74715d6` — `feat(bioa-2.0): add scientific skill validation framework`（WP1，35 files，+6214/−3）
+- 顺序：先 Commit 1 再 Commit 2（WP1 依赖 WP0 的 `bioa/skills/base.py` 新增 `entrypoint_hash`/`package_hash`）。
+- 提交前校验：56/56 文件与 review 清单一致；staged 文件与清单一致；CSV fixture 为既有 CRLF 字节（为保持 dataset SHA-256/报告有效未改动），`git diff --cached --check` 在 `core.whitespace=cr-at-eol` 下通过，无真实行尾空白。
+- 提交后 `git status --short` 为空（Commit 2 后 clean）；随后按部署任务要求更新本备忘录写入实际 commit hash，因此**最终 `git status --short` 显示 ` M docs/engineering/BIOA_2_WORK_MEMO.md`**（仅此文档状态记录更新，未再 commit）。
 
 ### Commit 1 — `feat(bioa-2.0): establish architecture foundation`（WP0）
 
@@ -404,3 +459,21 @@ tests/test_wp1_validation.py
 ```
 
 未包含：`data/`、`envs/`、`.venv/`、`.pytest_cache/`、`qa/` 等本地状态（均被 `.gitignore` 忽略或不应提交）。提交信息按系统要求以 `Co-Authored-By: Claude Code <noreply@anthropic.com>` 结尾。
+
+---
+
+## 9. WP2-A 已提交 commits（2026-12-30）
+
+- **`6c7be1c`** — `feat(bioa-2.0): add versioned schema snapshots and visualization tables`
+  - `bioa/db/migrations.py`、`bioa/db/models.py`、`tests/test_db_migrations.py`
+- **`955158d`** — `feat(bioa-2.0): add immutable visualization version repository`
+  - `bioa/visualization/errors.py`、`bioa/visualization/versioning.py`、`bioa/visualization/models.py`、`bioa/visualization/__init__.py`、`tests/test_wp2_persistence.py`
+- **`f5a403f`** — `feat(bioa-2.0): serialize concurrent visualization version creation`
+  - `bioa/visualization/versioning.py`、`tests/test_wp2_concurrency.py`
+- **`449ea34`** — `feat(bioa-2.0): add visualization ownership, integrity and initial version gate`
+  - `bioa/visualization/service.py`、`tests/test_wp2_service.py`
+- **Task 5 文档 commit** — `docs(bioa-2.0): record WP2-A persistence and migration snapshots`
+  - 仅 `docs/engineering/ADR-003-db-migration.md`、`docs/engineering/ADR-002-visualization-separation.md`、`docs/engineering/BIOA_2_WORK_MEMO.md`（含此前工作区中未提交的 WP0/WP1 commit hash 状态与 §8 更新，已并入本次文档提交）。
+  - 未暂存/提交 `docs/superpowers/`（design/plan 未跟踪文件）。
+
+WP2-A 聚焦验证结果见 §4 `Session WP2-A 聚焦验证`；全量测试、`tests/test_phase5_step3_execution.py` 与 R 依赖测试未在 Task 5 subagent 中执行，由 controller 在隔离环境单独验证。
