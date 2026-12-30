@@ -53,3 +53,18 @@
 - **B2 (commit `a768aa8`)**: new `bioa/data/understanding.py` `DataUnderstandingResult` (`bioa.data_understanding/v1`: files/column_profiles/inferred data/expression types, HIGH/MEDIUM/LOW confidence + evidence, candidate gene/sample/group columns, warnings, required confirmations) + `DataProfiler.column_profiles` + `dataset_flow` persistence `datasets/<id>.understanding.json`; tests `tests/test_data_understanding.py`.
   - B2 review: 3 Important (uninspected optional files reported 0×0; single-level group column falsely HIGH confidence/no confirmation; understanding build/save failure handling) → fix in progress; scoped re-review next.
 - Next: B3 WP4 end-to-end integration (DE auto-Volcano + PNG preview, legacy style compatibility dual-write, DataUnderstanding proposal/group confirmation UX, Scenario A/B tests).
+
+## Milestone 2 — B3 WP4 end-to-end integration approved (01:15 CST)
+
+- **B3 commits**: `a0146c7` initial integration, `088df7b` group-confirmation/provenance hardening, `5d9c3b4` attachment design-metadata preservation/sample-set verification.
+- Implemented:
+  - DE auto-create Volcano v1 after successful validated DE AnalysisResult save (idempotent, pure Python, no R; failures warn and never fail DE), `latest_visualization` update, existing DE `volcano.png` attached as terminal image descriptor (`TurnResult.image`), artifacts list unchanged, assistant includes `AnalysisResult:`/`Visualization: ... v1`.
+  - Legacy DE style/highlight compatibility projection: WP2-D returns `skill=differential_expression`, `execution.rerendered=True`, `analysis_rerun=False`, same `run_id`, legacy `params`/`summary` style+highlight projection, assistant includes `未重新运行统计分析`, display-only dual-write to `summary:<skill>`/`params`/`param:*`/`latest_presentation` without changing `latest_run` or scientific counts/source/AnalysisResult; `visualize_de` legacy path preserved. Combined style+highlight creates one immutable version.
+  - DataUnderstanding integration: `data_understanding:<skill>`/`<dataset_id>` + task-scoped context, path/hash, compact proposal section with type/expression confidence/evidence/candidate columns/group preview/explicit `确认本方案将同时确认样本分组...未重新推断分组`; group confirmation audit record; missing-group question + strict mapping/attachment validation (duplicates, partial coverage, unknown samples, empty counts enumeration rejected; valid attachment bytes+metadata columns preserved; sample-set verification); execution manifest/provenance includes dataset/understanding hashes.
+  - E2E tests `tests/test_beta_e2e.py` (11 tests): real DE Scenario A, no-R Scenario B iterations/restore/export, missing-group mapping/attachment/rejections, legacy compatibility, threshold clarification/recalc, provenance/confirmation records.
+- Review: B3 review found 3 Important (group mapping validation, stale project-level understanding, confirmation groups provenance) → fixed `088df7b`; re-review found 1 new Important (attached metadata columns dropped) → fixed `5d9c3b4`; scoped re-review **Approved**, no new Critical/Important.
+- Controller verification at B3 (pre-fix + post-fix focused):
+  - Non-R e2e + agent flow + data understanding: 33 passed (1 deselected), 39.85s.
+  - Scenario A real DE: 1 passed, 19.02s (isolated sanitized R wrapper).
+  - Subagent reported 27 passed (test_beta_e2e + test_wp2_agent_flow) in sanitized R env; legacy suite 37 passed in sanitized R env.
+- Next: C3 enrichment dotplot MVP (in progress); then final controller focused/audit/benchmark/full-suite verification, docs/completion report.
