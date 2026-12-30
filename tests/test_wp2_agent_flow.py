@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -1106,3 +1107,872 @@ def test_visualization_flow_pending_proposal_interaction_and_confirm(
     assert confirm_without_proposal.message_type != "question"
     assert PENDING_VISUALIZATION_CLARIFICATION_KEY not in _context(env)
     assert len(_versions(env, viz_id)) == 1
+
+
+# ---------------------------------------------------------------------------
+# D1: PCA / enrichment create routing and enrichment deterministic intent
+# ---------------------------------------------------------------------------
+
+
+_ENRICHMENT_ROWS = [
+    ["Pathway A", 12, 3.5, 0.001],
+    ["Pathway B", 8, 2.1, 0.02],
+    ["Pathway C", 25, 5.0, 0.0005],
+    ["Pathway D", 4, 1.2, 0.2],
+    ["Pathway E", 15, 4.2, 0.01],
+]
+
+
+def _write_rows(path: Path, header, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(list(header))
+        for row in rows:
+            writer.writerow(list(row))
+
+
+def _sha_ref(path: Path) -> str:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_confirmed_dataset_spec(
+    env,
+    *,
+    skill_name: str,
+    spec_path: Path,
+    group_path: Path,
+    status: str = "user_confirmed",
+) -> None:
+    design = {
+        "sample_column": "sample",
+        "group_column": "group",
+        "source_file": str(group_path.resolve()),
+    }
+    payload = {
+        "schema_version": "bioa.dataset_spec/v1",
+        "dataset_id": "ds-flow-1",
+        "experimental_design": design,
+        "fields": {
+            "experimental_design": {
+                "value": design,
+                "status": status,
+                "source": "user",
+                "evidence": None,
+                "confidence": 1.0,
+            }
+        },
+    }
+    spec_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_path.write_text(json.dumps(payload), encoding="utf-8")
+    with db_base.SessionLocal() as db:
+        upsert_project_field(
+            db,
+            project_id=env.project_id,
+            key=f"dataset_spec:{skill_name}",
+            value={"path": str(spec_path)},
+            status="file_verified",
+            source="test",
+        )
+        db.commit()
+
+
+def _bind_result(env, skill_name: str, result_id: str) -> None:
+    with db_base.SessionLocal() as db:
+        upsert_project_field(
+            db,
+            project_id=env.project_id,
+            key=f"latest_result_id:{skill_name}",
+            value=result_id,
+            status="file_verified",
+            source="execution",
+        )
+        db.commit()
+
+
+def _seed_pca_matrix_result(
+    env,
+    *,
+    result_id: str = "res-pca-norm",
+    artifact_name: str = "normalized_matrix",
+    skill_name: str = "normalize_expression",
+    write_group: bool = True,
+    write_dataset_spec: bool = True,
+    bind: bool = True,
+):
+    root = env.store_root / "source" / result_id
+    root.mkdir(parents=True, exist_ok=True)
+    matrix_path = root / "normalized_expression.csv"
+    _write_rows(
+        matrix_path,
+        ["gene", "S1", "S2", "S3", "S4"],
+        [
+            ["g01", "10", "12", "9", "11"],
+            ["g02", "5", "7", "20", "18"],
+            ["g03", "30", "28", "4", "6"],
+            ["g04", "8", "9", "9", "10"],
+            ["g05", "15", "13", "14", "16"],
+            ["g06", "2", "3", "25", "22"],
+        ],
+    )
+    group_path = root / "groups.csv"
+    group_bytes = b""
+    if write_group:
+        _write_rows(
+            group_path,
+            ["sample", "group"],
+            [
+                ["S1", "Cancer"],
+                ["S2", "Cancer"],
+                ["S3", "Benign"],
+                ["S4", "Benign"],
+            ],
+        )
+        group_bytes = group_path.read_bytes()
+    matrix_sha = _sha_ref(matrix_path)
+    group_sha = _sha_ref(group_path) if write_group else "sha256:" + "0" * 64
+    artifact = ArtifactRecord.from_file(artifact_name, matrix_path)
+    input_paths: dict[str, str] = {}
+    input_hashes: dict[str, str] = {}
+    if write_group:
+        input_paths["group"] = str(group_path)
+        input_hashes["group"] = group_sha
+    result = AnalysisResult(
+        result_id=result_id,
+        project_id=env.project_id,
+        skill_name=skill_name,
+        status="SUCCESS",
+        artifacts=[artifact],
+        provenance={
+            "provenance_version": "bioa.provenance/v1",
+            "input_paths": input_paths,
+            "input_hashes": input_hashes,
+        },
+    )
+    store = ArtifactStore(env.store_root)
+    store.save_result(result)
+    if write_group and write_dataset_spec:
+        _write_confirmed_dataset_spec(
+            env,
+            skill_name=skill_name,
+            spec_path=root / "dataset_spec.json",
+            group_path=group_path,
+        )
+    if bind:
+        _bind_result(env, skill_name, result_id)
+    return SimpleNamespace(
+        result=result,
+        result_id=result_id,
+        artifact=artifact,
+        matrix_path=matrix_path,
+        group_path=group_path,
+        matrix_sha=matrix_sha,
+        group_sha=group_sha,
+        result_json_path=store.results_dir / f"{result_id}.json",
+        matrix_bytes=matrix_path.read_bytes(),
+        group_bytes=group_bytes,
+    )
+
+
+def _seed_pca_input_result(
+    env,
+    *,
+    result_id: str = "res-pca-explore",
+    skill_name: str = "explore_data",
+    key: str = "counts",
+    counts_path: Path | None = None,
+    group_path: Path | None = None,
+    group_confirmed: bool = True,
+    bind: bool = True,
+):
+    root = env.store_root / "source" / result_id
+    root.mkdir(parents=True, exist_ok=True)
+    counts_path = (
+        Path(counts_path)
+        if counts_path is not None
+        else env.data_root / "pca_inputs" / "counts.csv"
+    )
+    group_path = (
+        Path(group_path)
+        if group_path is not None
+        else env.data_root / "pca_inputs" / "groups.csv"
+    )
+    _write_rows(
+        counts_path,
+        ["gene", "S1", "S2", "S3"],
+        [
+            ["g1", "5", "6", "7"],
+            ["g2", "8", "9", "10"],
+            ["g3", "20", "2", "4"],
+            ["g4", "3", "18", "1"],
+        ],
+    )
+    _write_rows(
+        group_path,
+        ["sample", "group"],
+        [["S1", "A"], ["S2", "A"], ["S3", "B"]],
+    )
+    counts_sha = _sha_ref(counts_path)
+    group_sha = _sha_ref(group_path)
+    artifacts = []
+    qc_path = root / "sample_qc.csv"
+    _write_rows(
+        qc_path,
+        ["sample", "group", "library_size", "detected_genes"],
+        [["S1", "A", "5", "4"], ["S2", "A", "6", "4"], ["S3", "B", "7", "4"]],
+    )
+    artifacts.append(ArtifactRecord.from_file("sample_qc", qc_path))
+    result = AnalysisResult(
+        result_id=result_id,
+        project_id=env.project_id,
+        skill_name=skill_name,
+        status="SUCCESS",
+        artifacts=artifacts,
+        provenance={
+            "provenance_version": "bioa.provenance/v1",
+            "input_paths": {
+                key: str(counts_path),
+                "group": str(group_path),
+            },
+            "input_hashes": {key: counts_sha, "group": group_sha},
+        },
+    )
+    store = ArtifactStore(env.store_root)
+    store.save_result(result)
+    if group_confirmed:
+        _write_confirmed_dataset_spec(
+            env,
+            skill_name=skill_name,
+            spec_path=root / "dataset_spec.json",
+            group_path=group_path,
+        )
+    if bind:
+        _bind_result(env, skill_name, result_id)
+    return SimpleNamespace(
+        result=result,
+        result_id=result_id,
+        artifact=artifacts[0],
+        counts_path=counts_path,
+        group_path=group_path,
+        counts_sha=counts_sha,
+        group_sha=group_sha,
+        result_json_path=store.results_dir / f"{result_id}.json",
+        counts_bytes=counts_path.read_bytes(),
+        group_bytes=group_path.read_bytes(),
+    )
+
+
+def _seed_enrichment_result(
+    env,
+    *,
+    result_id: str = "res-enr-1",
+    artifact_name: str = "enrichment_result",
+    rows=None,
+    bind: bool = True,
+):
+    root = env.store_root / "source" / result_id
+    path = root / "enrichment_result.csv"
+    _write_rows(
+        path,
+        ["pathway", "n_genes", "fold_enrichment", "padj"],
+        rows if rows is not None else _ENRICHMENT_ROWS,
+    )
+    artifact = ArtifactRecord.from_file(artifact_name, path)
+    result = AnalysisResult(
+        result_id=result_id,
+        project_id=env.project_id,
+        skill_name="enrichment_analysis",
+        status="SUCCESS",
+        artifacts=[artifact],
+        summary={},
+        parameters={},
+    )
+    store = ArtifactStore(env.store_root)
+    store.save_result(result)
+    if bind:
+        _bind_result(env, "enrichment_analysis", result_id)
+    return SimpleNamespace(
+        result=result,
+        result_id=result_id,
+        artifact=artifact,
+        artifact_path=path,
+        source_bytes=path.read_bytes(),
+        source_sha256=_sha_ref(path),
+        result_json_path=store.results_dir / f"{result_id}.json",
+    )
+
+
+def _latest_renderer_meta(env, viz_id: str) -> dict:
+    with db_base.SessionLocal() as db:
+        versions = list_versions(db, viz_id)
+        return dict(versions[-1].renderer_metadata_json or {})
+
+
+def test_visualization_create_pca_from_normalized_matrix_without_r(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    seeded = _seed_pca_matrix_result(env)
+    result_before = seeded.result_json_path.read_bytes()
+
+    turn = send_message(env.project_id, content="画 PCA 图", settings=env.settings)
+
+    assert turn.state == "completed", turn.assistant
+    assert turn.execution_ok is True
+    assert turn.message_type == "result"
+    assert "AnalysisResult: res-pca-norm" in turn.assistant
+    assert "未重新运行分析" in turn.assistant
+    execution = turn.execution
+    assert execution["analysis_rerun"] is False
+    assert execution["chart_type"] == "pca"
+    assert execution["operation"] == "CREATE_VISUALIZATION"
+    assert execution["version_number"] == 1
+    assert execution["analysis_result_id"] == "res-pca-norm"
+    viz_id = execution["visualization_id"]
+    assert f"Visualization: {viz_id} v1" in turn.assistant
+
+    artifact = turn.artifacts[0]
+    assert artifact["format"] == "svg"
+    assert artifact["kind"] == "figure"
+    assert artifact["visualization_id"] == viz_id
+    assert artifact["version_number"] == 1
+    canonical = Path(artifact["path"])
+    assert canonical.is_file()
+    assert b"<svg" in canonical.read_bytes()
+
+    vizs = _visualizations(env)
+    assert [v.id for v in vizs] == [viz_id]
+    assert vizs[0].chart_type == "pca"
+    assert vizs[0].analysis_result_id == "res-pca-norm"
+    versions = _versions(env, viz_id)
+    assert len(versions) == 1
+    assert versions[0]["operation"] == "CREATE"
+    assert versions[0]["parent"] is None
+    spec = versions[0]["spec"]
+    assert spec["chart_type"] == "pca"
+    assert spec["data_ref"]["artifact_id"] == seeded.artifact.artifact_id
+    assert spec["data_ref"]["content_hash"] == seeded.matrix_sha
+    assert spec["data_ref"]["name"] == "normalized_matrix"
+
+    meta = _latest_renderer_meta(env, viz_id)
+    assert meta["matrix_origin"] == "artifact"
+    assert meta["n_total"] == 4
+    assert meta["n_visible"] == 4
+    assert meta["n_features"] == 6
+    assert meta["group"]["status"] == "confirmed"
+    assert meta["group_assignments"] == {
+        "S1": "Cancer",
+        "S2": "Cancer",
+        "S3": "Benign",
+        "S4": "Benign",
+    }
+
+    latest = _context(env)["latest_visualization"]
+    assert latest["visualization_id"] == viz_id
+    assert latest["chart_type"] == "pca"
+    assert latest["analysis_result_id"] == "res-pca-norm"
+    assert latest["current_version_number"] == 1
+    assert latest["status"] == "file_verified"
+
+    assert seeded.result_json_path.read_bytes() == result_before
+    assert seeded.matrix_path.read_bytes() == seeded.matrix_bytes
+    assert seeded.group_path.read_bytes() == seeded.group_bytes
+    assert calls == []
+
+
+def test_visualization_create_pca_unconfirmed_group_allowed_uncolored(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    seeded = _seed_pca_matrix_result(
+        env,
+        result_id="res-pca-unconfirmed",
+        write_dataset_spec=False,
+    )
+
+    turn = send_message(env.project_id, content="生成 PCA 图", settings=env.settings)
+
+    assert turn.state == "completed", turn.assistant
+    assert turn.execution["chart_type"] == "pca"
+    assert turn.execution["operation"] == "CREATE_VISUALIZATION"
+    viz_id = turn.execution["visualization_id"]
+    meta = _latest_renderer_meta(env, viz_id)
+    assert meta["group"]["status"] == "unconfirmed"
+    assert meta["group"]["assignments"] == {}
+    assert meta["group_assignments"] == {}
+    assert meta["group_colors"] == {}
+    assert meta["n_visible"] == 4
+    assert seeded.result_json_path.read_bytes()
+    assert seeded.matrix_path.read_bytes() == seeded.matrix_bytes
+    assert calls == []
+
+
+def test_visualization_create_pca_from_explore_data_input_counts(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    seeded = _seed_pca_input_result(env)
+    result_before = seeded.result_json_path.read_bytes()
+
+    turn = send_message(env.project_id, content="plot PCA", settings=env.settings)
+
+    assert turn.state == "completed", turn.assistant
+    assert turn.execution["chart_type"] == "pca"
+    assert turn.execution["operation"] == "CREATE_VISUALIZATION"
+    assert turn.execution["analysis_rerun"] is False
+    assert "未重新运行分析" in turn.assistant
+    viz_id = turn.execution["visualization_id"]
+    versions = _versions(env, viz_id)
+    assert len(versions) == 1
+    spec = versions[0]["spec"]
+    assert spec["chart_type"] == "pca"
+    assert spec["data_ref"]["artifact_id"] == "input:counts"
+    assert spec["data_ref"]["content_hash"] == seeded.counts_sha
+    assert spec["data_ref"]["name"] == "counts"
+
+    meta = _latest_renderer_meta(env, viz_id)
+    assert meta["matrix_origin"] == "input:counts"
+    assert meta["n_total"] == 3
+    assert meta["n_visible"] == 3
+    assert meta["n_features"] == 4
+    assert meta["group"]["status"] == "confirmed"
+    assert meta["group_assignments"] == {"S1": "A", "S2": "A", "S3": "B"}
+
+    latest = _context(env)["latest_visualization"]
+    assert latest["visualization_id"] == viz_id
+    assert latest["chart_type"] == "pca"
+    assert latest["analysis_result_id"] == "res-pca-explore"
+
+    assert seeded.result_json_path.read_bytes() == result_before
+    assert seeded.counts_path.read_bytes() == seeded.counts_bytes
+    assert seeded.group_path.read_bytes() == seeded.group_bytes
+    assert calls == []
+
+
+def test_visualization_create_pca_input_outside_allowed_roots_rejected(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    outside_counts = env.tmp_path / "outside" / "counts.csv"
+    seeded = _seed_pca_input_result(
+        env,
+        result_id="res-pca-outside",
+        counts_path=outside_counts,
+        group_path=env.data_root / "pca_inputs" / "groups.csv",
+    )
+
+    turn = send_message(env.project_id, content="画 PCA 图", settings=env.settings)
+
+    assert turn.state == "failed"
+    assert turn.execution_ok is False
+    assert turn.message_type == "error"
+    assert "PCA" in turn.assistant
+    assert _visualizations(env) == []
+    assert seeded.result_json_path.read_bytes()
+    assert outside_counts.read_bytes() == seeded.counts_bytes
+    viz_dir = env.data_root / "BioA_results" / "visualizations"
+    assert not list(viz_dir.rglob("*.svg")) if viz_dir.exists() else True
+    assert calls == []
+
+
+def test_visualization_create_enrichment_dotplot_and_friendly_failure(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+
+    failed_fresh = send_message(
+        env.project_id, content="画富集点图", settings=env.settings
+    )
+    assert failed_fresh.state == "failed"
+    assert failed_fresh.execution_ok is False
+    assert failed_fresh.message_type == "error"
+    assert "富集" in failed_fresh.assistant or "enrichment" in failed_fresh.assistant.lower()
+    assert _visualizations(env) == []
+
+    seeded_de = _seed_de_result(env)
+    volcano_turn = _create_via_chat(env)
+    volcano_id = volcano_turn.execution["visualization_id"]
+    volcano_versions_before = _versions(env, volcano_id)
+    volcano_canonical = _canonical_path_from_turn(volcano_turn)
+    volcano_svg_before = volcano_canonical.read_bytes()
+
+    failed_existing = send_message(
+        env.project_id, content="生成富集点图", settings=env.settings
+    )
+    assert failed_existing.state == "failed"
+    assert failed_existing.message_type == "error"
+    assert "富集" in failed_existing.assistant
+    assert [v.id for v in _visualizations(env)] == [volcano_id]
+    assert _versions(env, volcano_id) == volcano_versions_before
+    assert volcano_canonical.read_bytes() == volcano_svg_before
+
+    seeded = _seed_enrichment_result(env)
+    result_before = seeded.result_json_path.read_bytes()
+    turn = send_message(
+        env.project_id, content="create enrichment dotplot", settings=env.settings
+    )
+    assert turn.state == "completed", turn.assistant
+    assert turn.execution_ok is True
+    assert turn.message_type == "result"
+    assert "AnalysisResult: res-enr-1" in turn.assistant
+    assert "未重新运行分析" in turn.assistant
+    execution = turn.execution
+    assert execution["analysis_rerun"] is False
+    assert execution["chart_type"] == "enrichment_dotplot"
+    assert execution["operation"] == "CREATE_VISUALIZATION"
+    assert execution["version_number"] == 1
+    assert execution["analysis_result_id"] == "res-enr-1"
+    viz_id = execution["visualization_id"]
+    assert f"Visualization: {viz_id} v1" in turn.assistant
+    assert viz_id != volcano_id
+
+    artifact = turn.artifacts[0]
+    assert artifact["format"] == "svg"
+    canonical = Path(artifact["path"])
+    assert canonical.is_file()
+    assert b"<svg" in canonical.read_bytes()
+
+    vizs = _visualizations(env)
+    assert {v.id for v in vizs} == {volcano_id, viz_id}
+    assert {v.id: v.chart_type for v in vizs}[viz_id] == "enrichment_dotplot"
+    assert _versions(env, volcano_id) == volcano_versions_before
+    assert volcano_canonical.read_bytes() == volcano_svg_before
+    assert seeded_de.result_json_path.read_bytes()
+
+    versions = _versions(env, viz_id)
+    assert len(versions) == 1
+    assert versions[0]["operation"] == "CREATE"
+    spec = versions[0]["spec"]
+    assert spec["chart_type"] == "enrichment_dotplot"
+    assert spec["data_ref"]["artifact_id"] == seeded.artifact.artifact_id
+    assert spec["data_ref"]["content_hash"] == seeded.source_sha256
+
+    meta = _latest_renderer_meta(env, viz_id)
+    assert meta["n_total"] == 5
+    assert meta["n_visible"] == 5
+    assert meta["display_filters"] == {}
+
+    latest = _context(env)["latest_visualization"]
+    assert latest["visualization_id"] == viz_id
+    assert latest["chart_type"] == "enrichment_dotplot"
+    assert latest["analysis_result_id"] == "res-enr-1"
+    assert latest["current_version_number"] == 1
+
+    assert seeded.result_json_path.read_bytes() == result_before
+    assert seeded.artifact_path.read_bytes() == seeded.source_bytes
+    assert calls == []
+
+
+def test_visualization_cross_chart_create_and_pca_hint_leave_existing_untouched(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    de_seed = _seed_de_result(env)
+    pca_seed = _seed_pca_matrix_result(env)
+    enr_seed = _seed_enrichment_result(env)
+
+    volcano_turn = send_message(
+        env.project_id, content="画火山图", settings=env.settings
+    )
+    assert volcano_turn.state == "completed", volcano_turn.assistant
+    volcano_id = volcano_turn.execution["visualization_id"]
+    volcano_versions = _versions(env, volcano_id)
+    volcano_path = _canonical_path_from_turn(volcano_turn)
+    volcano_bytes = volcano_path.read_bytes()
+
+    pca_turn = send_message(
+        env.project_id, content="create a PCA plot", settings=env.settings
+    )
+    assert pca_turn.state == "completed", pca_turn.assistant
+    assert pca_turn.execution["chart_type"] == "pca"
+    assert pca_turn.execution["operation"] == "CREATE_VISUALIZATION"
+    assert pca_turn.execution["analysis_result_id"] == "res-pca-norm"
+    pca_id = pca_turn.execution["visualization_id"]
+    assert pca_id != volcano_id
+    assert _versions(env, volcano_id) == volcano_versions
+    assert volcano_path.read_bytes() == volcano_bytes
+    assert len(_visualizations(env)) == 2
+    assert de_seed.result_json_path.read_bytes()
+    assert pca_seed.result_json_path.read_bytes()
+    pca_versions = _versions(env, pca_id)
+    pca_path = _canonical_path_from_turn(pca_turn)
+    pca_bytes = pca_path.read_bytes()
+
+    enr_turn = send_message(
+        env.project_id, content="生成富集点图", settings=env.settings
+    )
+    assert enr_turn.state == "completed", enr_turn.assistant
+    assert enr_turn.execution["chart_type"] == "enrichment_dotplot"
+    assert enr_turn.execution["operation"] == "CREATE_VISUALIZATION"
+    assert enr_turn.execution["analysis_result_id"] == "res-enr-1"
+    enr_id = enr_turn.execution["visualization_id"]
+    assert len({volcano_id, pca_id, enr_id}) == 3
+    assert _versions(env, volcano_id) == volcano_versions
+    assert _versions(env, pca_id) == pca_versions
+    assert volcano_path.read_bytes() == volcano_bytes
+    assert pca_path.read_bytes() == pca_bytes
+    assert enr_seed.result_json_path.read_bytes()
+    assert enr_seed.artifact_path.read_bytes() == enr_seed.source_bytes
+    enr_versions = _versions(env, enr_id)
+    enr_path = _canonical_path_from_turn(enr_turn)
+    enr_bytes = enr_path.read_bytes()
+
+    viz_by_id = {v.id: v for v in _visualizations(env)}
+    assert viz_by_id[volcano_id].chart_type == "volcano"
+    assert viz_by_id[pca_id].chart_type == "pca"
+    assert viz_by_id[enr_id].chart_type == "enrichment_dotplot"
+    latest = _context(env)["latest_visualization"]
+    assert latest["visualization_id"] == enr_id
+    assert latest["chart_type"] == "enrichment_dotplot"
+
+    # Explicit chart hint updates only the PCA visualization.
+    pca_style = send_message(
+        env.project_id,
+        content="把 PCA 图的标题改成 PCA 流程标题",
+        settings=env.settings,
+    )
+    assert pca_style.state == "completed", pca_style.assistant
+    assert pca_style.execution["visualization_id"] == pca_id
+    assert pca_style.execution["operation"] == "STYLE_UPDATE"
+    assert pca_style.execution["version_number"] == 2
+    assert pca_style.execution["analysis_rerun"] is False
+    assert _versions(env, pca_id)[-1]["spec"]["style"]["title"] == "PCA 流程标题"
+    assert _versions(env, volcano_id) == volcano_versions
+    assert _versions(env, enr_id) == enr_versions
+    assert volcano_path.read_bytes() == volcano_bytes
+    assert enr_path.read_bytes() == enr_bytes
+    assert calls == []
+
+
+def test_visualization_enrichment_flow_updates_versions_immutable(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    seeded = _seed_enrichment_result(env)
+    result_before = seeded.result_json_path.read_bytes()
+
+    created = send_message(
+        env.project_id, content="画富集点图", settings=env.settings
+    )
+    assert created.state == "completed", created.assistant
+    viz_id = created.execution["visualization_id"]
+    assert created.execution["chart_type"] == "enrichment_dotplot"
+
+    snapshots: dict[int, dict] = {}
+    paths: dict[int, Path] = {}
+    bytes_map: dict[int, bytes] = {}
+
+    def _record(turn, number: int, operation: str) -> dict:
+        assert turn.state == "completed", turn.assistant
+        execution = turn.execution
+        assert execution["visualization_id"] == viz_id
+        assert execution["version_number"] == number
+        if number == 1:
+            assert execution["operation"] == "CREATE_VISUALIZATION"
+        else:
+            assert execution["operation"] == operation
+        assert execution["analysis_rerun"] is False
+        versions = _versions(env, viz_id)
+        assert len(versions) == number
+        snapshot = versions[-1]
+        assert snapshot["operation"] == operation
+        if number > 1:
+            assert snapshot["parent"] == snapshots[number - 1]["id"]
+        path = Path(turn.artifacts[0]["path"])
+        snapshots[number] = snapshot
+        paths[number] = path
+        bytes_map[number] = path.read_bytes()
+        return snapshot
+
+    def _assert_immutable() -> None:
+        current = _versions(env, viz_id)
+        for number, snapshot in snapshots.items():
+            assert current[number - 1] == snapshot, number
+            assert paths[number].read_bytes() == bytes_map[number], number
+        assert seeded.result_json_path.read_bytes() == result_before
+        assert seeded.artifact_path.read_bytes() == seeded.source_bytes
+
+    v1 = _record(created, 1, "CREATE")
+    meta1 = _latest_renderer_meta(env, viz_id)
+    assert meta1["n_visible"] == 5
+    assert [t["pathway"] for t in meta1["terms"]] == [
+        "Pathway C",
+        "Pathway A",
+        "Pathway E",
+        "Pathway B",
+        "Pathway D",
+    ]
+
+    style = send_message(
+        env.project_id,
+        content="把标题改成 富集流程标题",
+        settings=env.settings,
+    )
+    v2 = _record(style, 2, "STYLE_UPDATE")
+    assert v2["spec"]["style"]["title"] == "富集流程标题"
+    assert _latest_renderer_meta(env, viz_id)["n_visible"] == 5
+    _assert_immutable()
+
+    top_n = send_message(
+        env.project_id, content="显示前 3 个通路", settings=env.settings
+    )
+    v3 = _record(top_n, 3, "DISPLAY_FILTER")
+    assert v3["spec"]["filters"]["display_only"] == {"top_n": 3}
+    meta3 = _latest_renderer_meta(env, viz_id)
+    assert meta3["display_filters"] == {"top_n": 3}
+    assert meta3["n_visible"] == 3
+    assert [t["pathway"] for t in meta3["terms"]] == [
+        "Pathway C",
+        "Pathway A",
+        "Pathway E",
+    ]
+    _assert_immutable()
+
+    min_genes = send_message(
+        env.project_id, content="at least 15 genes", settings=env.settings
+    )
+    v4 = _record(min_genes, 4, "DISPLAY_FILTER")
+    assert v4["spec"]["filters"]["display_only"] == {
+        "top_n": 3,
+        "min_gene_count": 15,
+    }
+    meta4 = _latest_renderer_meta(env, viz_id)
+    assert meta4["display_filters"] == {"top_n": 3, "min_gene_count": 15}
+    assert meta4["n_visible"] == 2
+    assert [t["pathway"] for t in meta4["terms"]] == ["Pathway C", "Pathway E"]
+    _assert_immutable()
+
+    padj = send_message(
+        env.project_id, content="只显示 padj < 0.005", settings=env.settings
+    )
+    v5 = _record(padj, 5, "DISPLAY_FILTER")
+    assert v5["spec"]["filters"]["display_only"] == {
+        "top_n": 3,
+        "min_gene_count": 15,
+        "max_padj": 0.005,
+    }
+    meta5 = _latest_renderer_meta(env, viz_id)
+    assert meta5["n_visible"] == 1
+    assert [t["pathway"] for t in meta5["terms"]] == ["Pathway C"]
+    _assert_immutable()
+
+    highlight = send_message(
+        env.project_id,
+        content="高亮通路 Pathway A、Pathway C",
+        settings=env.settings,
+    )
+    v6 = _record(highlight, 6, "ANNOTATION_UPDATE")
+    assert v6["spec"]["annotations"] == {
+        "highlight_terms": ["Pathway A", "Pathway C"]
+    }
+    meta6 = _latest_renderer_meta(env, viz_id)
+    assert meta6["highlight_terms"] == ["Pathway A", "Pathway C"]
+    assert meta6["display_filters"] == {
+        "top_n": 3,
+        "min_gene_count": 15,
+        "max_padj": 0.005,
+    }
+    _assert_immutable()
+
+    cleared = send_message(
+        env.project_id,
+        content="clear highlighted pathways",
+        settings=env.settings,
+    )
+    v7 = _record(cleared, 7, "ANNOTATION_UPDATE")
+    assert v7["spec"]["annotations"] == {"highlight_terms": []}
+    meta7 = _latest_renderer_meta(env, viz_id)
+    assert meta7["highlight_terms"] == []
+    assert meta7["display_filters"] == meta6["display_filters"]
+    _assert_immutable()
+
+    assert v1["id"] != v7["id"]
+    latest = _context(env)["latest_visualization"]
+    assert latest["visualization_id"] == viz_id
+    assert latest["current_version_number"] == 7
+    assert calls == []
+
+
+def test_visualization_chart_hint_targeting_and_multi_candidate_clarification(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    _seed_de_result(env)
+    _seed_enrichment_result(env)
+    volcano_turn = _create_via_chat(env)
+    volcano_id = volcano_turn.execution["visualization_id"]
+    volcano_versions = _versions(env, volcano_id)
+    volcano_path = _canonical_path_from_turn(volcano_turn)
+    volcano_bytes = volcano_path.read_bytes()
+
+    enr_turn = send_message(
+        env.project_id, content="画富集点图", settings=env.settings
+    )
+    assert enr_turn.state == "completed", enr_turn.assistant
+    enr_id = enr_turn.execution["visualization_id"]
+
+    hinted = send_message(
+        env.project_id,
+        content="把富集点图高亮通路 Pathway A",
+        settings=env.settings,
+    )
+    assert hinted.state == "completed", hinted.assistant
+    assert hinted.execution["visualization_id"] == enr_id
+    assert hinted.execution["version_number"] == 2
+    assert hinted.execution["operation"] == "ANNOTATION_UPDATE"
+    assert _versions(env, enr_id)[-1]["spec"]["annotations"] == {
+        "highlight_terms": ["Pathway A"]
+    }
+    assert _versions(env, volcano_id) == volcano_versions
+    assert volcano_path.read_bytes() == volcano_bytes
+
+    second = send_message(
+        env.project_id, content="画富集点图", settings=env.settings
+    )
+    assert second.state == "completed", second.assistant
+    enr2_id = second.execution["visualization_id"]
+    assert enr2_id != enr_id
+    enr1_versions = _versions(env, enr_id)
+    enr2_versions = _versions(env, enr2_id)
+
+    with db_base.SessionLocal() as db:
+        delete_project_field(db, env.project_id, "latest_visualization")
+        db.commit()
+
+    asked = send_message(
+        env.project_id,
+        content="把富集点图只显示前 2 个通路",
+        settings=env.settings,
+    )
+    assert asked.state == "interview"
+    assert asked.message_type == "question"
+    assert asked.question
+    assert enr_id in asked.question and enr2_id in asked.question
+    assert volcano_id not in asked.question
+    assert _versions(env, enr_id) == enr1_versions
+    assert _versions(env, enr2_id) == enr2_versions
+    assert _versions(env, volcano_id) == volcano_versions
+
+    chosen = send_message(
+        env.project_id,
+        content=f"把 {enr_id} 只显示前 2 个通路",
+        settings=env.settings,
+    )
+    assert chosen.state == "completed", chosen.assistant
+    assert chosen.execution["visualization_id"] == enr_id
+    assert chosen.execution["version_number"] == 3
+    assert chosen.execution["operation"] == "DISPLAY_FILTER"
+    assert _versions(env, enr_id)[-1]["spec"]["filters"]["display_only"] == {
+        "top_n": 2
+    }
+    assert _versions(env, enr2_id) == enr2_versions
+    assert _versions(env, volcano_id) == volcano_versions
+    assert calls == []

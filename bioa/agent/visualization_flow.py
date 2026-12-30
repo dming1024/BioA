@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -150,6 +151,27 @@ _VISUALIZATION_TEXT_RE = re.compile(
 _GENE_COLUMNS = frozenset({"gene", "geneid", "symbol"})
 _LOGFC_COLUMNS = frozenset({"logfc", "log2foldchange", "lfc"})
 _PADJ_COLUMNS = frozenset({"padj", "fdr", "qvalue"})
+_DE_EXTRA_COLUMNS = frozenset({"pvalue", "pval", "pvalueadj", "adjp"})
+_MATRIX_INPUT_KEYS: tuple[str, ...] = (
+    "normalized_matrix",
+    "expression_matrix",
+    "counts_matrix",
+    "matrix",
+    "counts",
+)
+_ENRICHMENT_PATHWAY_ALIASES = (
+    "pathway", "term", "description", "name", "gene_set", "term_name", "id",
+)
+_ENRICHMENT_GENE_COUNT_ALIASES = (
+    "n_genes", "n_overlap", "gene_count", "count", "overlap_size", "size",
+    "ngenes",
+)
+_ENRICHMENT_FOLD_ALIASES = (
+    "fold_enrichment", "fold", "fold_ratio", "enrichment_factor",
+)
+_ENRICHMENT_PADJ_ALIASES = (
+    "padj", "p_adj", "fdr", "qvalue", "adjusted_pvalue",
+)
 
 _SENTINEL_FALLTHROUGH = object()
 
@@ -351,6 +373,20 @@ def _allowed_roots(
         if text not in allowed:
             allowed.append(text)
     return allowed
+
+
+def _project_allowed_roots(
+    project: Project,
+    roots: Sequence[str] | None,
+    store_root: Path,
+    output_root: Path | None,
+) -> list[str]:
+    base = list(roots or [])
+    data_root = getattr(project, "data_root", None)
+    if data_root is not None and str(data_root).strip():
+        if str(data_root) not in base:
+            base.append(str(data_root))
+    return _allowed_roots(base, store_root, output_root)
 
 
 def _record_latest_visualization(
@@ -727,9 +763,14 @@ def _pick_volcano_artifact(result: Any) -> Any | None:
 
 
 def _candidate_result_ids(
-    db: Session, project: Project, store_root: Path
+    db: Session,
+    project: Project,
+    store_root: Path,
+    *,
+    preferred_skills: Sequence[str] = ("differential_expression",),
 ) -> list[str]:
     ids: list[str] = []
+    preferred = tuple(preferred_skills)
 
     def _add(value: Any) -> None:
         if isinstance(value, str) and value.strip() and value.strip() not in ids:
@@ -739,6 +780,14 @@ def _candidate_result_ids(
             if isinstance(rid, str) and rid.strip() and rid.strip() not in ids:
                 ids.append(rid.strip())
 
+    def _binding_rank(key: str) -> tuple[int, int]:
+        if key.startswith("latest_result_id:"):
+            skill = key.split(":", 1)[1]
+            if skill in preferred:
+                return (0, preferred.index(skill))
+            return (1, 0)
+        return (2, 0)
+
     rows = list_project_context(db, project.id)
     row_values: list[tuple[str, Any]] = []
     for row in rows:
@@ -746,17 +795,8 @@ def _candidate_result_ids(
         raw = getattr(row, "value_json", None)
         value = raw.get("value") if isinstance(raw, dict) else raw
         row_values.append((key, value))
-    # Prefer the DE binding, then other explicit result bindings.
-    for key, value in sorted(
-        row_values,
-        key=lambda item: (
-            0
-            if item[0] == "latest_result_id:differential_expression"
-            else 1
-            if item[0].startswith("latest_result_id:")
-            else 2
-        ),
-    ):
+    # Prefer relevant skill bindings, then other explicit result bindings.
+    for key, value in sorted(row_values, key=lambda item: _binding_rank(item[0])):
         if key.startswith("latest_result_id:") or key in (
             "latest_result_id",
             "last_result_id",
@@ -776,19 +816,17 @@ def _candidate_result_ids(
         index_rows = ArtifactStore(store_root).list_results()
     except Exception:
         index_rows = []
-    de_entries = [
+    preferred_entries = [
         entry
         for entry in reversed(index_rows)
-        if isinstance(entry, dict)
-        and entry.get("skill_name") == "differential_expression"
+        if isinstance(entry, dict) and entry.get("skill_name") in preferred
     ]
     other_entries = [
         entry
         for entry in reversed(index_rows)
-        if isinstance(entry, dict)
-        and entry.get("skill_name") != "differential_expression"
+        if isinstance(entry, dict) and entry.get("skill_name") not in preferred
     ]
-    for entry in de_entries + other_entries:
+    for entry in preferred_entries + other_entries:
         _add(entry.get("result_id"))
     return ids
 
@@ -821,6 +859,254 @@ def _resolve_volcano_source(
         )
         return (result.result_id, data_ref), None
     return None, "未找到已保存的差异分析结果或可用的结果表格，无法创建火山图。"
+
+
+def _resolve_allowed_file(
+    raw_path: Any, allowed_roots: Sequence[str]
+) -> Path | None:
+    if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
+        return None
+    try:
+        candidate = Path(str(raw_path)).resolve()
+    except OSError:
+        return None
+    for root in allowed_roots:
+        try:
+            root_path = Path(str(root)).resolve()
+        except OSError:
+            continue
+        if candidate.is_relative_to(root_path):
+            return candidate if candidate.is_file() else None
+    return None
+
+
+def _sha256_ref(path: Path) -> str | None:
+    hasher = hashlib.sha256()
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                hasher.update(chunk)
+    except OSError:
+        return None
+    return "sha256:" + hasher.hexdigest()
+
+
+def _artifact_matrix_columns_compatible(path: Path) -> bool:
+    try:
+        header, _rows = read_any_table(path, max_rows=1)
+    except (TableIOError, OSError, ValueError):
+        return False
+    if len(header) < 3:
+        return False
+    normalized = [_norm_column(name) for name in header]
+    if normalized[0] not in _GENE_COLUMNS:
+        return False
+    sample_columns = normalized[1:]
+    if any(not name for name in sample_columns):
+        return False
+    return not any(
+        name in _LOGFC_COLUMNS
+        or name in _PADJ_COLUMNS
+        or name in _DE_EXTRA_COLUMNS
+        for name in sample_columns
+    )
+
+
+def _pca_artifact_priority(artifact: Any) -> int:
+    name = str(getattr(artifact, "name", "") or "").strip().lower()
+    if name == "normalized_matrix":
+        return 0
+    if any(token in name for token in ("matrix", "expression", "counts")):
+        return 1
+    kind = getattr(artifact, "artifact_type", None)
+    kind_value = str(getattr(kind, "value", kind) or "").upper()
+    if kind_value == "TABLE":
+        return 2
+    return 3
+
+
+def _pick_pca_artifact(
+    result: Any, allowed_roots: Sequence[str]
+) -> tuple[Any, Path] | None:
+    artifacts = list(getattr(result, "artifacts", None) or [])
+    ordered = sorted(
+        enumerate(artifacts),
+        key=lambda pair: (_pca_artifact_priority(pair[1]), pair[0]),
+    )
+    for _index, artifact in ordered:
+        path = _resolve_allowed_file(
+            getattr(artifact, "file_path", None), allowed_roots
+        )
+        if path is None:
+            continue
+        if _artifact_matrix_columns_compatible(path):
+            return artifact, path
+    return None
+
+
+def _pick_pca_input(
+    result: Any, allowed_roots: Sequence[str]
+) -> tuple[str, Path] | None:
+    provenance = getattr(result, "provenance", None)
+    if not isinstance(provenance, Mapping):
+        return None
+    input_paths = provenance.get("input_paths")
+    if not isinstance(input_paths, Mapping):
+        return None
+    for key in _MATRIX_INPUT_KEYS:
+        if key not in input_paths:
+            continue
+        path = _resolve_allowed_file(input_paths.get(key), allowed_roots)
+        if path is None:
+            continue
+        return key, path
+    return None
+
+
+def _resolve_pca_source(
+    db: Session,
+    project: Project,
+    store_root: Path,
+    output_root: Path | None,
+    roots: Sequence[str] | None,
+) -> tuple[tuple[str, VisualizationDataRef] | None, str | None]:
+    store = ArtifactStore(store_root)
+    allowed = _project_allowed_roots(project, roots, store_root, output_root)
+    for result_id in _candidate_result_ids(
+        db,
+        project,
+        store_root,
+        preferred_skills=("normalize_expression", "explore_data"),
+    ):
+        try:
+            result = store.load_result(result_id)
+        except (FileNotFoundError, OSError, ValueError):
+            continue
+        result_project = getattr(result, "project_id", "") or ""
+        if result_project and result_project != project.id:
+            continue
+        picked_artifact = _pick_pca_artifact(result, allowed)
+        if picked_artifact is not None:
+            artifact, path = picked_artifact
+            content_hash = _sha256_ref(path)
+            if content_hash is None:
+                continue
+            data_ref = VisualizationDataRef(
+                artifact_id=artifact.artifact_id,
+                content_hash=content_hash,
+                name=artifact.name,
+            )
+            return (result.result_id, data_ref), None
+        picked_input = _pick_pca_input(result, allowed)
+        if picked_input is not None:
+            key, path = picked_input
+            content_hash = _sha256_ref(path)
+            if content_hash is None:
+                continue
+            data_ref = VisualizationDataRef(
+                artifact_id=f"input:{key}",
+                content_hash=content_hash,
+                name=key,
+            )
+            return (result.result_id, data_ref), None
+    return (
+        None,
+        "未找到可用的 PCA 矩阵来源（已保存的 normalized_matrix 结果表格或 counts 输入），"
+        "无法创建 PCA 图。",
+    )
+
+
+def _enrichment_artifact_priority(artifact: Any) -> int:
+    name = str(getattr(artifact, "name", "") or "").strip().lower()
+    if name in {"enrichment_result", "enrichment_results", "enrichment_result_table"}:
+        return 0
+    if "enrichment" in name and "result" in name:
+        return 1
+    if "enrichment" in name:
+        return 2
+    kind = getattr(artifact, "artifact_type", None)
+    kind_value = str(getattr(kind, "value", kind) or "").upper()
+    if kind_value == "TABLE":
+        return 3
+    return 4
+
+
+def _artifact_enrichment_columns_compatible(path: Path) -> bool:
+    try:
+        header, _rows = read_any_table(path, max_rows=1)
+    except (TableIOError, OSError, ValueError):
+        return False
+    normalized = {_norm_column(name) for name in header}
+    pathway = {_norm_column(alias) for alias in _ENRICHMENT_PATHWAY_ALIASES}
+    gene_count = {_norm_column(alias) for alias in _ENRICHMENT_GENE_COUNT_ALIASES}
+    fold = {_norm_column(alias) for alias in _ENRICHMENT_FOLD_ALIASES}
+    padj = {_norm_column(alias) for alias in _ENRICHMENT_PADJ_ALIASES}
+    return bool(
+        normalized & pathway
+        and normalized & gene_count
+        and normalized & fold
+        and normalized & padj
+    )
+
+
+def _pick_enrichment_artifact(
+    result: Any, allowed_roots: Sequence[str]
+) -> tuple[Any, Path] | None:
+    artifacts = list(getattr(result, "artifacts", None) or [])
+    ordered = sorted(
+        enumerate(artifacts),
+        key=lambda pair: (_enrichment_artifact_priority(pair[1]), pair[0]),
+    )
+    for _index, artifact in ordered:
+        path = _resolve_allowed_file(
+            getattr(artifact, "file_path", None), allowed_roots
+        )
+        if path is None:
+            continue
+        if _artifact_enrichment_columns_compatible(path):
+            return artifact, path
+    return None
+
+
+def _resolve_enrichment_source(
+    db: Session,
+    project: Project,
+    store_root: Path,
+    output_root: Path | None,
+    roots: Sequence[str] | None,
+) -> tuple[tuple[str, VisualizationDataRef] | None, str | None]:
+    store = ArtifactStore(store_root)
+    allowed = _project_allowed_roots(project, roots, store_root, output_root)
+    for result_id in _candidate_result_ids(
+        db,
+        project,
+        store_root,
+        preferred_skills=("enrichment_analysis",),
+    ):
+        try:
+            result = store.load_result(result_id)
+        except (FileNotFoundError, OSError, ValueError):
+            continue
+        result_project = getattr(result, "project_id", "") or ""
+        if result_project and result_project != project.id:
+            continue
+        picked = _pick_enrichment_artifact(result, allowed)
+        if picked is None:
+            continue
+        artifact, path = picked
+        content_hash = _sha256_ref(path)
+        if content_hash is None:
+            continue
+        data_ref = VisualizationDataRef(
+            artifact_id=artifact.artifact_id,
+            content_hash=content_hash,
+            name=artifact.name,
+        )
+        return (result.result_id, data_ref), None
+    return (
+        None,
+        "未找到已保存的富集分析结果或可用的 enrichment_result 表格，无法创建富集点图。",
+    )
 
 
 def ensure_initial_visualization_for_result(
@@ -943,18 +1229,12 @@ def _handle_create(
     roots: Sequence[str] | None,
 ):
     chart = str(chart_type or "").strip()
-    if chart != "volcano":
+    if chart not in {"volcano", "pca", "enrichment_dotplot"}:
         emit_progress("visualization", "创建图表", detail="暂不支持该图表类型")
-        if chart == "pca":
-            message = (
-                "当前暂不支持从已保存结果直接创建 PCA 图表（PCA 需要矩阵与分组来源），"
-                "未创建任何可视化。"
-            )
-        else:
-            message = (
-                f"当前暂不支持从已保存结果直接创建 {_chart_label(chart)} 图表，"
-                "未创建任何可视化。"
-            )
+        message = (
+            f"当前暂不支持从已保存结果直接创建 {_chart_label(chart)} 图表，"
+            "未创建任何可视化。"
+        )
         return _terminal_result(
             db,
             project,
@@ -963,7 +1243,6 @@ def _handle_create(
             chart_type=chart or None,
         )
 
-    emit_progress("visualization", "创建火山图", detail="从已保存差异分析结果生成 v1")
     store_root, output_root = _project_paths(db, project, settings)
     if output_root is None:
         return _terminal_result(
@@ -973,17 +1252,45 @@ def _handle_create(
             operation="CREATE_VISUALIZATION",
             chart_type=chart,
         )
-    source, error = _resolve_volcano_source(db, project, settings, store_root)
+    allowed = _project_allowed_roots(project, roots, store_root, output_root)
+    if chart == "volcano":
+        emit_progress(
+            "visualization", "创建火山图", detail="从已保存差异分析结果生成 v1"
+        )
+        source, error = _resolve_volcano_source(db, project, settings, store_root)
+        display_name = "火山图"
+        default_error = "未找到已保存的差异分析结果，无法创建火山图。"
+    elif chart == "pca":
+        emit_progress(
+            "visualization",
+            "创建 PCA 图",
+            detail="从已保存结果解析矩阵与分组来源生成 v1",
+        )
+        source, error = _resolve_pca_source(
+            db, project, store_root, output_root, roots
+        )
+        display_name = "PCA 图"
+        default_error = "未找到可用的 PCA 矩阵来源，无法创建 PCA 图。"
+    else:
+        emit_progress(
+            "visualization",
+            "创建富集点图",
+            detail="从已保存富集分析结果生成 v1",
+        )
+        source, error = _resolve_enrichment_source(
+            db, project, store_root, output_root, roots
+        )
+        display_name = "富集点图"
+        default_error = "未找到已保存的富集分析结果，无法创建富集点图。"
     if error or source is None:
         return _terminal_result(
             db,
             project,
-            message=error or "未找到已保存的差异分析结果，无法创建火山图。",
+            message=error or default_error,
             operation="CREATE_VISUALIZATION",
             chart_type=chart,
         )
     result_id, data_ref = source
-    allowed = _allowed_roots(roots, store_root, output_root)
     db.commit()
     try:
         viz, version = create_visualization_from_result(
@@ -991,7 +1298,7 @@ def _handle_create(
             project_id=project.id,
             store_root=store_root,
             output_root=output_root,
-            chart_type="volcano",
+            chart_type=chart,
             data_ref=data_ref,
             analysis_result_id=result_id,
             user_request=content,
@@ -1002,12 +1309,18 @@ def _handle_create(
         return _terminal_result(
             db,
             project,
-            message=f"创建火山图失败：{exc}",
+            message=f"创建{display_name}失败：{exc}",
             operation="CREATE_VISUALIZATION",
             chart_type=chart,
         )
     viz = versioning.get_visualization(db, viz.id)
-    prefix = f"已创建火山图可视化 {viz.id}（v1），来源分析结果 {result_id}。"
+    if chart == "volcano":
+        prefix = f"已创建火山图可视化 {viz.id}（v1），来源分析结果 {result_id}。"
+    else:
+        prefix = (
+            f"已创建 {display_name} 可视化 {viz.id}（v1），"
+            f"来源分析结果 {result_id}。"
+        )
     return _success_result(
         db,
         project,
@@ -2682,26 +2995,46 @@ def _looks_like_analysis_request(text: str) -> bool:
 def requests_visualization_control(
     db: Session, project_id: str, content: str | None
 ) -> bool:
-    """True for LIST/RESTORE/EXPORT controls when the project has WP2 charts.
+    """True for visualization control/update turns when the project has WP2 charts.
 
     Used by project_chat's terminal-image branch so phrases such as
-    "查看图表历史" reach the visualization flow when an actual visualization
-    exists, without changing behavior for legacy projects.
+    "查看图表历史", "把富集点图只显示前 2 个通路" or chart-targeted updates
+    reach the visualization flow when an actual visualization exists, without
+    changing behavior for legacy projects or plain "show me the figure" turns.
     """
     text = (content or "").strip()
     if not text:
         return False
     try:
-        intent = parse_visualization_intent(text, chart_type="volcano")
-    except (VisualizationError, ValueError):
+        all_viz = versioning.list_visualizations(db, project_id=project_id)
+    except Exception:
         return False
-    if intent.control not in (
+    control_types = (
         VisualizationControl.LIST_VERSIONS,
         VisualizationControl.RESTORE_VERSION,
         VisualizationControl.EXPORT,
-    ):
-        return False
+    )
     try:
-        return bool(versioning.list_visualizations(db, project_id=project_id))
-    except Exception:
+        intent = parse_visualization_intent(text, chart_type="volcano")
+    except (VisualizationError, ValueError):
+        intent = None
+    if intent is not None and intent.control in control_types:
+        return bool(all_viz)
+    if not all_viz:
         return False
+    chart_hint = _detect_chart_hint(text)
+    probe, _chart_type = _probe_intent(
+        text, [viz.chart_type for viz in all_viz], chart_hint
+    )
+    if probe is None:
+        return False
+    if probe.control in (
+        VisualizationControl.LIST_VERSIONS,
+        VisualizationControl.RESTORE_VERSION,
+        VisualizationControl.EXPORT,
+        VisualizationControl.CREATE_VISUALIZATION,
+    ):
+        return True
+    return (
+        probe.operation in EXECUTABLE_OPERATIONS and not probe.needs_clarification
+    )

@@ -1503,6 +1503,181 @@ def _parse_pca_intent(
     )
 
 
+# --- enrichment deterministic patterns (WP2-D) -----------------------------
+
+_ENRICHMENT_TOP_N_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:只?显示|仅显示|展示|保留|查看|"
+        r"(?<![a-z])show(?![a-z])|(?<![a-z])display(?![a-z]))?"
+        r"\s*前\s*(\d+)\s*个?\s*(?:通路|pathways?|terms?)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:(?<![a-z])show(?![a-z])\s+|(?<![a-z])display(?![a-z])\s+)?"
+        r"(?<![a-z])top\s*(\d+)\s*(?:个\s*)?(?:通路|pathways?|terms?)",
+        re.IGNORECASE,
+    ),
+)
+_ENRICHMENT_MIN_GENE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"至少\s*(\d+)\s*个?\s*基因", re.IGNORECASE),
+    re.compile(
+        r"基因(?:数|数量|数目)?\s*(?:至少|不少于|不低于|>=|≥)\s*(\d+)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z])at\s+least\s+(\d+)\s+genes?(?![a-z])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z])min(?:imum)?(?:_|\s+)gene(?:_|\s+)count\s*"
+        r"(?:>=|≥|of|=|:)?\s*(\d+)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z])min(?:imum)?\s+(\d+)\s+genes?(?![a-z])",
+        re.IGNORECASE,
+    ),
+)
+_ENRICHMENT_CLEAR_HIGHLIGHT_RE = re.compile(
+    r"(?:取消|去掉|清除|移除|停止|关闭|不要)\s*(?:所有\s*)?"
+    r"(?:通路\s*(?:的)?\s*)?(?:高亮|标注|标记|标出|highlight)"
+    r"\s*(?:通路|pathways?|terms?)?|"
+    r"(?:取消|去掉|清除|移除|停止|关闭|不要)\s*(?:所有\s*)?"
+    r"(?:高亮|标注|标记|标出)\s*(?:通路|pathways?|terms?)|"
+    r"(?<![a-z])unhighlight(?![a-z])"
+    r"(?:\s+(?:the\s+)?(?:highlighted\s+)?(?:pathways?|terms?))?|"
+    r"(?<![a-z])(?:clear|remove|reset)(?![a-z])\s+"
+    r"(?:the\s+)?(?:highlighted\s+|pathway\s+|term\s+)*"
+    r"(?:highlights?|pathways?|terms?)"
+    r"(?:\s+(?:highlights?|pathways?|terms?))?",
+    re.IGNORECASE,
+)
+_ENRICHMENT_HIGHLIGHT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"(?:只标记|仅标记|只高亮|仅高亮|只标注|仅标注|高亮|标记|标注|标出|"
+        r"(?<![a-z])highlight(?![a-z])|(?<![a-z])mark(?![a-z])|"
+        r"(?<![a-z])label(?![a-z])|(?<![a-z])annotate(?![a-z]))"
+        r"\s*(?:一下)?\s*(?:通路|pathways?|terms?)"
+        r"\s*(?:[:：]|为|是|of|named|with)?\s*"
+        r"([^\n。！？!?]+)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:把|将)\s*(?:通路|pathways?|terms?)\s+"
+        r"([^\n。！？!?]+?)\s*"
+        r"(?:高亮|标注|标记|标出|(?<![a-z])highlight(?![a-z]))(?:\s*一下)?",
+        re.IGNORECASE,
+    ),
+)
+_ENRICHMENT_TERM_SPLIT_RE = re.compile(
+    r"\s*(?:[,，、;；]|和|与|及|\band\b)\s*", re.IGNORECASE
+)
+
+
+def _extract_enrichment_display_patch(
+    lowered: str,
+) -> tuple[dict[str, Any], str]:
+    patch: dict[str, Any] = {}
+    spans: list[tuple[int, int]] = []
+    for patterns, path in (
+        (_ENRICHMENT_TOP_N_PATTERNS, "filters.display_only.top_n"),
+        (_ENRICHMENT_MIN_GENE_PATTERNS, "filters.display_only.min_gene_count"),
+    ):
+        for pattern in patterns:
+            match = pattern.search(lowered)
+            if match is None:
+                continue
+            patch[path] = int(match.group(1))
+            spans.append((match.start(), match.end()))
+            break
+    if not spans:
+        return patch, lowered
+    masked = list(lowered)
+    for start, end in spans:
+        for index in range(start, end):
+            masked[index] = " "
+    return patch, "".join(masked)
+
+
+def _normalize_enrichment_terms(raw_chunk: str) -> list[str]:
+    terms: list[str] = []
+    for token in _ENRICHMENT_TERM_SPLIT_RE.split(raw_chunk):
+        cleaned = token.strip().strip("\"'“”‘’ .;:，。；：")
+        if not cleaned or cleaned in terms:
+            continue
+        terms.append(cleaned)
+    return terms
+
+
+def _extract_enrichment_annotation_patch(raw: str) -> dict[str, Any]:
+    if _ENRICHMENT_CLEAR_HIGHLIGHT_RE.search(raw):
+        return {"annotations.highlight_terms": []}
+    for pattern in _ENRICHMENT_HIGHLIGHT_PATTERNS:
+        match = pattern.search(raw)
+        if match is None:
+            continue
+        terms = _normalize_enrichment_terms(match.group(1))
+        if terms:
+            return {"annotations.highlight_terms": terms}
+    return {}
+
+
+def _finish_enrichment_intent(
+    raw: str,
+    meta: dict[str, Any],
+    *,
+    threshold_intent: VisualizationIntent | None,
+    display_patch: dict[str, Any],
+) -> VisualizationIntent | None:
+    annotation_patch = _extract_enrichment_annotation_patch(raw)
+    if threshold_intent is not None:
+        if threshold_intent.needs_clarification:
+            return threshold_intent
+        if threshold_intent.operation is VisualizationOperation.DISPLAY_FILTER:
+            if annotation_patch:
+                return _intent_with_meta(
+                    meta,
+                    needs_clarification=True,
+                    clarification_question=_CLARIFICATION_MIXED,
+                )
+            patch = dict(threshold_intent.patch or {})
+            patch.update(display_patch)
+            if patch == dict(threshold_intent.patch or {}):
+                return threshold_intent
+            return _intent_with_meta(
+                meta,
+                operation=VisualizationOperation.DISPLAY_FILTER,
+                patch=patch,
+            )
+        if threshold_intent.operation is VisualizationOperation.ANNOTATION_UPDATE:
+            if display_patch or annotation_patch:
+                return _intent_with_meta(
+                    meta,
+                    needs_clarification=True,
+                    clarification_question=_CLARIFICATION_MIXED,
+                )
+        return threshold_intent
+    if display_patch and annotation_patch:
+        return _intent_with_meta(
+            meta,
+            needs_clarification=True,
+            clarification_question=_CLARIFICATION_MIXED,
+        )
+    if display_patch:
+        return _intent_with_meta(
+            meta,
+            operation=VisualizationOperation.DISPLAY_FILTER,
+            patch=display_patch,
+        )
+    if annotation_patch:
+        return _intent_with_meta(
+            meta,
+            operation=VisualizationOperation.ANNOTATION_UPDATE,
+            patch=annotation_patch,
+        )
+    return None
+
+
 # --- public parser ---------------------------------------------------------
 
 
@@ -1564,7 +1739,22 @@ def parse_visualization_intent(
             chart_type=chart_type,
         )
 
-    threshold_intent = _parse_threshold_intent(lowered, meta)
+    threshold_lowered = lowered
+    enrichment_display: dict[str, Any] = {}
+    if chart_type == "enrichment_dotplot":
+        enrichment_display, threshold_lowered = _extract_enrichment_display_patch(
+            lowered
+        )
+    threshold_intent = _parse_threshold_intent(threshold_lowered, meta)
+    if chart_type == "enrichment_dotplot":
+        enrichment_intent = _finish_enrichment_intent(
+            raw,
+            meta,
+            threshold_intent=threshold_intent,
+            display_patch=enrichment_display,
+        )
+        if enrichment_intent is not None:
+            return validate_intent(enrichment_intent, chart_type=chart_type)
     if threshold_intent is not None:
         return validate_intent(threshold_intent, chart_type=chart_type)
 

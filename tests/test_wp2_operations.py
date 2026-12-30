@@ -2522,3 +2522,169 @@ def test_wp2d_conversational_phrases_parse_deterministically():
         assert bare.control is None, text
         assert bare.patch == {}, text
         assert bare.clarification_question, text
+
+
+def test_enrichment_intent_parser_display_filters_and_highlights():
+    # top-N display filter (Chinese and English variants).
+    for text in ("显示前 10 个通路", "top 10 pathways"):
+        intent = parse_visualization_intent(text, chart_type="enrichment_dotplot")
+        assert intent.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert intent.needs_clarification is False, text
+        assert intent.control is None, text
+        assert intent.patch == {"filters.display_only.top_n": 10}, text
+    for text in ("只显示前 5 个通路", "show top 5 pathways"):
+        intent = parse_visualization_intent(text, chart_type="enrichment_dotplot")
+        assert intent.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert intent.patch == {"filters.display_only.top_n": 5}, text
+
+    # min gene count (Chinese and English variants).
+    for text in (
+        "至少 5 个基因",
+        "基因数至少 5",
+        "min gene count 5",
+        "at least 5 genes",
+    ):
+        intent = parse_visualization_intent(text, chart_type="enrichment_dotplot")
+        assert intent.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert intent.needs_clarification is False, text
+        assert intent.patch == {"filters.display_only.min_gene_count": 5}, text
+
+    # padj display filter keeps mapping to max_padj.
+    for text in ("只显示 padj < 0.01", "show only padj below 0.01"):
+        intent = parse_visualization_intent(text, chart_type="enrichment_dotplot")
+        assert intent.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert intent.patch == {"filters.display_only.max_padj": 0.01}, text
+
+    # padj + min gene count in one request merge into a single patch.
+    for text in (
+        "只显示 padj < 0.01 且至少 5 个基因",
+        "至少 5 个基因，只显示 padj < 0.01",
+    ):
+        intent = parse_visualization_intent(text, chart_type="enrichment_dotplot")
+        assert intent.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert intent.needs_clarification is False, text
+        assert intent.patch == {
+            "filters.display_only.max_padj": 0.01,
+            "filters.display_only.min_gene_count": 5,
+        }, text
+    merged = parse_visualization_intent(
+        "显示前 10 个通路 且至少 5 个基因", chart_type="enrichment_dotplot"
+    )
+    assert merged.operation is VisualizationOperation.DISPLAY_FILTER
+    assert merged.patch == {
+        "filters.display_only.top_n": 10,
+        "filters.display_only.min_gene_count": 5,
+    }
+
+    # Pathway highlight terms (replace list, normalized + deduplicated).
+    for text, expected in (
+        (
+            "高亮通路 Pathway A、Pathway B",
+            ["Pathway A", "Pathway B"],
+        ),
+        ("只标记通路 X 和 Y", ["X", "Y"]),
+        (
+            "highlight pathways Pathway A, Pathway B",
+            ["Pathway A", "Pathway B"],
+        ),
+        ("highlight pathway Pathway A", ["Pathway A"]),
+        ("高亮通路  Pathway A 、 Pathway A ", ["Pathway A"]),
+    ):
+        intent = parse_visualization_intent(text, chart_type="enrichment_dotplot")
+        assert intent.operation is VisualizationOperation.ANNOTATION_UPDATE, text
+        assert intent.needs_clarification is False, text
+        assert intent.patch == {"annotations.highlight_terms": expected}, text
+    for text in ("取消通路高亮", "clear highlighted pathways"):
+        cleared = parse_visualization_intent(text, chart_type="enrichment_dotplot")
+        assert cleared.operation is VisualizationOperation.ANNOTATION_UPDATE, text
+        assert cleared.patch == {"annotations.highlight_terms": []}, text
+
+    # Generic gene highlight (no pathway term cue) is not hijacked on enrichment.
+    for text in ("highlight TP53", "高亮 TP53"):
+        with pytest.raises(VisualizationPatchError):
+            parse_visualization_intent(text, chart_type="enrichment_dotplot")
+
+
+def test_enrichment_intent_validation_create_commands_and_no_regressions():
+    for text, chart in (
+        ("画 PCA 图", "pca"),
+        ("生成 PCA 图", "pca"),
+        ("plot PCA", "pca"),
+        ("create a PCA plot", "pca"),
+        ("画富集点图", "enrichment_dotplot"),
+        ("生成富集点图", "enrichment_dotplot"),
+        ("plot enrichment dotplot", "enrichment_dotplot"),
+        ("create enrichment dotplot", "enrichment_dotplot"),
+    ):
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.control is VisualizationControl.CREATE_VISUALIZATION, text
+        assert intent.operation is None, text
+        assert intent.target_chart_type == chart, text
+        assert intent.patch == {}, text
+
+    # Enrichment-only paths pass validation on enrichment and are rejected on
+    # volcano/PCA by the operations allowlist.
+    enrichment_intents = (
+        VisualizationIntent(
+            operation=VisualizationOperation.DISPLAY_FILTER,
+            patch={"filters.display_only.top_n": 5},
+        ),
+        VisualizationIntent(
+            operation=VisualizationOperation.DISPLAY_FILTER,
+            patch={"filters.display_only.min_gene_count": 2},
+        ),
+        VisualizationIntent(
+            operation=VisualizationOperation.ANNOTATION_UPDATE,
+            patch={"annotations.highlight_terms": ["Pathway A"]},
+        ),
+    )
+    for intent in enrichment_intents:
+        validated = validate_intent(intent, chart_type="enrichment_dotplot")
+        assert validated.patch == intent.patch
+        for chart_type in ("volcano", "pca"):
+            with pytest.raises(VisualizationPatchError):
+                validate_intent(intent, chart_type=chart_type)
+
+    # Existing volcano deterministic outputs are unchanged.
+    volcano_filter = parse_visualization_intent(
+        "只显示 padj < 0.01 的点", chart_type="volcano"
+    )
+    assert volcano_filter.operation is VisualizationOperation.DISPLAY_FILTER
+    assert volcano_filter.patch == {"filters.display_only.max_padj": 0.01}
+    volcano_ref = parse_visualization_intent(
+        "把阈值线改到 0.01", chart_type="volcano"
+    )
+    assert volcano_ref.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert volcano_ref.patch == {
+        "annotations.reference_lines.padj_threshold": 0.01
+    }
+    volcano_hl = parse_visualization_intent("只标记 TP53", chart_type="volcano")
+    assert volcano_hl.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert volcano_hl.patch == {"annotations.highlight_genes": ["TP53"]}
+    volcano_title = parse_visualization_intent(
+        "把标题改成 火山标题", chart_type="volcano"
+    )
+    assert volcano_title.operation is VisualizationOperation.STYLE_UPDATE
+    assert volcano_title.patch == {"style.title": "火山标题"}
+
+    # Existing PCA deterministic outputs are unchanged.
+    pca_groups = parse_visualization_intent(
+        "只显示 Cancer 组的样本", chart_type="pca"
+    )
+    assert pca_groups.operation is VisualizationOperation.DISPLAY_FILTER
+    assert pca_groups.patch == {"filters.display_only.groups": ["Cancer"]}
+    pca_hl = parse_visualization_intent(
+        "高亮样本 S1 和 S2", chart_type="pca"
+    )
+    assert pca_hl.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert pca_hl.patch == {
+        "annotations.highlight_samples": ["S1", "S2"]
+    }
+    pca_labels = parse_visualization_intent("隐藏样本标签", chart_type="pca")
+    assert pca_labels.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert pca_labels.patch == {"annotations.show_labels": False}
+    pca_title = parse_visualization_intent(
+        "把标题改成 PCA标题", chart_type="pca"
+    )
+    assert pca_title.operation is VisualizationOperation.STYLE_UPDATE
+    assert pca_title.patch == {"style.title": "PCA标题"}
