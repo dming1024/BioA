@@ -130,6 +130,8 @@ class VisualizationAnnotations(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     highlight_genes: list[str] = Field(default_factory=list)
+    highlight_samples: list[str] = Field(default_factory=list)
+    show_labels: bool | None = None
     top_n_up: int | None = None
     top_n_down: int | None = None
     reference_lines: ReferenceLines | None = None
@@ -151,6 +153,35 @@ class VisualizationAnnotations(BaseModel):
                 seen.add(gene)
                 out.append(gene)
         return out
+
+    @field_validator("highlight_samples", mode="before")
+    @classmethod
+    def _highlight_samples(cls, value: Any) -> list[str]:
+        if not isinstance(value, (list, tuple)):
+            raise ValueError(
+                "highlight_samples must be a list of non-empty strings"
+            )
+        out: list[str] = []
+        seen: set[str] = set()
+        for token in value:
+            if not isinstance(token, str):
+                raise ValueError("highlight_samples entries must be strings")
+            sample = token.strip()
+            if not sample:
+                raise ValueError("highlight_samples entries must be non-empty")
+            if sample not in seen:
+                seen.add(sample)
+                out.append(sample)
+        return out
+
+    @field_validator("show_labels", mode="before")
+    @classmethod
+    def _show_labels(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, bool):
+            raise ValueError("show_labels must be a boolean or None")
+        return value
 
     @field_validator("top_n_up", "top_n_down", mode="before")
     @classmethod

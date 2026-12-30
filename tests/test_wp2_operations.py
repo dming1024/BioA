@@ -249,6 +249,10 @@ def test_allowed_patch_paths_volcano_and_style_vocab_only_from_presentation_styl
 
     assert allowed_patch_paths("pca") == {
         p for p in paths if p.startswith("style.")
+    } | {
+        "filters.display_only.groups",
+        "annotations.highlight_samples",
+        "annotations.show_labels",
     }
     with pytest.raises(VisualizationPatchError):
         allowed_patch_paths("not-a-chart")
@@ -2123,3 +2127,305 @@ def test_cancel_highlight_scientific_notation_and_shared_threshold_value():
         "annotations.reference_lines.padj_threshold": 0.01,
         "annotations.reference_lines.logfc_threshold": 2.0,
     }
+
+
+# --- WP2-C2 Task 1: PCA spec/allowlist/intent extensions ---
+
+
+def test_pca_annotations_and_filters_spec_validation():
+    valid = _valid_spec(
+        chart_type="pca",
+        annotations={"highlight_samples": [" S1 ", "S2", "S1"], "show_labels": False},
+        filters={"display_only": {"groups": ["Cancer", "Benign"]}},
+    )
+    assert spec_issues(valid) == []
+    assert validate_visualization_spec(valid) is valid
+    assert validate_visualization_spec(
+        _valid_spec_payload(
+            chart_type="pca",
+            annotations={
+                "highlight_samples": ["S1", "S2"],
+                "show_labels": False,
+            },
+            filters={"display_only": {"groups": ["Cancer", "Benign"]}},
+        )
+    )
+
+    annotations = VisualizationAnnotations.model_validate(
+        {"highlight_samples": [" S1 ", "S2", "S1"], "show_labels": False}
+    )
+    assert annotations.highlight_samples == ["S1", "S2"]
+    assert annotations.show_labels is False
+    assert (
+        VisualizationAnnotations.model_validate(
+            {"highlight_samples": []}
+        ).highlight_samples
+        == []
+    )
+    assert VisualizationAnnotations.model_validate({}).show_labels is None
+    assert (
+        VisualizationAnnotations.model_validate(
+            {"show_labels": True}
+        ).show_labels
+        is True
+    )
+
+    for bad_annotations in (
+        {"highlight_samples": [""]},
+        {"highlight_samples": ["S1", "   "]},
+        {"highlight_samples": ["S1", 1]},
+        {"highlight_samples": "S1"},
+        {"show_labels": "false"},
+        {"show_labels": "true"},
+        {"show_labels": 1},
+    ):
+        with pytest.raises(ValidationError):
+            VisualizationAnnotations.model_validate(bad_annotations)
+        bad = _valid_spec(chart_type="pca", annotations=bad_annotations)
+        assert spec_issues(bad), bad_annotations
+        with pytest.raises(VisualizationSpecError):
+            validate_visualization_spec(bad)
+
+    for bad_groups in ("Cancer", [""], ["   "], [], [1], [True], ("Cancer",)):
+        bad = _valid_spec(
+            chart_type="pca",
+            filters={"display_only": {"groups": bad_groups}},
+        )
+        assert spec_issues(bad), bad_groups
+        with pytest.raises(VisualizationSpecError):
+            validate_visualization_spec(bad)
+
+
+def test_pca_patch_allowlist_and_validation():
+    pca_paths = allowed_patch_paths("pca")
+    volcano_paths = allowed_patch_paths("volcano")
+    style_paths = {p for p in volcano_paths if p.startswith("style.")}
+    assert pca_paths == style_paths | {
+        "filters.display_only.groups",
+        "annotations.highlight_samples",
+        "annotations.show_labels",
+    }
+    assert "filters.display_only.max_padj" not in pca_paths
+    assert "filters.display_only.min_abs_logfc" not in pca_paths
+    assert "annotations.reference_lines.padj_threshold" not in pca_paths
+    assert "annotations.reference_lines.logfc_threshold" not in pca_paths
+    assert "annotations.highlight_genes" not in pca_paths
+    assert "annotations.top_n_up" not in pca_paths
+    assert "annotations.top_n_down" not in pca_paths
+
+    raw_groups = ["Cancer", "Cancer", "Benign"]
+    snapshot = list(raw_groups)
+    assert validate_patch(
+        "DISPLAY_FILTER",
+        chart_type="pca",
+        patch={"filters.display_only.groups": raw_groups},
+    ) == {"filters.display_only.groups": ["Cancer", "Benign"]}
+    assert raw_groups == snapshot
+
+    assert validate_patch(
+        "ANNOTATION_UPDATE",
+        chart_type="pca",
+        patch={
+            "annotations.highlight_samples": [" S1 ", "S1", "S2"],
+            "annotations.show_labels": False,
+        },
+    ) == {
+        "annotations.highlight_samples": ["S1", "S2"],
+        "annotations.show_labels": False,
+    }
+    assert validate_patch(
+        "ANNOTATION_UPDATE",
+        chart_type="pca",
+        patch={"annotations.highlight_samples": []},
+    ) == {"annotations.highlight_samples": []}
+    assert validate_patch(
+        "ANNOTATION_UPDATE",
+        chart_type="pca",
+        patch={"annotations.show_labels": True},
+    ) == {"annotations.show_labels": True}
+
+    for bad in (
+        [],
+        "Cancer",
+        ["Cancer", ""],
+        ["Cancer", "   "],
+        ["Cancer", 1],
+        ["Cancer", True],
+        ("Cancer",),
+        None,
+    ):
+        with pytest.raises(VisualizationPatchError):
+            validate_patch(
+                "DISPLAY_FILTER",
+                chart_type="pca",
+                patch={"filters.display_only.groups": bad},
+            )
+    for bad in ([""], ["S1", "  "], ["S1", 1], "S1", ("S1",)):
+        with pytest.raises(VisualizationPatchError):
+            validate_patch(
+                "ANNOTATION_UPDATE",
+                chart_type="pca",
+                patch={"annotations.highlight_samples": bad},
+            )
+    for bad in ("false", "true", 1, 0):
+        with pytest.raises(VisualizationPatchError):
+            validate_patch(
+                "ANNOTATION_UPDATE",
+                chart_type="pca",
+                patch={"annotations.show_labels": bad},
+            )
+
+    # volcano-only paths rejected on pca
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "DISPLAY_FILTER",
+            chart_type="pca",
+            patch={"filters.display_only.max_padj": 0.05},
+        )
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "ANNOTATION_UPDATE",
+            chart_type="pca",
+            patch={"annotations.highlight_genes": ["TP53"]},
+        )
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "ANNOTATION_UPDATE",
+            chart_type="pca",
+            patch={"annotations.reference_lines.padj_threshold": 0.01},
+        )
+    # pca-only paths rejected on volcano
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "DISPLAY_FILTER",
+            chart_type="volcano",
+            patch={"filters.display_only.groups": ["Cancer"]},
+        )
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "ANNOTATION_UPDATE",
+            chart_type="volcano",
+            patch={"annotations.highlight_samples": ["S1"]},
+        )
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "ANNOTATION_UPDATE",
+            chart_type="volcano",
+            patch={"annotations.show_labels": False},
+        )
+    # operation mismatch
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "ANNOTATION_UPDATE",
+            chart_type="pca",
+            patch={"filters.display_only.groups": ["Cancer"]},
+        )
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "DISPLAY_FILTER",
+            chart_type="pca",
+            patch={"annotations.highlight_samples": ["S1"]},
+        )
+    with pytest.raises(VisualizationPatchError):
+        validate_patch(
+            "STYLE_UPDATE",
+            chart_type="pca",
+            patch={"filters.display_only.groups": ["Cancer"]},
+        )
+
+    spec = _valid_spec(chart_type="pca")
+    filtered = apply_patch(
+        spec,
+        {"filters.display_only.groups": ["Cancer", "Cancer", "Benign"]},
+        operation="DISPLAY_FILTER",
+    )
+    assert filtered.filters.display_only == {"groups": ["Cancer", "Benign"]}
+    annotated = apply_patch(
+        filtered,
+        {
+            "annotations.highlight_samples": ["S1", "S2"],
+            "annotations.show_labels": False,
+        },
+        operation="ANNOTATION_UPDATE",
+    )
+    assert annotated.annotations == {
+        "highlight_samples": ["S1", "S2"],
+        "show_labels": False,
+    }
+    assert spec.filters.display_only == {}
+    assert spec.annotations == {}
+
+
+def test_pca_intent_parser_groups_highlight_labels():
+    for text, expected in (
+        ("只显示 Cancer 组的样本", ["Cancer"]),
+        ("只保留 Cancer 和 Benign 组", ["Cancer", "Benign"]),
+        ("只看 Cancer/DCIS 样本", ["Cancer", "DCIS"]),
+    ):
+        intent = parse_visualization_intent(text, chart_type="pca")
+        assert intent.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert intent.needs_clarification is False, text
+        assert intent.control is None, text
+        assert intent.patch == {"filters.display_only.groups": expected}, text
+        assert intent.raw_user_request == text
+
+    for text, expected in (
+        ("只标记样本 S1、S2", ["S1", "S2"]),
+        ("高亮样本 S1 和 S2", ["S1", "S2"]),
+    ):
+        intent = parse_visualization_intent(text, chart_type="pca")
+        assert intent.operation is VisualizationOperation.ANNOTATION_UPDATE, text
+        assert intent.needs_clarification is False, text
+        assert intent.patch == {"annotations.highlight_samples": expected}, text
+
+    cleared = parse_visualization_intent("取消样本标注", chart_type="pca")
+    assert cleared.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert cleared.needs_clarification is False
+    assert cleared.patch == {"annotations.highlight_samples": []}
+
+    for text in ("隐藏样本标签", "不显示样本名称"):
+        hidden = parse_visualization_intent(text, chart_type="pca")
+        assert hidden.operation is VisualizationOperation.ANNOTATION_UPDATE, text
+        assert hidden.needs_clarification is False, text
+        assert hidden.patch == {"annotations.show_labels": False}, text
+
+    shown = parse_visualization_intent("显示样本标签", chart_type="pca")
+    assert shown.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert shown.needs_clarification is False
+    assert shown.patch == {"annotations.show_labels": True}
+
+    # existing volcano parsing unchanged
+    assert parse_visualization_intent(
+        "把阈值线改到 0.01", chart_type="volcano"
+    ).patch == {"annotations.reference_lines.padj_threshold": 0.01}
+    assert parse_visualization_intent(
+        "只标记 TP53", chart_type="volcano"
+    ).patch == {"annotations.highlight_genes": ["TP53"]}
+    assert parse_visualization_intent(
+        "只显示 padj < 0.01 的点", chart_type="volcano"
+    ).patch == {"filters.display_only.max_padj": 0.01}
+
+    # volcano-only paths on pca are rejected by validate_intent
+    with pytest.raises(VisualizationPatchError):
+        parse_visualization_intent("把阈值线改到 0.01", chart_type="pca")
+    with pytest.raises(VisualizationPatchError):
+        parse_visualization_intent("只标记 TP53", chart_type="pca")
+
+    # parse -> validate -> apply chain for pca
+    spec = _valid_spec(chart_type="pca")
+    groups_intent = parse_visualization_intent(
+        "只显示 Cancer 组的样本", chart_type="pca"
+    )
+    filtered = apply_intent(spec, groups_intent)
+    assert filtered.filters.display_only == {"groups": ["Cancer"]}
+    highlight_intent = parse_visualization_intent(
+        "只标记样本 S1、S2", chart_type="pca"
+    )
+    highlighted = apply_intent(filtered, highlight_intent)
+    assert highlighted.annotations["highlight_samples"] == ["S1", "S2"]
+    labels_intent = parse_visualization_intent("隐藏样本标签", chart_type="pca")
+    hidden = apply_intent(highlighted, labels_intent)
+    assert hidden.annotations["show_labels"] is False
+    assert hidden.annotations["highlight_samples"] == ["S1", "S2"]
+    assert spec.annotations == {}
+    assert spec.filters.display_only == {}

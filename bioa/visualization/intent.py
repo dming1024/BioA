@@ -1320,6 +1320,175 @@ def _extract_annotation_patch(
     return patch
 
 
+# --- PCA deterministic patterns (WP2-C2) -----------------------------------
+
+_PCA_GROUP_CUE_SOURCE = (
+    r"只显示|仅显示|只看|只保留|仅保留|"
+    r"筛选(?:出|掉)?|过滤(?:出|掉)?|"
+    r"(?<![a-z])show\s+only(?![a-z])|"
+    r"(?<![a-z])only\s+show(?![a-z])|"
+    r"(?<![a-z])filter\s+to(?![a-z])"
+)
+_PCA_GROUP_CUE_RE = re.compile(_PCA_GROUP_CUE_SOURCE, re.IGNORECASE)
+_PCA_GROUP_TRAILER_RE = re.compile(
+    r"(?:\s*(?:的\s*)?(?:分组|组|样本|"
+    r"(?<![a-z])groups?(?![a-z])|(?<![a-z])samples?(?![a-z])))+"
+    r"\s*(?:的\s*)?(?:样本|(?<![a-z])samples?(?![a-z]))?\s*$",
+    re.IGNORECASE,
+)
+_PCA_TOKEN_SPLIT_RE = re.compile(
+    r"\s*(?:[,，、/;；]|和|与|及|\band\b)\s*", re.IGNORECASE
+)
+_PCA_GROUP_TOKEN_RE = re.compile(
+    r"[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]*"
+)
+_PCA_GROUP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "组", "分组", "样本", "样本组", "点", "标签", "样本标签", "的",
+        "sample", "samples", "group", "groups", "the", "only", "and",
+    }
+)
+_PCA_SAMPLE_TOKEN = r"[A-Za-z0-9][A-Za-z0-9_.-]*"
+_PCA_SAMPLE_SEP = r"(?:\s*(?:[,，、/;；]|和|与|及|\band\b)\s*)"
+_PCA_SAMPLE_LIST = (
+    rf"({_PCA_SAMPLE_TOKEN}(?:{_PCA_SAMPLE_SEP}{_PCA_SAMPLE_TOKEN})*)"
+)
+_PCA_SAMPLE_CUE = r"(?:样本|(?<![a-z])samples?(?![a-z]))"
+_PCA_HIGHLIGHT_VERB = (
+    r"(?:只标记|仅标记|标记|标注|高亮|标出|"
+    r"(?<![a-z])highlight(?![a-z])|(?<![a-z])label(?![a-z])|"
+    r"(?<![a-z])mark(?![a-z]))"
+)
+_PCA_HIGHLIGHT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        rf"{_PCA_HIGHLIGHT_VERB}\s*(?:一下)?\s*{_PCA_SAMPLE_CUE}\s*"
+        rf"{_PCA_SAMPLE_LIST}",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"{_PCA_HIGHLIGHT_VERB}\s*(?:一下)?\s*{_PCA_SAMPLE_LIST}\s*"
+        rf"{_PCA_SAMPLE_CUE}",
+        re.IGNORECASE,
+    ),
+)
+_PCA_CLEAR_HIGHLIGHT_RE = re.compile(
+    r"(?:取消|去掉|不要|清除|移除|停止|关闭)\s*(?:样本\s*)?"
+    r"(?:标注|标记|高亮|标出|highlight)|"
+    r"(?<![a-z])unhighlight(?![a-z])|"
+    r"(?<![a-z])clear\s+(?:sample\s+)?highlights?(?![a-z])|"
+    r"(?<![a-z])no\s+sample\s+highlights?(?![a-z])",
+    re.IGNORECASE,
+)
+_PCA_HIDE_LABELS_RE = re.compile(
+    r"(?:隐藏掉?|不显示|不要显示|别显示|关闭|去掉|取消|hide)\s*"
+    r"(?:样本\s*|samples?\s+)?"
+    r"(?:标签|名称|样本标签|样本名称|labels?|sample\s+labels?)|"
+    r"(?:样本\s*)?(?:标签|名称)\s*(?:隐藏|不显示|不要显示|关闭|去掉)|"
+    r"(?<![a-z])(?:do\s+not|don't|dont)\s+show\s+"
+    r"(?:sample\s+)?labels?(?![a-z])|"
+    r"(?<![a-z])no\s+sample\s+labels?(?![a-z])",
+    re.IGNORECASE,
+)
+_PCA_SHOW_LABELS_RE = re.compile(
+    r"(?:显示|展示|开启|打开|(?<![a-z])show(?![a-z])|"
+    r"(?<![a-z])display(?![a-z]))\s*"
+    r"(?:样本\s*|samples?\s+)?"
+    r"(?:标签|名称|样本标签|样本名称|labels?|sample\s+labels?)",
+    re.IGNORECASE,
+)
+
+
+def _extract_pca_groups(raw: str) -> list[str] | None:
+    cue_match = _PCA_GROUP_CUE_RE.search(raw)
+    if cue_match is None:
+        return None
+    tail = re.split(
+        r"[。！？!?\n]", raw[cue_match.end() :], maxsplit=1
+    )[0]
+    trailer = _PCA_GROUP_TRAILER_RE.search(tail)
+    if trailer is None:
+        return None
+    chunk = tail[: trailer.start()]
+    tokens: list[str] = []
+    for raw_token in _PCA_TOKEN_SPLIT_RE.split(chunk):
+        token = raw_token.strip().strip("\"'“”‘’")
+        if token.endswith("组") and len(token) > 1:
+            token = token[:-1].strip()
+        if not token or token in tokens:
+            continue
+        tokens.append(token)
+    if not tokens:
+        return None
+    for token in tokens:
+        if not _PCA_GROUP_TOKEN_RE.fullmatch(token):
+            return None
+        if token.lower() in _PCA_GROUP_STOPWORDS:
+            return None
+        if any(ch in token for ch in "<>=点"):
+            return None
+        if _THRESHOLD_KEYWORD_RE.search(token):
+            return None
+        if _NUMBER_RE.fullmatch(token):
+            return None
+    return tokens
+
+
+def _extract_pca_highlight_samples(raw: str) -> list[str]:
+    tokens: list[str] = []
+    for pattern in _PCA_HIGHLIGHT_PATTERNS:
+        for match in pattern.finditer(raw):
+            for raw_token in _PCA_TOKEN_SPLIT_RE.split(match.group(1)):
+                token = raw_token.strip(" .;:，。；：")
+                if not token or token in tokens:
+                    continue
+                tokens.append(token)
+        if tokens:
+            break
+    return tokens
+
+
+def _extract_pca_annotation_patch(raw: str) -> dict[str, Any]:
+    patch: dict[str, Any] = {}
+    if _PCA_CLEAR_HIGHLIGHT_RE.search(raw):
+        patch["annotations.highlight_samples"] = []
+    else:
+        samples = _extract_pca_highlight_samples(raw)
+        if samples:
+            patch["annotations.highlight_samples"] = samples
+    if _PCA_HIDE_LABELS_RE.search(raw):
+        patch["annotations.show_labels"] = False
+    elif _PCA_SHOW_LABELS_RE.search(raw):
+        patch["annotations.show_labels"] = True
+    return patch
+
+
+def _parse_pca_intent(
+    raw: str,
+    meta: dict[str, Any],
+) -> VisualizationIntent | None:
+    groups = _extract_pca_groups(raw)
+    annotation_patch = _extract_pca_annotation_patch(raw)
+    if not groups and not annotation_patch:
+        return None
+    if groups and annotation_patch:
+        return _intent_with_meta(
+            meta,
+            needs_clarification=True,
+            clarification_question=_CLARIFICATION_MIXED,
+        )
+    if groups:
+        return _intent_with_meta(
+            meta,
+            operation=VisualizationOperation.DISPLAY_FILTER,
+            patch={"filters.display_only.groups": groups},
+        )
+    return _intent_with_meta(
+        meta,
+        operation=VisualizationOperation.ANNOTATION_UPDATE,
+        patch=annotation_patch,
+    )
+
+
 # --- public parser ---------------------------------------------------------
 
 
@@ -1384,6 +1553,11 @@ def parse_visualization_intent(
     threshold_intent = _parse_threshold_intent(lowered, meta)
     if threshold_intent is not None:
         return validate_intent(threshold_intent, chart_type=chart_type)
+
+    if chart_type == "pca":
+        pca_intent = _parse_pca_intent(raw, meta)
+        if pca_intent is not None:
+            return validate_intent(pca_intent, chart_type=chart_type)
 
     style_patch = _extract_style_patch(raw, lowered, current_spec)
     annotation_patch = _extract_annotation_patch(raw, lowered, current_spec)

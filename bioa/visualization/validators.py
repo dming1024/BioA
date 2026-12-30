@@ -88,6 +88,28 @@ def spec_issues(spec: VisualizationSpec) -> list[str]:
         VisualizationAnnotations.model_validate(spec.annotations or {})
     except ValidationError as exc:
         issues.append(f"invalid annotations: {exc}")
+    if "groups" in spec.filters.display_only:
+        groups = spec.filters.display_only["groups"]
+        if not isinstance(groups, list):
+            issues.append(
+                "filters.display_only.groups must be a list of non-empty strings"
+            )
+        elif not groups:
+            issues.append(
+                "filters.display_only.groups must contain at least one group"
+            )
+        else:
+            for item in groups:
+                if not isinstance(item, str):
+                    issues.append(
+                        "filters.display_only.groups entries must be strings"
+                    )
+                    break
+                if not item.strip():
+                    issues.append(
+                        "filters.display_only.groups entries must be non-empty"
+                    )
+                    break
     for key, value in spec.filters.display_only.items():
         if key not in ("min_abs_logfc", "max_padj"):
             continue

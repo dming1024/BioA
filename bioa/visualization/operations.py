@@ -102,8 +102,22 @@ _VOLCANO_ANNOTATION_PATHS: frozenset[str] = frozenset(
     }
 )
 
+_PCA_FILTER_PATHS: frozenset[str] = frozenset(
+    {
+        "filters.display_only.groups",
+    }
+)
+
+_PCA_ANNOTATION_PATHS: frozenset[str] = frozenset(
+    {
+        "annotations.highlight_samples",
+        "annotations.show_labels",
+    }
+)
+
 _CHART_SPECIFIC_PATHS: dict[str, frozenset[str]] = {
     "volcano": _VOLCANO_FILTER_PATHS | _VOLCANO_ANNOTATION_PATHS,
+    "pca": _PCA_FILTER_PATHS | _PCA_ANNOTATION_PATHS,
 }
 
 _OPERATION_PREFIXES: dict[VisualizationOperation, tuple[str, ...]] = {
@@ -224,6 +238,37 @@ def _validate_highlight_genes(value: Any) -> list[str]:
     return out
 
 
+def _validate_string_list(
+    value: Any,
+    *,
+    allow_empty: bool,
+) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError("must be a list of non-empty strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for token in value:
+        if not isinstance(token, str):
+            raise ValueError("entries must be strings")
+        cleaned = token.strip()
+        if not cleaned:
+            raise ValueError("entries must be non-empty")
+        if cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    if not out and not allow_empty:
+        raise ValueError("must contain at least one entry")
+    return out
+
+
+def _validate_groups(value: Any) -> list[str]:
+    return _validate_string_list(value, allow_empty=False)
+
+
+def _validate_highlight_samples(value: Any) -> list[str]:
+    return _validate_string_list(value, allow_empty=True)
+
+
 def _int_validator(minimum: int | None = None, maximum: int | None = None) -> Callable[[Any], int]:
     def validate(value: Any) -> int:
         if not _is_int(value):
@@ -281,6 +326,9 @@ _PATH_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "annotations.highlight_genes": _validate_highlight_genes,
     "annotations.top_n_up": _int_validator(0, None),
     "annotations.top_n_down": _int_validator(0, None),
+    "filters.display_only.groups": _validate_groups,
+    "annotations.highlight_samples": _validate_highlight_samples,
+    "annotations.show_labels": _validate_bool,
 }
 
 
