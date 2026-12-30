@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from bioa.presentation.renderers.volcano import VolcanoRenderer
 from bioa.results.models import AnalysisResult, ArtifactRecord
 from bioa.visualization import (
     VisualizationDataIntegrityError,
@@ -367,3 +369,234 @@ def test_chart_registry_registers_volcano_and_rejects_unknown_chart():
             )
         )
     assert supported_visualization_charts() == ("volcano",)
+
+
+def _volcano_table(rows, header=("gene", "logFC", "pvalue", "padj")):
+    data = VisualizationData(
+        chart_type="volcano",
+        adapter_version=ADAPTER_VERSION,
+        header=tuple(header),
+        rows=tuple(tuple("" if value is None else str(value) for value in row) for row in rows),
+        metadata={},
+    )
+    return data.to_table()
+
+
+_REFERENCE_ROWS = [
+    ("UP1", 2.5, 1e-5, 1e-4),
+    ("DOWN1", -2.5, 1e-5, 1e-4),
+    ("MID1", 2.2, 1e-3, 0.02),
+    ("NULL1", 0.1, 0.4, 0.5),
+]
+
+
+def test_volcano_renderer_reference_lines_change_lines_and_classification_without_hiding():
+    renderer = VolcanoRenderer()
+    table = _volcano_table(_REFERENCE_ROWS)
+
+    base = renderer.render(
+        table,
+        style={"theme": "lancet"},
+        params={
+            "reference_lines": {
+                "padj_threshold": 0.05,
+                "logfc_threshold": 1.0,
+                "source": "spec",
+            }
+        },
+    )
+    assert base.metadata["n_points"] == 4
+    assert base.metadata["n_up"] == 2
+    assert base.metadata["n_down"] == 1
+    assert base.metadata["n_not_significant"] == 1
+    assert base.metadata["reference_lines"] == {
+        "padj_threshold": 0.05,
+        "logfc_threshold": 1.0,
+        "source": "spec",
+    }
+    assert base.metadata["padj_cutoff"] == 0.05
+    assert base.metadata["lfc_cutoff"] == 1.0
+    # Style palette colors are respected for the classified points and legend.
+    assert "#ED0000" in base.svg
+    assert "#00468B" in base.svg
+
+    stricter_padj = renderer.render(
+        table,
+        style={"theme": "lancet"},
+        params={
+            "reference_lines": {
+                "padj_threshold": 0.01,
+                "logfc_threshold": 1.0,
+                "source": "spec",
+            }
+        },
+    )
+    # Reference lines never hide points; MID1 reclassifies Up -> NS.
+    assert stricter_padj.metadata["n_points"] == 4
+    assert stricter_padj.metadata["n_up"] == 1
+    assert stricter_padj.metadata["n_down"] == 1
+    assert stricter_padj.metadata["n_not_significant"] == 2
+    assert stricter_padj.metadata["reference_lines"] == {
+        "padj_threshold": 0.01,
+        "logfc_threshold": 1.0,
+        "source": "spec",
+    }
+    assert stricter_padj.svg != base.svg
+
+    stricter_lfc = renderer.render(
+        table,
+        params={
+            "reference_lines": {
+                "padj_threshold": 0.05,
+                "logfc_threshold": 3.0,
+                "source": "spec",
+            }
+        },
+    )
+    assert stricter_lfc.metadata["n_points"] == 4
+    assert stricter_lfc.metadata["n_up"] == 0
+    assert stricter_lfc.metadata["n_down"] == 0
+    assert stricter_lfc.metadata["n_not_significant"] == 4
+
+
+def test_volcano_renderer_legacy_padj_cutoff_params_still_work():
+    renderer = VolcanoRenderer()
+    table = _volcano_table(_REFERENCE_ROWS)
+
+    legacy = renderer.render(table, params={"padj_cutoff": 0.05, "lfc_cutoff": 1.0})
+    assert legacy.metadata["n_points"] == 4
+    assert legacy.metadata["n_up"] == 2
+    assert legacy.metadata["n_down"] == 1
+    assert legacy.metadata["n_not_significant"] == 1
+    assert legacy.metadata["padj_cutoff"] == 0.05
+    assert legacy.metadata["lfc_cutoff"] == 1.0
+    assert legacy.metadata["reference_lines"] == {
+        "padj_threshold": 0.05,
+        "logfc_threshold": 1.0,
+        "source": "params",
+    }
+
+    defaults = renderer.render(table)
+    assert defaults.metadata["padj_cutoff"] == 0.05
+    assert defaults.metadata["lfc_cutoff"] == 1.0
+    assert defaults.metadata["reference_lines"] == {
+        "padj_threshold": 0.05,
+        "logfc_threshold": 1.0,
+        "source": "params",
+    }
+
+    stricter_legacy = renderer.render(table, params={"padj_cutoff": 0.01, "lfc_cutoff": 1.0})
+    assert stricter_legacy.metadata["n_points"] == 4
+    assert stricter_legacy.metadata["n_up"] == 1
+    assert stricter_legacy.metadata["n_not_significant"] == 2
+    assert stricter_legacy.metadata["padj_cutoff"] == 0.01
+    assert stricter_legacy.metadata["reference_lines"]["padj_threshold"] == 0.01
+
+    # Explicit reference_lines take precedence over legacy cutoff params.
+    explicit = renderer.render(
+        table,
+        params={
+            "padj_cutoff": 0.01,
+            "lfc_cutoff": 1.0,
+            "reference_lines": {
+                "padj_threshold": 0.05,
+                "logfc_threshold": 1.0,
+                "source": "spec",
+            },
+        },
+    )
+    assert explicit.metadata["n_up"] == 2
+    assert explicit.metadata["padj_cutoff"] == 0.05
+    assert explicit.metadata["reference_lines"]["source"] == "spec"
+
+
+def test_volcano_renderer_top_n_labels_and_highlights():
+    renderer = VolcanoRenderer()
+    table = _volcano_table(
+        [
+            ("ZETA", 3.0, 1e-8, 1e-6),
+            ("ALPHA", 2.5, 1e-6, 1e-4),
+            ("BETA", 2.5, 1e-6, 1e-4),
+            ("TP53", 2.1, 1e-5, 1e-3),
+            ("DELTA", -2.5, 1e-7, 1e-5),
+            ("EPS", -2.0, 1e-5, 1e-3),
+            ("NS1", 0.1, 0.4, 0.5),
+        ]
+    )
+    fig = renderer.render(
+        table,
+        params={"top_n_up": 2, "top_n_down": 1, "highlight_genes": ["TP53"]},
+    )
+    # Up ranked by -log10(padj) desc then gene asc: ZETA, then ALPHA before BETA.
+    # Down top 1: DELTA; highlight adds TP53.
+    assert fig.metadata["labeled_genes"] == ["ALPHA", "DELTA", "TP53", "ZETA"]
+    assert fig.metadata["top_n_up"] == 2
+    assert fig.metadata["top_n_down"] == 1
+    assert fig.metadata["highlight_genes"] == ["TP53"]
+    for gene in ("ALPHA", "DELTA", "TP53", "ZETA"):
+        assert f">{gene}<" in fig.svg
+    for gene in ("BETA", "EPS", "NS1"):
+        assert f">{gene}<" not in fig.svg
+
+    style_highlight = renderer.render(
+        table,
+        style={"highlight_genes": ["TP53"]},
+        params={"top_n_up": 2},
+    )
+    assert style_highlight.metadata["labeled_genes"] == ["ALPHA", "TP53", "ZETA"]
+    assert style_highlight.metadata["top_n_up"] == 2
+    assert style_highlight.metadata["top_n_down"] == 0
+
+    no_top = renderer.render(table, params={"top_n_up": 0, "top_n_down": None})
+    assert no_top.metadata["labeled_genes"] == []
+    assert no_top.metadata["top_n_up"] == 0
+    assert no_top.metadata["top_n_down"] == 0
+    for gene in ("ZETA", "ALPHA", "DELTA"):
+        assert f">{gene}<" not in no_top.svg
+
+
+def test_volcano_renderer_extra_metadata_merged_into_svg_and_artifact():
+    renderer = VolcanoRenderer()
+    table = _volcano_table([("TP53", 2.5, 1e-5, 1e-4), ("NS1", 0.1, 0.4, 0.5)])
+    extra = {
+        "visualization_id": "viz-1",
+        "visualization_version_id": "vviz-1",
+        "visualization_version_number": 2,
+        "spec_schema_version": "bioa.viz_spec/v1",
+        "analysis_result_id": "res-1",
+        "analysis_rerun": False,
+        "renderer": "not-volcano",
+        "n_points": 999,
+        "n_up": 999,
+    }
+    fig = renderer.render(table, params={"extra_metadata": extra})
+    for key in (
+        "visualization_id",
+        "visualization_version_id",
+        "visualization_version_number",
+        "spec_schema_version",
+        "analysis_result_id",
+        "analysis_rerun",
+    ):
+        assert fig.metadata[key] == extra[key]
+    # Core renderer keys take precedence over conflicting extra metadata.
+    assert fig.metadata["renderer"] == "volcano"
+    assert fig.metadata["n_points"] == 2
+    assert fig.metadata["n_up"] == 1
+    assert fig.metadata["n_not_significant"] == 1
+
+    comment = fig.svg.split("<!-- bioa-metadata: ", 1)[1].split(" -->", 1)[0]
+    embedded = json.loads(comment)
+    assert embedded["visualization_id"] == "viz-1"
+    assert embedded["visualization_version_id"] == "vviz-1"
+    assert embedded["renderer"] == "volcano"
+    assert embedded["n_points"] == 2
+    assert '"visualization_id": "viz-1"' in fig.svg
+
+
+def test_volcano_renderer_empty_table_raises_value_error():
+    renderer = VolcanoRenderer()
+    with pytest.raises(ValueError):
+        renderer.render((["gene", "logFC", "padj"], []))
+    with pytest.raises(ValueError):
+        renderer.render((["gene", "logFC", "padj"], [["TP53", "NA", "NA"]]))
