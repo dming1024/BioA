@@ -234,8 +234,10 @@ def _make_env(
     mode: str = "artifact",
     matrix_header=_DEFAULT_MATRIX_HEADER,
     matrix_rows=_DEFAULT_MATRIX_ROWS,
+    matrix_format: str = "csv",
     group_header=_DEFAULT_GROUP_HEADER,
     group_rows=_DEFAULT_GROUP_ROWS,
+    group_format: str = "csv",
     write_group_file: bool = True,
     group_provenance_key: str = "group",
     include_group_provenance: bool = True,
@@ -260,11 +262,19 @@ def _make_env(
     store = ArtifactStore(store_root)
     source_dir = store_root / "source"
     source_dir.mkdir(parents=True, exist_ok=True)
-    matrix_path = source_dir / "normalized_matrix.csv"
-    group_path = source_dir / "groups.csv"
-    _write_csv(matrix_path, matrix_header, matrix_rows)
+    matrix_suffix = ".xlsx" if matrix_format.lower() == "xlsx" else ".csv"
+    group_suffix = ".xlsx" if group_format.lower() == "xlsx" else ".csv"
+    matrix_path = source_dir / f"normalized_matrix{matrix_suffix}"
+    group_path = source_dir / f"groups{group_suffix}"
+    if matrix_format.lower() == "xlsx":
+        _write_xlsx(matrix_path, matrix_header, matrix_rows)
+    else:
+        _write_csv(matrix_path, matrix_header, matrix_rows)
     if write_group_file:
-        _write_csv(group_path, group_header, group_rows)
+        if group_format.lower() == "xlsx":
+            _write_xlsx(group_path, group_header, group_rows)
+        else:
+            _write_csv(group_path, group_header, group_rows)
     matrix_sha = _sha256(matrix_path)
     group_sha = _sha256(group_path) if group_path.is_file() else "sha256:" + "0" * 64
 
@@ -1468,9 +1478,19 @@ def test_pca_renderer_preserves_variance_coordinates_and_backcompat():
     assert _PCA_PROTECTED_KEYS <= set(metadata)
     assert metadata["renderer"] == "pca"
     assert metadata["samples"] == ["S1", "S2", "S3"]
-    # Existing deterministic computation is unchanged.
-    assert metadata["pc1_variance_explained"] == 0.0
-    assert metadata["pc2_variance_explained"] == 0.0
+    # Deterministic eigen computation yields real top PC directions for
+    # centered covariance on clearly variable input.
+    assert metadata["pc1_variance_explained"] > 0.0
+    assert metadata["pc2_variance_explained"] > 0.0
+    assert (
+        metadata["pc1_variance_explained"]
+        >= metadata["pc2_variance_explained"]
+    )
+    assert (
+        metadata["pc1_variance_explained"]
+        + metadata["pc2_variance_explained"]
+        <= 100.0001
+    )
     assert metadata["n_features"] == 4
     assert len(metadata["coordinates"]) == 3
     assert [coord["sample"] for coord in metadata["coordinates"]] == [
@@ -1478,16 +1498,63 @@ def test_pca_renderer_preserves_variance_coordinates_and_backcompat():
         "S2",
         "S3",
     ]
-    assert all(
-        coord["x"] == 0.0 and coord["y"] == 0.0
+    assert any(
+        coord["x"] != 0.0 or coord["y"] != 0.0
         for coord in metadata["coordinates"]
     )
+    assert len(
+        {(coord["x"], coord["y"]) for coord in metadata["coordinates"]}
+    ) > 1
     assert metadata["group_assignments"] == {}
     assert metadata["group_colors"] == {}
     assert metadata["highlight_samples"] == []
     assert metadata["show_labels"] is True
     assert metadata["style"]["theme"] == "classic"
     assert {"S1", "S2", "S3"} <= set(_svg_texts(fig.svg))
+    # Repeated rendering is deterministic (stable SVG and metadata).
+    repeat = PCARenderer().render(_PCA_RENDER_TABLE)
+    assert repeat.svg == fig.svg
+    assert repeat.metadata == metadata
+
+
+def test_pca_renderer_eigen_computation_variance_and_zero_variance_edge():
+    # Two samples: centered covariance is rank one, so PC1 explains ~100% and
+    # PC2 is zero; sample coordinates are non-zero and opposite.
+    two_sample = (
+        ["gene", "S1", "S2"],
+        [
+            ["G1", "1", "9"],
+            ["G2", "2", "18"],
+        ],
+    )
+    fig = PCARenderer().render(two_sample)
+    metadata = fig.metadata
+    assert metadata["pc1_variance_explained"] == pytest.approx(
+        100.0, abs=1e-3
+    )
+    assert metadata["pc2_variance_explained"] == pytest.approx(0.0, abs=1e-6)
+    coords = metadata["coordinates"]
+    assert coords[0]["x"] != 0.0
+    assert coords[0]["x"] == pytest.approx(-coords[1]["x"], abs=1e-6)
+    assert coords[0]["y"] == pytest.approx(0.0, abs=1e-6)
+    assert coords[1]["y"] == pytest.approx(0.0, abs=1e-6)
+
+    # Truly constant input has zero variance and zero-centered coordinates.
+    constant = (
+        ["gene", "S1", "S2"],
+        [
+            ["G1", "5", "5"],
+            ["G2", "7", "7"],
+        ],
+    )
+    const_fig = PCARenderer().render(constant)
+    const_meta = const_fig.metadata
+    assert const_meta["pc1_variance_explained"] == 0.0
+    assert const_meta["pc2_variance_explained"] == 0.0
+    assert all(
+        coord["x"] == 0.0 and coord["y"] == 0.0
+        for coord in const_meta["coordinates"]
+    )
 
 
 def test_pca_renderer_group_coloring_metadata_and_legend():
@@ -1899,6 +1966,88 @@ def test_pca_create_v1_from_matrix_artifact_with_confirmed_group(db, tmp_path):
     assert env.group_path.read_bytes() == group_before
     assert _sha256(env.group_path) == group_sha_before
     assert result_json_path.read_bytes() == result_json_before
+    assert _pca_staging_entries(output_root) == []
+
+
+def test_pca_service_group_resolution_with_xlsx_matrix_and_csv_group(db, tmp_path):
+    env = _make_env(
+        db, tmp_path, name="ws-xlsx-matrix", matrix_format="xlsx"
+    )
+    matrix_before = env.matrix_path.read_bytes()
+    group_before = env.group_path.read_bytes()
+    validated = _load_pca(db, env)
+    group = validated.metadata["pca"]["group"]
+    assert group["status"] == "confirmed"
+    assert group["assignments"] == {
+        "S1": "Cancer",
+        "S2": "Cancer",
+        "S3": "Benign",
+        "S4": "Benign",
+    }
+    output_root = tmp_path / "output-xlsx-matrix"
+    viz, v1 = _pca_create(db, env, output_root)
+    _path, _ref = _assert_pca_artifact(
+        v1,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=1,
+    )
+    meta = v1.renderer_metadata_json
+    assert meta["group"]["status"] == "confirmed"
+    assert meta["group_assignments"] == {
+        "S1": "Cancer",
+        "S2": "Cancer",
+        "S3": "Benign",
+        "S4": "Benign",
+    }
+    assert set(meta["group_colors"]) == {"Benign", "Cancer"}
+    assert meta["n_total"] == 4
+    assert meta["n_visible"] == 4
+    assert meta["n_features"] == 3
+    assert env.matrix_path.read_bytes() == matrix_before
+    assert env.group_path.read_bytes() == group_before
+    assert _pca_staging_entries(output_root) == []
+
+
+def test_pca_service_group_resolution_with_csv_matrix_and_xlsx_group(db, tmp_path):
+    env = _make_env(
+        db, tmp_path, name="ws-xlsx-group", group_format="xlsx"
+    )
+    matrix_before = env.matrix_path.read_bytes()
+    group_before = env.group_path.read_bytes()
+    validated = _load_pca(db, env)
+    group = validated.metadata["pca"]["group"]
+    assert group["status"] == "confirmed"
+    assert group["sample_column"] == "sample"
+    assert group["group_column"] == "group"
+    assert group["assignments"] == {
+        "S1": "Cancer",
+        "S2": "Cancer",
+        "S3": "Benign",
+        "S4": "Benign",
+    }
+    output_root = tmp_path / "output-xlsx-group"
+    viz, v1 = _pca_create(db, env, output_root)
+    _path, _ref = _assert_pca_artifact(
+        v1,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=1,
+    )
+    meta = v1.renderer_metadata_json
+    assert meta["group"]["status"] == "confirmed"
+    assert meta["group_assignments"] == {
+        "S1": "Cancer",
+        "S2": "Cancer",
+        "S3": "Benign",
+        "S4": "Benign",
+    }
+    assert set(meta["group_colors"]) == {"Benign", "Cancer"}
+    assert meta["n_total"] == 4
+    assert meta["n_visible"] == 4
+    assert meta["n_features"] == 3
+    assert env.matrix_path.read_bytes() == matrix_before
+    assert env.group_path.read_bytes() == group_before
     assert _pca_staging_entries(output_root) == []
 
 

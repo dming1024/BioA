@@ -9,9 +9,7 @@ visualization rows are persisted.
 from __future__ import annotations
 
 import csv
-import gzip
 import hashlib
-import io
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -31,7 +29,7 @@ from bioa.db.models import (
 from bioa.results.artifact_store import ArtifactStore
 from bioa.results.models import AnalysisResult, ArtifactRecord
 from bioa.visualization import versioning
-from bioa.visualization.data import VisualizationData
+from bioa.visualization.data import VisualizationData, _read_local_table
 from bioa.visualization.errors import (
     VisualizationChartTypeMismatchError,
     VisualizationDataIntegrityError,
@@ -279,76 +277,6 @@ _CONFIRMED_DATASET_STATUSES = ("user_provided", "user_confirmed")
 _DATASET_DESIGN_FIELDS = ("experimental_design", "sample_metadata")
 _GROUP_SAMPLE_ALIASES = ("sample", "sample_id", "样本")
 _GROUP_COLUMN_ALIASES = ("group", "group_name", "condition", "分组")
-
-
-def _decode_table_bytes(raw: bytes) -> str:
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        try:
-            return raw.decode("utf-16")
-        except UnicodeError:
-            pass
-    for encoding in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):
-        try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return raw.decode("latin-1", errors="replace")
-
-
-def _detect_delimiter(first_line: str, suffix: str) -> str:
-    if suffix in {".tsv", ".tab"}:
-        return "\t"
-    counts = {
-        "\t": first_line.count("\t"),
-        ",": first_line.count(","),
-        ";": first_line.count(";"),
-    }
-    best = max(counts, key=lambda char: counts[char])
-    if counts[best] == 0:
-        return "," if suffix == ".csv" else "\t"
-    return best
-
-
-def _read_local_table(path: Path) -> tuple[list[str], list[list[str]]]:
-    """Read a delimited group/matrix table locally with the stdlib only."""
-    p = Path(path)
-    if not p.is_file():
-        raise ValueError(f"file not found: {p}")
-    suffix = p.suffix.lower()
-    if suffix == ".gz":
-        with gzip.open(p, "rb") as handle:
-            raw = handle.read()
-        suffix = Path(p.stem).suffix.lower()
-    else:
-        raw = p.read_bytes()
-    text = _decode_table_bytes(raw)
-    if not text.strip():
-        return [], []
-    first_line = next(
-        (line for line in text.splitlines() if line.strip()), ""
-    )
-    delimiter = _detect_delimiter(first_line, suffix)
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
-    header: list[str] | None = None
-    rows: list[list[str]] = []
-    for row in reader:
-        if not row or all(not cell.strip() for cell in row):
-            continue
-        if header is None:
-            header = [cell.strip().strip('"') for cell in row]
-            continue
-        rows.append([cell.strip() for cell in row])
-    if header is None:
-        return [], []
-    width = len(header)
-    normalized: list[list[str]] = []
-    for row in rows:
-        if len(row) < width:
-            row = row + [""] * (width - len(row))
-        elif len(row) > width:
-            row = row[:width]
-        normalized.append(row)
-    return header, normalized
 
 
 def _normalize_column_token(value: Any) -> str:

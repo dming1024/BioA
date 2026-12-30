@@ -10,17 +10,88 @@ from bioa.presentation.svg import nice_ticks, plot_area
 from bioa.presentation.renderers.common import to_float
 
 
-def _power_iteration(matrix: list[list[float]], iterations: int = 200) -> tuple[list[float], float]:
+def _symmetric_eigen(
+    matrix: list[list[float]], max_sweeps: int = 64
+) -> tuple[list[float], list[list[float]]]:
+    """Deterministically diagonalize a small symmetric matrix (Jacobi).
+
+    Returns ``(eigenvalues, eigenvectors)`` sorted by descending eigenvalue
+    (ties broken by original diagonal index).  Each eigenvector is normalized
+    and given a canonical sign (largest-magnitude component positive, earliest
+    index on ties) so repeated renders stay byte-identical.
+    """
     n = len(matrix)
-    v = [1.0 / math.sqrt(n)] * n if n else []
-    for _ in range(iterations):
-        w = [sum(matrix[i][j] * v[j] for j in range(n)) for i in range(n)]
-        norm = math.sqrt(sum(x * x for x in w))
-        if norm < 1e-12:
-            return v, 0.0
-        v = [x / norm for x in w]
-    lam = sum(v[i] * sum(matrix[i][j] * v[j] for j in range(n)) for i in range(n))
-    return v, max(lam, 0.0)
+    if n == 0:
+        return [], []
+    a = [[float(matrix[i][j]) for j in range(n)] for i in range(n)]
+    v = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    scale = max(
+        (abs(a[i][j]) for i in range(n) for j in range(n)), default=0.0
+    )
+    if scale <= 0.0:
+        return [0.0] * n, v
+    tolerance = scale * 1e-14
+    for _ in range(max_sweeps):
+        max_off = 0.0
+        for i in range(n):
+            for j in range(i + 1, n):
+                value = abs(a[i][j])
+                if value > max_off:
+                    max_off = value
+        if max_off <= tolerance:
+            break
+        for p in range(n - 1):
+            for q in range(p + 1, n):
+                apq = a[p][q]
+                if abs(apq) <= tolerance:
+                    continue
+                app = a[p][p]
+                aqq = a[q][q]
+                tau = (aqq - app) / (2.0 * apq)
+                if tau >= 0.0:
+                    t = 1.0 / (tau + math.sqrt(1.0 + tau * tau))
+                else:
+                    t = -1.0 / (-tau + math.sqrt(1.0 + tau * tau))
+                c = 1.0 / math.sqrt(1.0 + t * t)
+                s = t * c
+                for k in range(n):
+                    if k == p or k == q:
+                        continue
+                    akp = a[k][p]
+                    akq = a[k][q]
+                    new_kp = c * akp - s * akq
+                    new_kq = s * akp + c * akq
+                    a[k][p] = new_kp
+                    a[p][k] = new_kp
+                    a[k][q] = new_kq
+                    a[q][k] = new_kq
+                a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq
+                a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq
+                a[p][q] = 0.0
+                a[q][p] = 0.0
+                for k in range(n):
+                    vkp = v[k][p]
+                    vkq = v[k][q]
+                    v[k][p] = c * vkp - s * vkq
+                    v[k][q] = s * vkp + c * vkq
+    eigenvalues = [a[i][i] for i in range(n)]
+    order = sorted(range(n), key=lambda index: (-eigenvalues[index], index))
+    sorted_values: list[float] = []
+    sorted_vectors: list[list[float]] = []
+    for index in order:
+        sorted_values.append(eigenvalues[index])
+        vector = [v[row][index] for row in range(n)]
+        norm = math.sqrt(sum(component * component for component in vector))
+        if norm > 0.0:
+            vector = [component / norm for component in vector]
+        pivot = 0
+        for row in range(1, n):
+            if abs(vector[row]) > abs(vector[pivot]):
+                pivot = row
+        if vector[pivot] < 0.0:
+            vector = [-component for component in vector]
+        sorted_vectors.append(vector)
+    return sorted_values, sorted_vectors
 
 
 class PCARenderer(Renderer):
@@ -64,17 +135,16 @@ class PCARenderer(Renderer):
             for j in range(n):
                 cov[i][j] = sum(row[i] * row[j] for row in centered) / denom
         total_var = sum(cov[i][i] for i in range(n))
-        v1, lam1 = _power_iteration(cov)
+        eigenvalues, eigenvectors = _symmetric_eigen(cov)
         if total_var <= 1e-12:
             lam1 = lam2 = 0.0
             v1 = [1.0 if i == 0 else 0.0 for i in range(n)]
             v2 = [1.0 if i == 1 else 0.0 for i in range(n)]
         else:
-            # deflate
-            cov2 = [
-                [cov[i][j] - lam1 * v1[i] * v1[j] for j in range(n)] for i in range(n)
-            ]
-            v2, lam2 = _power_iteration(cov2)
+            lam1 = max(eigenvalues[0], 0.0) if eigenvalues else 0.0
+            lam2 = max(eigenvalues[1], 0.0) if len(eigenvalues) > 1 else 0.0
+            v1 = eigenvectors[0] if eigenvectors else [0.0] * n
+            v2 = eigenvectors[1] if len(eigenvectors) > 1 else [0.0] * n
         xs = [v1[i] * math.sqrt(lam1) for i in range(n)]
         ys = [v2[i] * math.sqrt(lam2) for i in range(n)]
         pct1 = 100 * lam1 / total_var if total_var > 0 else 0.0
