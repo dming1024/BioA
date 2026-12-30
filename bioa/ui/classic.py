@@ -32,6 +32,7 @@ from bioa.services import (
     set_data_root,
     set_output_dir,
     start_session,
+    translate_visualization_slash_command,
 )
 from bioa.ui import render as R
 from bioa.ui.markdown_stream import render_streaming_markdown
@@ -55,6 +56,8 @@ CLASSIC_HELP = """可用命令：
   /attach <key>=<path>          为下一条消息附加输入文件
   /clear-attach                 清空待发送附件
   /view [路径|文件名|ascii]     查看图片（原图协议优先；ascii 字符预览）
+  /viz [history|list|restore [版本|previous]|export [svg|png|pdf|tiff]]
+                                查看/恢复/导出当前可视化图表
   /confirm                      确认待确认方案
   /cancel                       取消待确认方案
   /status                       显示运行状态
@@ -284,7 +287,7 @@ class ClassicCLI:
         "/help", "/cd", "/pwd", "/output", "/new", "/use", "/projects",
         "/delete", "/reset", "/files", "/context", "/artifacts", "/tasks",
         "/attach", "/clear-attach", "/confirm", "/cancel", "/status",
-        "/view", "/clear", "/exit", "/quit",
+        "/view", "/viz", "/clear", "/exit", "/quit",
     )
 
     def _history_path(self) -> Path | None:
@@ -687,64 +690,80 @@ class ClassicCLI:
                 except SystemExit:
                     return 0
                 continue
+            self._run_message(line)
+
+    def _run_message(
+        self, line: str, attachments: dict[str, str] | None = None
+    ) -> None:
+        """Run one normal message turn with streaming/result rendering."""
+        if attachments is None:
             attachments = dict(self.attachments)
             self.attachments.clear()
-            self._stream_live = False
-            self._streamed_text = []
-            try:
-                turn = send_message(
-                    self.project.id,
-                    content=line,
-                    action="message",
-                    attachments=attachments,
-                    settings=self.settings,
-                    llm=self.llm,
-                    progress=self._on_progress,
-                )
-            except Exception as exc:
-                self._stop_stream_live()
-                if self._stream_live:
-                    self.console.print()
-                    self._stream_live = False
-                self.console.print(Text(f"请求失败：{exc}", style=R.ERROR))
-                continue
-            streamed = "".join(self._streamed_text)
-            live = self._stream_live
-            committed = self._stream_committed
-            self._stream_live = False
-            self._stream_committed = False
-            self._streamed_text = []
-            fullscreen_image = bool(
-                turn.image
-                and turn.intent == "display_image"
-                and self.settings.env != "test"
-                and os.environ.get("BIOA_IMAGE_FULLSCREEN", "1").strip().lower()
-                not in ("0", "false", "no", "off")
+        self._stream_live = False
+        self._streamed_text = []
+        try:
+            turn = send_message(
+                self.project.id,
+                content=line,
+                action="message",
+                attachments=attachments,
+                settings=self.settings,
+                llm=self.llm,
+                progress=self._on_progress,
             )
-            if (
-                live
-                and committed
-                and streamed.strip()
-                and streamed.strip() == (turn.assistant or "").strip()
-            ):
-                print_turn(
-                    turn,
-                    self.console,
-                    skip_answer=True,
-                    render_image=True,
-                )
-            else:
-                if live and not committed:
-                    self.console.print()
-                print_turn(turn, self.console, render_image=True)
-            if fullscreen_image:
-                try:
-                    from bioa.ui.terminal_image import show_image_viewer_terminal
+        except Exception as exc:
+            self._stop_stream_live()
+            if self._stream_live:
+                self.console.print()
+                self._stream_live = False
+            self.console.print(Text(f"请求失败：{exc}", style=R.ERROR))
+            return
+        streamed = "".join(self._streamed_text)
+        live = self._stream_live
+        committed = self._stream_committed
+        self._stream_live = False
+        self._stream_committed = False
+        self._streamed_text = []
+        fullscreen_image = bool(
+            turn.image
+            and turn.intent == "display_image"
+            and self.settings.env != "test"
+            and os.environ.get("BIOA_IMAGE_FULLSCREEN", "1").strip().lower()
+            not in ("0", "false", "no", "off")
+        )
+        if (
+            live
+            and committed
+            and streamed.strip()
+            and streamed.strip() == (turn.assistant or "").strip()
+        ):
+            print_turn(
+                turn,
+                self.console,
+                skip_answer=True,
+                render_image=True,
+            )
+        else:
+            if live and not committed:
+                self.console.print()
+            print_turn(turn, self.console, render_image=True)
+        if fullscreen_image:
+            try:
+                from bioa.ui.terminal_image import show_image_viewer_terminal
 
-                    show_image_viewer_terminal(turn.image)
-                except Exception:
-                    pass
-            self._refresh()
+                show_image_viewer_terminal(turn.image)
+            except Exception:
+                pass
+        self._refresh()
+
+    def _cmd_viz(self, arg: str) -> None:
+        translated = translate_visualization_slash_command(f"/viz {arg}".strip())
+        if translated["action"] == "usage":
+            self.console.print(Text(translated["text"], style=R.MUTED))
+            return
+        # /viz is self-contained: do not consume attachments pending for the
+        # next normal user message.
+        self._run_message(translated["content"], attachments={})
 
     def _handle_command(self, line: str) -> None:
         parts = line.split(maxsplit=1)
@@ -835,6 +854,8 @@ class ClassicCLI:
             elif cmd == "/status":
                 self._refresh()
                 self.console.print(R.status_summary(self._project_dict(), self.view, self.settings))
+            elif cmd == "/viz":
+                self._cmd_viz(arg)
             elif cmd == "/clear":
                 self.console.clear()
                 self._banner()
