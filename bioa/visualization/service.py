@@ -1100,9 +1100,10 @@ def create_initial_visualization(
             data_ref=data_ref,
         )
 
-    validated = load_and_validate_result_artifact(
+    validated = load_and_validate_visualization_source(
         db,
         project_id=project_id,
+        chart_type=chart_type,
         analysis_result_id=resolved_result_id,
         data_ref=data_ref,
         store_root=store_root,
@@ -1236,9 +1237,10 @@ def _load_source_artifact_for_visualization(
 ) -> ValidatedResultArtifact:
     """Validate the current source artifact, reporting changed bytes as stale."""
     try:
-        return load_and_validate_result_artifact(
+        return load_and_validate_visualization_source(
             db,
             project_id=project_id,
+            chart_type=visualization.chart_type,
             analysis_result_id=visualization.analysis_result_id,
             data_ref=data_ref,
             store_root=store_root,
@@ -1286,9 +1288,10 @@ def create_visualization_from_result(
         store_root=store_root,
         data_ref=data_ref,
     )
-    validated = load_and_validate_result_artifact(
+    validated = load_and_validate_visualization_source(
         db,
         project_id=project_id,
+        chart_type=chart_type,
         analysis_result_id=resolved_result_id,
         data_ref=data_ref,
         store_root=store_root,

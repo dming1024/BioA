@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from bioa.db.models import Visualization, VisualizationVersion
@@ -34,7 +35,10 @@ from bioa.visualization.errors import (
     VisualizationError,
     VisualizationPublicationError,
 )
-from bioa.visualization.models import VisualizationSpec
+from bioa.visualization.models import (
+    VisualizationAnnotations,
+    VisualizationSpec,
+)
 from bioa.visualization.registry import (
     ChartRegistration,
     get_chart_registration,
@@ -52,7 +56,7 @@ _SHA256_PREFIX = "sha256:"
 _HASH_CHUNK_SIZE = 1 << 20
 _STAGING_FILENAME = "render.svg"
 
-_REQUIRED_METADATA_KEYS: tuple[str, ...] = (
+_COMMON_REQUIRED_METADATA_KEYS: tuple[str, ...] = (
     "visualization_id",
     "visualization_version_id",
     "visualization_version_number",
@@ -64,10 +68,13 @@ _REQUIRED_METADATA_KEYS: tuple[str, ...] = (
     "renderer",
     "analysis_rerun",
     "display_filters",
-    "reference_lines",
     "n_total",
     "n_visible",
     "n_filtered_out",
+)
+
+_VOLCANO_REQUIRED_METADATA_KEYS: tuple[str, ...] = (
+    "reference_lines",
     "n_up",
     "n_down",
     "n_not_significant",
@@ -76,16 +83,48 @@ _REQUIRED_METADATA_KEYS: tuple[str, ...] = (
     "top_n_down",
 )
 
-_COUNT_KEYS: tuple[str, ...] = (
+_PCA_REQUIRED_METADATA_KEYS: tuple[str, ...] = (
+    "n_features",
+    "group",
+)
+
+_COMMON_COUNT_KEYS: tuple[str, ...] = (
     "n_total",
     "n_visible",
     "n_filtered_out",
+)
+
+_VOLCANO_COUNT_KEYS: tuple[str, ...] = (
     "n_up",
     "n_down",
     "n_not_significant",
     "top_n_up",
     "top_n_down",
 )
+
+_PCA_GROUP_STATUSES: tuple[str, ...] = (
+    "confirmed",
+    "unconfirmed",
+    "absent",
+    "invalid",
+)
+
+
+def _chart_specific_required_metadata_keys(
+    chart_type: str,
+) -> tuple[str, ...]:
+    if chart_type == "pca":
+        return _PCA_REQUIRED_METADATA_KEYS
+    if chart_type == "volcano":
+        return _VOLCANO_REQUIRED_METADATA_KEYS
+    return ()
+
+
+def _required_metadata_keys(chart_type: str) -> tuple[str, ...]:
+    return (
+        _COMMON_REQUIRED_METADATA_KEYS
+        + _chart_specific_required_metadata_keys(chart_type)
+    )
 
 
 @dataclass(frozen=True)
@@ -235,7 +274,9 @@ def _validate_metadata(
     version_number: int,
     registration: ChartRegistration,
 ) -> None:
-    missing = [key for key in _REQUIRED_METADATA_KEYS if key not in metadata]
+    chart_type = spec.chart_type
+    required_keys = _required_metadata_keys(chart_type)
+    missing = [key for key in required_keys if key not in metadata]
     if missing:
         raise VisualizationPublicationError(
             f"rendered metadata missing required keys: {missing}"
@@ -312,23 +353,51 @@ def _validate_metadata(
         raise VisualizationPublicationError(
             "rendered metadata display_filters must be an object"
         )
-    if not isinstance(metadata.get("reference_lines"), dict):
-        raise VisualizationPublicationError(
-            "rendered metadata reference_lines must be an object"
-        )
-    for key in _COUNT_KEYS:
+    for key in _COMMON_COUNT_KEYS:
         value = metadata.get(key)
         if not _is_int(value) or value < 0:
             raise VisualizationPublicationError(
                 f"rendered metadata {key} must be a non-negative integer"
             )
-    labeled = metadata.get("labeled_genes")
-    if not isinstance(labeled, list) or not all(
-        isinstance(item, str) for item in labeled
-    ):
-        raise VisualizationPublicationError(
-            "rendered metadata labeled_genes must be a list of strings"
-        )
+    if chart_type == "volcano":
+        if not isinstance(metadata.get("reference_lines"), dict):
+            raise VisualizationPublicationError(
+                "rendered metadata reference_lines must be an object"
+            )
+        for key in _VOLCANO_COUNT_KEYS:
+            value = metadata.get(key)
+            if not _is_int(value) or value < 0:
+                raise VisualizationPublicationError(
+                    f"rendered metadata {key} must be a non-negative integer"
+                )
+        labeled = metadata.get("labeled_genes")
+        if not isinstance(labeled, list) or not all(
+            isinstance(item, str) for item in labeled
+        ):
+            raise VisualizationPublicationError(
+                "rendered metadata labeled_genes must be a list of strings"
+            )
+    elif chart_type == "pca":
+        n_features = metadata.get("n_features")
+        if not _is_int(n_features) or n_features < 0:
+            raise VisualizationPublicationError(
+                "rendered metadata n_features must be a non-negative integer"
+            )
+        group = metadata.get("group")
+        if not isinstance(group, dict):
+            raise VisualizationPublicationError(
+                "rendered metadata group must be an object"
+            )
+        status = group.get("status")
+        if status not in _PCA_GROUP_STATUSES:
+            raise VisualizationPublicationError(
+                "rendered metadata group.status must be one of "
+                + ", ".join(_PCA_GROUP_STATUSES)
+            )
+        if not isinstance(group.get("assignments"), dict):
+            raise VisualizationPublicationError(
+                "rendered metadata group.assignments must be an object"
+            )
 
 
 def _canonicalize_spec_content_hash(
@@ -405,16 +474,22 @@ def _render_staging(
             f"final artifact already exists: {final_path}"
         )
 
+    chart_type = spec.chart_type
+    required_keys = _required_metadata_keys(chart_type)
     adapter_metadata = dict(data.metadata or {})
     annotations = spec.annotations if isinstance(spec.annotations, dict) else {}
     display_filters = adapter_metadata.get("display_filters")
     if not isinstance(display_filters, dict):
         display_filters = dict(spec.filters.display_only or {})
-    raw_reference_lines = adapter_metadata.get("reference_lines")
-    if not isinstance(raw_reference_lines, dict):
-        annotation_ref = annotations.get("reference_lines")
-        if isinstance(annotation_ref, dict):
-            raw_reference_lines = dict(annotation_ref)
+    raw_reference_lines: dict[str, Any] | None = None
+    if chart_type == "volcano":
+        candidate = adapter_metadata.get("reference_lines")
+        if not isinstance(candidate, dict):
+            annotation_ref = annotations.get("reference_lines")
+            if isinstance(annotation_ref, dict):
+                candidate = dict(annotation_ref)
+        if isinstance(candidate, dict):
+            raw_reference_lines = dict(candidate)
 
     core_metadata: dict[str, Any] = {
         "visualization_id": spec.visualization_id,
@@ -435,28 +510,56 @@ def _render_staging(
     renderer_extra: dict[str, Any] = dict(adapter_metadata)
     if extra_metadata:
         for key, value in extra_metadata.items():
-            if key in _REQUIRED_METADATA_KEYS:
+            if key in required_keys:
                 continue
             renderer_extra.setdefault(key, value)
     renderer_extra.update(core_metadata)
     renderer_extra["display_filters"] = display_filters
     if isinstance(raw_reference_lines, dict):
         renderer_extra["reference_lines"] = dict(raw_reference_lines)
-    for key in ("n_total", "n_visible", "n_filtered_out"):
+    for key in _COMMON_COUNT_KEYS:
         if key in adapter_metadata:
             renderer_extra[key] = adapter_metadata[key]
 
     params: dict[str, Any] = {}
-    if isinstance(raw_reference_lines, dict):
-        params["reference_lines"] = dict(raw_reference_lines)
-    if isinstance(annotations.get("highlight_genes"), list):
-        params["highlight_genes"] = list(annotations["highlight_genes"])
-    if annotations.get("top_n_up") is not None:
-        params["top_n_up"] = annotations["top_n_up"]
-    if annotations.get("top_n_down") is not None:
-        params["top_n_down"] = annotations["top_n_down"]
-    params["display_filters"] = display_filters
-    params["extra_metadata"] = renderer_extra
+    if chart_type == "pca":
+        try:
+            annotation_model = VisualizationAnnotations.model_validate(
+                annotations
+            )
+        except ValidationError as exc:
+            raise VisualizationPublicationError(
+                f"invalid PCA annotations: {exc}"
+            ) from exc
+        group_metadata = adapter_metadata.get("group")
+        group_assignments: dict[str, Any] = {}
+        if (
+            isinstance(group_metadata, dict)
+            and group_metadata.get("status") == "confirmed"
+        ):
+            raw_assignments = group_metadata.get("assignments")
+            if isinstance(raw_assignments, dict):
+                group_assignments = dict(raw_assignments)
+        show_labels = annotation_model.show_labels
+        params["group_assignments"] = group_assignments
+        params["highlight_samples"] = list(annotation_model.highlight_samples)
+        params["show_labels"] = True if show_labels is None else show_labels
+        params["display_filters"] = display_filters
+        params["extra_metadata"] = renderer_extra
+    elif chart_type == "volcano":
+        if isinstance(raw_reference_lines, dict):
+            params["reference_lines"] = dict(raw_reference_lines)
+        if isinstance(annotations.get("highlight_genes"), list):
+            params["highlight_genes"] = list(annotations["highlight_genes"])
+        if annotations.get("top_n_up") is not None:
+            params["top_n_up"] = annotations["top_n_up"]
+        if annotations.get("top_n_down") is not None:
+            params["top_n_down"] = annotations["top_n_down"]
+        params["display_filters"] = display_filters
+        params["extra_metadata"] = renderer_extra
+    else:
+        params["display_filters"] = display_filters
+        params["extra_metadata"] = renderer_extra
 
     staging_root = Path(output_root) / VISUALIZATIONS_DIRNAME / STAGING_DIRNAME
     staging_dir: Path | None = None
@@ -499,8 +602,10 @@ def _render_staging(
             metadata.setdefault(key, value)
         metadata.update(core_metadata)
         metadata["display_filters"] = display_filters
-        if not isinstance(metadata.get("reference_lines"), dict) and isinstance(
-            raw_reference_lines, dict
+        if (
+            chart_type == "volcano"
+            and not isinstance(metadata.get("reference_lines"), dict)
+            and isinstance(raw_reference_lines, dict)
         ):
             metadata["reference_lines"] = dict(raw_reference_lines)
 
@@ -1040,15 +1145,20 @@ def _find_recorded_svg_ref(version: VisualizationVersion) -> tuple[Path, str]:
     return Path(raw_path), recorded_sha
 
 
-def _replay_extra_metadata(version: VisualizationVersion) -> dict[str, Any] | None:
+def _replay_extra_metadata(
+    version: VisualizationVersion,
+    *,
+    chart_type: str,
+) -> dict[str, Any] | None:
     """Reconstruct deterministic non-core extra metadata recorded at publication."""
     recorded = version.renderer_metadata_json
     if not isinstance(recorded, dict):
         return None
+    excluded = set(_required_metadata_keys(chart_type))
     extra = {
         key: value
         for key, value in recorded.items()
-        if key not in _REQUIRED_METADATA_KEYS
+        if key not in excluded
     }
     return extra or None
 
@@ -1096,9 +1206,10 @@ def regenerate_version_artifact(
             f"unable to resolve recorded artifact path {recorded_path_raw}: {exc}"
         ) from exc
 
-    validated = service.load_and_validate_result_artifact(
+    validated = service.load_and_validate_visualization_source(
         db,
         project_id=visualization.project_id,
+        chart_type=spec.chart_type,
         analysis_result_id=visualization.analysis_result_id,
         data_ref=spec.data_ref,
         store_root=store_root,
@@ -1124,7 +1235,9 @@ def regenerate_version_artifact(
         version_id=version.id,
         version_number=version.version_number,
         parent_version_id=version.parent_version_id,
-        extra_metadata=_replay_extra_metadata(version),
+        extra_metadata=_replay_extra_metadata(
+            version, chart_type=spec.chart_type
+        ),
         check_final_exists=False,
     )
     try:

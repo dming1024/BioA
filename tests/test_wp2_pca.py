@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import re
+import subprocess
 import zipfile
 from dataclasses import dataclass
 from html import unescape
@@ -14,16 +15,28 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 import bioa.db.models  # noqa: F401
 from bioa.db.migrations import migrate_database
-from bioa.db.models import Project, ProjectContext
+from bioa.db.models import (
+    Project,
+    ProjectContext,
+    Visualization,
+    VisualizationVersion,
+)
 from bioa.presentation.renderer_registry import resolve_style_for
 from bioa.presentation.renderers.pca import PCARenderer
 from bioa.results.artifact_store import ArtifactStore
 from bioa.results.models import AnalysisResult, ArtifactRecord
+from bioa.visualization import (
+    apply_visualization_intent,
+    create_visualization_from_result,
+    export_visualization,
+    parse_visualization_intent,
+    restore_visualization_version,
+)
 from bioa.visualization.data import (
     ADAPTER_VERSION,
     ChartAdapter,
@@ -34,10 +47,21 @@ from bioa.visualization.data import (
 from bioa.visualization.errors import (
     VisualizationDataIntegrityError,
     VisualizationOwnershipError,
+    VisualizationPatchError,
     VisualizationStaleError,
     VisualizationValidationError,
 )
-from bioa.visualization.models import VisualizationDataRef, VisualizationSpec
+from bioa.visualization.models import (
+    VISUALIZATION_SPEC_SCHEMA_VERSION,
+    VisualizationDataRef,
+    VisualizationSpec,
+)
+from bioa.visualization.publication import (
+    STAGING_DIRNAME,
+    VISUALIZATIONS_DIRNAME,
+    canonical_artifact_path,
+    regenerate_version_artifact,
+)
 from bioa.visualization.registry import (
     get_chart_registration,
     supported_visualization_charts,
@@ -46,6 +70,11 @@ from bioa.visualization.service import (
     ValidatedResultArtifact,
     load_and_validate_pca_source,
     load_and_validate_visualization_source,
+)
+from bioa.visualization.versioning import (
+    get_current_version,
+    list_versions,
+    version_spec,
 )
 
 _UNSET = object()
@@ -1586,3 +1615,1029 @@ def test_pca_renderer_extra_metadata_merge_and_core_protection():
     assert embedded["group"] == {"status": "confirmed"}
     for key in _PCA_PROTECTED_KEYS:
         assert embedded[key] == baseline.metadata[key]
+
+
+# ---------------------------------------------------------------------------
+# Task 4: Publication generalization + PCA service flow & integration tests
+# ---------------------------------------------------------------------------
+
+_REQUIRED_PCA_PUBLICATION_METADATA = {
+    "visualization_id",
+    "visualization_version_id",
+    "visualization_version_number",
+    "spec_schema_version",
+    "analysis_result_id",
+    "source_result_id",
+    "data_ref",
+    "adapter_version",
+    "renderer",
+    "analysis_rerun",
+    "display_filters",
+    "n_total",
+    "n_visible",
+    "n_filtered_out",
+    "n_features",
+    "group",
+}
+_VOLCANO_ONLY_PUBLICATION_METADATA = {
+    "reference_lines",
+    "n_up",
+    "n_down",
+    "n_not_significant",
+    "labeled_genes",
+    "top_n_up",
+    "top_n_down",
+}
+
+
+def _pca_result_json_path(env: _PcaEnv) -> Path:
+    return env.store.results_dir / f"{env.result.result_id}.json"
+
+
+def _pca_output_files(output_root: Path) -> list[Path]:
+    root = Path(output_root) / VISUALIZATIONS_DIRNAME
+    if not root.is_dir():
+        return []
+    return sorted(path for path in root.rglob("*") if path.is_file())
+
+
+def _pca_staging_entries(output_root: Path) -> list[Path]:
+    staging = Path(output_root) / VISUALIZATIONS_DIRNAME / STAGING_DIRNAME
+    if not staging.is_dir():
+        return []
+    return sorted(staging.iterdir())
+
+
+def _pca_version_snapshot(db, visualization_id: str) -> list[dict]:
+    db.expire_all()
+    rows = (
+        db.execute(
+            text(
+                "SELECT * FROM visualization_versions "
+                "WHERE visualization_id = :vid ORDER BY version_number"
+            ),
+            {"vid": visualization_id},
+        )
+        .mappings()
+        .all()
+    )
+    return [dict(row) for row in rows]
+
+
+def _pca_version_row_snapshot(db, version_id: str) -> dict:
+    db.expire_all()
+    row = (
+        db.execute(
+            text("SELECT * FROM visualization_versions WHERE id = :id"),
+            {"id": version_id},
+        )
+        .mappings()
+        .one()
+    )
+    return dict(row)
+
+
+def _pca_create(
+    db,
+    env: _PcaEnv,
+    output_root: Path,
+    *,
+    user_request: str = "画 PCA 图",
+):
+    return create_visualization_from_result(
+        db,
+        project_id="p1",
+        store_root=env.store_root,
+        output_root=output_root,
+        chart_type="pca",
+        data_ref=_data_ref(env),
+        analysis_result_id=env.result.result_id,
+        user_request=user_request,
+    )
+
+
+def _pca_apply_phrase(
+    db,
+    env: _PcaEnv,
+    output_root: Path,
+    visualization_id: str,
+    phrase: str,
+):
+    intent = parse_visualization_intent(phrase, chart_type="pca")
+    return apply_visualization_intent(
+        db,
+        project_id="p1",
+        visualization_id=visualization_id,
+        intent=intent,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+
+
+def _assert_pca_artifact(
+    version,
+    *,
+    output_root: Path,
+    visualization_id: str,
+    version_number: int,
+):
+    refs = version.output_artifact_refs_json
+    assert isinstance(refs, list) and len(refs) == 1
+    ref = refs[0]
+    path = canonical_artifact_path(
+        output_root, visualization_id, version_number, "pca"
+    )
+    assert Path(ref["path"]).resolve() == path.resolve()
+    assert ref["format"] == "svg"
+    assert ref["renderer"] == "pca"
+    assert path.is_file()
+    data = path.read_bytes()
+    assert data
+    assert ref["sha256"] == "sha256:" + hashlib.sha256(data).hexdigest()
+    return path, ref
+
+
+def _assert_pca_metadata(
+    version,
+    *,
+    visualization_id: str,
+    version_number: int,
+    result_id: str,
+    artifact_id: str,
+    content_hash: str,
+):
+    meta = version.renderer_metadata_json
+    assert isinstance(meta, dict)
+    for key in _REQUIRED_PCA_PUBLICATION_METADATA:
+        assert key in meta, f"missing metadata key {key}"
+    for key in _VOLCANO_ONLY_PUBLICATION_METADATA:
+        assert key not in meta, f"unexpected volcano metadata key {key}"
+    assert meta["visualization_id"] == visualization_id
+    assert meta["visualization_version_id"] == version.id
+    assert meta["visualization_version_number"] == version_number
+    assert meta["spec_schema_version"] == VISUALIZATION_SPEC_SCHEMA_VERSION
+    assert meta["analysis_result_id"] == result_id
+    assert meta["source_result_id"] == result_id
+    assert meta["data_ref"] == {
+        "artifact_id": artifact_id,
+        "content_hash": content_hash,
+    }
+    assert meta["adapter_version"] == ADAPTER_VERSION
+    assert meta["renderer"] == "pca"
+    assert meta["analysis_rerun"] is False
+    return meta
+
+
+def _forbid_pca_execution(monkeypatch):
+    calls: list[tuple[Any, ...]] = []
+
+    def _fail(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError(
+            "R/SkillExecutor/runner execution must not be called"
+        )
+
+    import bioa.execution.runner as runner
+    from bioa.skills.executor import SkillExecutor
+
+    monkeypatch.setattr(runner, "run_skill", _fail)
+    monkeypatch.setattr(subprocess, "Popen", _fail)
+    monkeypatch.setattr(SkillExecutor, "run", _fail)
+    monkeypatch.setattr(SkillExecutor, "execute", _fail)
+    return calls
+
+
+def test_pca_create_v1_from_matrix_artifact_with_confirmed_group(db, tmp_path):
+    env = _make_env(db, tmp_path, name="ws-task4-matrix")
+    output_root = tmp_path / "output-task4-matrix"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+    matrix_before = env.matrix_path.read_bytes()
+    group_before = env.group_path.read_bytes()
+    matrix_sha_before = _sha256(env.matrix_path)
+    group_sha_before = _sha256(env.group_path)
+
+    viz, v1 = _pca_create(db, env, output_root, user_request="画 PCA 图")
+
+    assert isinstance(viz, Visualization)
+    assert isinstance(v1, VisualizationVersion)
+    assert viz.project_id == "p1"
+    assert viz.analysis_result_id == env.result.result_id
+    assert viz.chart_type == "pca"
+    assert viz.current_version_id == v1.id
+    assert viz.current_version_number == 1
+    assert v1.visualization_id == viz.id
+    assert v1.version_number == 1
+    assert v1.parent_version_id is None
+    assert v1.operation == "CREATE"
+    assert v1.user_request == "画 PCA 图"
+    assert get_current_version(db, viz.id).id == v1.id
+
+    spec = version_spec(v1)
+    assert spec.visualization_id == viz.id
+    assert spec.analysis_result_id == env.result.result_id
+    assert spec.chart_type == "pca"
+    assert spec.data_ref.artifact_id == env.artifact.artifact_id
+    assert spec.data_ref.content_hash == env.matrix_sha
+
+    path, _ref = _assert_pca_artifact(
+        v1,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=1,
+    )
+    meta = _assert_pca_metadata(
+        v1,
+        visualization_id=viz.id,
+        version_number=1,
+        result_id=env.result.result_id,
+        artifact_id=env.artifact.artifact_id,
+        content_hash=env.matrix_sha,
+    )
+    assert meta["display_filters"] == {}
+    assert meta["n_total"] == 4
+    assert meta["n_visible"] == 4
+    assert meta["n_filtered_out"] == 0
+    assert meta["n_features"] == 3
+    assert meta["matrix_origin"] == "artifact"
+    assert meta["sample_columns"] == ["S1", "S2", "S3", "S4"]
+    assert meta["n_invalid_rows_skipped"] == 0
+    group = meta["group"]
+    assert _REQUIRED_GROUP_METADATA <= set(group)
+    assert group["status"] == "confirmed"
+    assert group["assignments"] == {
+        "S1": "Cancer",
+        "S2": "Cancer",
+        "S3": "Benign",
+        "S4": "Benign",
+    }
+    assert meta["group_assignments"] == group["assignments"]
+    palette = resolve_style_for(None)["palette"]
+    assert meta["group_colors"] == {
+        "Benign": palette[0],
+        "Cancer": palette[1],
+    }
+    assert meta["highlight_samples"] == []
+    assert meta["show_labels"] is True
+    assert meta["style"]["theme"] == "classic"
+
+    svg_text = path.read_text(encoding="utf-8")
+    embedded = _svg_metadata(svg_text)
+    assert embedded["visualization_id"] == viz.id
+    assert embedded["visualization_version_id"] == v1.id
+    assert embedded["visualization_version_number"] == 1
+    assert embedded["analysis_result_id"] == env.result.result_id
+    assert embedded["analysis_rerun"] is False
+    assert embedded["group"]["status"] == "confirmed"
+    assert embedded["group_assignments"] == group["assignments"]
+    assert {"S1", "S2", "S3", "S4", "Cancer", "Benign"} <= set(
+        _svg_texts(svg_text)
+    )
+
+    assert env.matrix_path.read_bytes() == matrix_before
+    assert _sha256(env.matrix_path) == matrix_sha_before
+    assert env.group_path.read_bytes() == group_before
+    assert _sha256(env.group_path) == group_sha_before
+    assert result_json_path.read_bytes() == result_json_before
+    assert _pca_staging_entries(output_root) == []
+
+
+def test_pca_create_v1_from_input_counts_ref(db, tmp_path):
+    env = _make_env(
+        db,
+        tmp_path,
+        name="ws-task4-input",
+        mode="input",
+        matrix_header=("gene", "S1", "S2", "S3"),
+        matrix_rows=(("G1", "5", "6", "7"), ("G2", "8", "9", "10")),
+        group_header=("sample", "group"),
+        group_rows=(("S1", "A"), ("S2", "A"), ("S3", "B")),
+        dataset_group_column="group",
+    )
+    output_root = tmp_path / "output-task4-input"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+    matrix_before = env.matrix_path.read_bytes()
+    group_before = env.group_path.read_bytes()
+
+    viz, v1 = _pca_create(db, env, output_root, user_request="从 counts 画 PCA")
+
+    spec = version_spec(v1)
+    assert spec.chart_type == "pca"
+    assert spec.data_ref.artifact_id == "input:counts"
+    assert spec.data_ref.content_hash == env.matrix_sha
+
+    _path, _ref = _assert_pca_artifact(
+        v1,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=1,
+    )
+    meta = _assert_pca_metadata(
+        v1,
+        visualization_id=viz.id,
+        version_number=1,
+        result_id=env.result.result_id,
+        artifact_id="input:counts",
+        content_hash=env.matrix_sha,
+    )
+    assert meta["matrix_origin"] == "input:counts"
+    assert meta["n_total"] == 3
+    assert meta["n_visible"] == 3
+    assert meta["n_filtered_out"] == 0
+    assert meta["n_features"] == 2
+    assert meta["group"]["status"] == "confirmed"
+    assert meta["group"]["assignments"] == {
+        "S1": "A",
+        "S2": "A",
+        "S3": "B",
+    }
+    assert meta["group_assignments"] == {
+        "S1": "A",
+        "S2": "A",
+        "S3": "B",
+    }
+    assert meta["display_filters"] == {}
+
+    assert env.matrix_path.read_bytes() == matrix_before
+    assert env.group_path.read_bytes() == group_before
+    assert result_json_path.read_bytes() == result_json_before
+    assert _pca_staging_entries(output_root) == []
+
+
+def test_pca_apply_intents_sequential_versions_and_immutability(db, tmp_path):
+    env = _make_env(db, tmp_path, name="ws-task4-sequence")
+    output_root = tmp_path / "output-task4-sequence"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+    matrix_before = env.matrix_path.read_bytes()
+    group_before = env.group_path.read_bytes()
+    matrix_sha_before = _sha256(env.matrix_path)
+    group_sha_before = _sha256(env.group_path)
+
+    viz, v1 = _pca_create(db, env, output_root)
+    v1_row = _pca_version_row_snapshot(db, v1.id)
+    meta1 = _assert_pca_metadata(
+        v1,
+        visualization_id=viz.id,
+        version_number=1,
+        result_id=env.result.result_id,
+        artifact_id=env.artifact.artifact_id,
+        content_hash=env.matrix_sha,
+    )
+    assert meta1["display_filters"] == {}
+    assert meta1["n_total"] == 4
+    assert meta1["n_visible"] == 4
+    assert meta1["n_filtered_out"] == 0
+    v1_path, _ = _assert_pca_artifact(
+        v1,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=1,
+    )
+    v1_bytes = v1_path.read_bytes()
+
+    # v2: style title via natural-language parser.
+    title_phrase = "把标题改成 PCA 样本分布"
+    title_intent = parse_visualization_intent(title_phrase, chart_type="pca")
+    assert title_intent.operation.value == "STYLE_UPDATE"
+    v2 = _pca_apply_phrase(db, env, output_root, viz.id, title_phrase)
+    assert v2.version_number == 2
+    assert v2.parent_version_id == v1.id
+    assert v2.operation == "STYLE_UPDATE"
+    assert v2.user_request == title_phrase
+    spec2 = version_spec(v2)
+    assert spec2.visualization_id == viz.id
+    assert spec2.analysis_result_id == env.result.result_id
+    assert spec2.chart_type == "pca"
+    assert spec2.style.title == "PCA 样本分布"
+    assert spec2.filters.display_only == {}
+    meta2 = _assert_pca_metadata(
+        v2,
+        visualization_id=viz.id,
+        version_number=2,
+        result_id=env.result.result_id,
+        artifact_id=env.artifact.artifact_id,
+        content_hash=env.matrix_sha,
+    )
+    assert meta2["style"]["title"] == "PCA 样本分布"
+    assert meta2["display_filters"] == {}
+    assert meta2["n_total"] == 4
+    assert meta2["n_visible"] == 4
+    assert meta2["n_filtered_out"] == 0
+    v2_path, _ = _assert_pca_artifact(
+        v2,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=2,
+    )
+    svg2 = v2_path.read_text(encoding="utf-8")
+    assert "PCA 样本分布" in _svg_texts(svg2)
+    v2_bytes = v2_path.read_bytes()
+    assert v2_bytes != v1_bytes
+    v2_row = _pca_version_row_snapshot(db, v2.id)
+    assert _pca_version_row_snapshot(db, v1.id) == v1_row
+
+    # v3: confirmed group display filter hides samples in memory only.
+    filter_phrase = "只显示 Cancer 组的样本"
+    filter_intent = parse_visualization_intent(filter_phrase, chart_type="pca")
+    assert filter_intent.operation.value == "DISPLAY_FILTER"
+    v3 = _pca_apply_phrase(db, env, output_root, viz.id, filter_phrase)
+    assert v3.version_number == 3
+    assert v3.parent_version_id == v2.id
+    assert v3.operation == "DISPLAY_FILTER"
+    assert v3.user_request == filter_phrase
+    spec3 = version_spec(v3)
+    assert spec3.filters.display_only == {"groups": ["Cancer"]}
+    assert spec3.style.title == "PCA 样本分布"
+    assert spec3.annotations == {}
+    meta3 = _assert_pca_metadata(
+        v3,
+        visualization_id=viz.id,
+        version_number=3,
+        result_id=env.result.result_id,
+        artifact_id=env.artifact.artifact_id,
+        content_hash=env.matrix_sha,
+    )
+    assert meta3["display_filters"] == {"groups": ["Cancer"]}
+    assert meta3["n_total"] == 4
+    assert meta3["n_visible"] == 2
+    assert meta3["n_filtered_out"] == 2
+    assert meta3["n_features"] == 3
+    assert meta3["sample_columns"] == ["S1", "S2"]
+    assert meta3["group"]["status"] == "confirmed"
+    assert meta3["group"]["assignments"] == {
+        "S1": "Cancer",
+        "S2": "Cancer",
+        "S3": "Benign",
+        "S4": "Benign",
+    }
+    assert meta3["group_assignments"] == {"S1": "Cancer", "S2": "Cancer"}
+    v3_path, _ = _assert_pca_artifact(
+        v3,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=3,
+    )
+    svg3 = v3_path.read_text(encoding="utf-8")
+    svg3_texts = _svg_texts(svg3)
+    assert {"S1", "S2"} <= set(svg3_texts)
+    assert "S3" not in svg3_texts and "S4" not in svg3_texts
+    v3_bytes = v3_path.read_bytes()
+    v3_row = _pca_version_row_snapshot(db, v3.id)
+    assert v1_path.read_bytes() == v1_bytes
+    assert v2_path.read_bytes() == v2_bytes
+    assert _pca_version_row_snapshot(db, v1.id) == v1_row
+    assert _pca_version_row_snapshot(db, v2.id) == v2_row
+
+    # v4: highlight samples annotation.
+    highlight_phrase = "只标记样本 S1、S2"
+    highlight_intent = parse_visualization_intent(
+        highlight_phrase, chart_type="pca"
+    )
+    assert highlight_intent.operation.value == "ANNOTATION_UPDATE"
+    v4 = _pca_apply_phrase(db, env, output_root, viz.id, highlight_phrase)
+    assert v4.version_number == 4
+    assert v4.parent_version_id == v3.id
+    assert v4.operation == "ANNOTATION_UPDATE"
+    assert v4.user_request == highlight_phrase
+    spec4 = version_spec(v4)
+    assert spec4.annotations == {"highlight_samples": ["S1", "S2"]}
+    assert spec4.filters.display_only == {"groups": ["Cancer"]}
+    assert spec4.style.title == "PCA 样本分布"
+    meta4 = _assert_pca_metadata(
+        v4,
+        visualization_id=viz.id,
+        version_number=4,
+        result_id=env.result.result_id,
+        artifact_id=env.artifact.artifact_id,
+        content_hash=env.matrix_sha,
+    )
+    assert meta4["highlight_samples"] == ["S1", "S2"]
+    assert meta4["show_labels"] is True
+    assert meta4["display_filters"] == {"groups": ["Cancer"]}
+    assert meta4["n_total"] == 4
+    assert meta4["n_visible"] == 2
+    assert meta4["n_filtered_out"] == 2
+    v4_path, _ = _assert_pca_artifact(
+        v4,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=4,
+    )
+    svg4 = v4_path.read_text(encoding="utf-8")
+    rings = [
+        circle
+        for circle in _svg_circles(svg4)
+        if circle.get("fill") == "none" and circle.get("r") == "8"
+    ]
+    assert len(rings) == 2
+    v4_bytes = v4_path.read_bytes()
+    v4_row = _pca_version_row_snapshot(db, v4.id)
+    assert v1_path.read_bytes() == v1_bytes
+    assert v2_path.read_bytes() == v2_bytes
+    assert v3_path.read_bytes() == v3_bytes
+    assert _pca_version_row_snapshot(db, v1.id) == v1_row
+    assert _pca_version_row_snapshot(db, v2.id) == v2_row
+    assert _pca_version_row_snapshot(db, v3.id) == v3_row
+
+    # v5: hide sample labels annotation.
+    labels_phrase = "隐藏样本标签"
+    labels_intent = parse_visualization_intent(labels_phrase, chart_type="pca")
+    assert labels_intent.operation.value == "ANNOTATION_UPDATE"
+    v5 = _pca_apply_phrase(db, env, output_root, viz.id, labels_phrase)
+    assert v5.version_number == 5
+    assert v5.parent_version_id == v4.id
+    assert v5.operation == "ANNOTATION_UPDATE"
+    assert v5.user_request == labels_phrase
+    spec5 = version_spec(v5)
+    assert spec5.annotations == {
+        "highlight_samples": ["S1", "S2"],
+        "show_labels": False,
+    }
+    assert spec5.filters.display_only == {"groups": ["Cancer"]}
+    assert spec5.style.title == "PCA 样本分布"
+    meta5 = _assert_pca_metadata(
+        v5,
+        visualization_id=viz.id,
+        version_number=5,
+        result_id=env.result.result_id,
+        artifact_id=env.artifact.artifact_id,
+        content_hash=env.matrix_sha,
+    )
+    assert meta5["show_labels"] is False
+    assert meta5["highlight_samples"] == ["S1", "S2"]
+    assert meta5["display_filters"] == {"groups": ["Cancer"]}
+    assert meta5["n_visible"] == 2
+    assert meta5["group_assignments"] == {"S1": "Cancer", "S2": "Cancer"}
+    v5_path, _ = _assert_pca_artifact(
+        v5,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=5,
+    )
+    v5_bytes = v5_path.read_bytes()
+    assert _svg_metadata(v5_path.read_text(encoding="utf-8"))[
+        "show_labels"
+    ] is False
+    assert [v.version_number for v in list_versions(db, viz.id)] == [
+        1,
+        2,
+        3,
+        4,
+        5,
+    ]
+    assert get_current_version(db, viz.id).id == v5.id
+    assert v1_path.read_bytes() == v1_bytes
+    assert v2_path.read_bytes() == v2_bytes
+    assert v3_path.read_bytes() == v3_bytes
+    assert v4_path.read_bytes() == v4_bytes
+    assert v5_bytes != v4_bytes
+    assert _pca_version_row_snapshot(db, v1.id) == v1_row
+    assert _pca_version_row_snapshot(db, v2.id) == v2_row
+    assert _pca_version_row_snapshot(db, v3.id) == v3_row
+    assert _pca_version_row_snapshot(db, v4.id) == v4_row
+    v5_row = _pca_version_row_snapshot(db, v5.id)
+
+    # Missing canonical v5 regenerates deterministically with filter, highlight
+    # and label annotations without creating or mutating version rows.
+    v5_path.unlink()
+    restored_v5 = restore_visualization_version(
+        db,
+        visualization_id=viz.id,
+        version_id_or_number=5,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+    assert restored_v5.id == v5.id
+    assert v5_path.is_file()
+    assert v5_path.read_bytes() == v5_bytes
+    assert _pca_version_row_snapshot(db, v5.id) == v5_row
+    assert [v.version_number for v in list_versions(db, viz.id)] == [
+        1,
+        2,
+        3,
+        4,
+        5,
+    ]
+    assert get_current_version(db, viz.id).id == v5.id
+
+    assert env.matrix_path.read_bytes() == matrix_before
+    assert _sha256(env.matrix_path) == matrix_sha_before
+    assert env.group_path.read_bytes() == group_before
+    assert _sha256(env.group_path) == group_sha_before
+    assert result_json_path.read_bytes() == result_json_before
+    assert _pca_staging_entries(output_root) == []
+
+
+def test_pca_unconfirmed_group_create_and_filter_rejected(db, tmp_path):
+    env = _make_env(
+        db,
+        tmp_path,
+        name="ws-task4-unconfirmed",
+        dataset_status="system_inferred",
+    )
+    output_root = tmp_path / "output-task4-unconfirmed"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+    matrix_before = env.matrix_path.read_bytes()
+    group_before = env.group_path.read_bytes()
+
+    viz, v1 = _pca_create(db, env, output_root)
+    meta = _assert_pca_metadata(
+        v1,
+        visualization_id=viz.id,
+        version_number=1,
+        result_id=env.result.result_id,
+        artifact_id=env.artifact.artifact_id,
+        content_hash=env.matrix_sha,
+    )
+    assert meta["group"]["status"] == "unconfirmed"
+    assert meta["group"]["assignments"] == {}
+    assert meta["group_assignments"] == {}
+    assert meta["group_colors"] == {}
+    assert meta["display_filters"] == {}
+    assert meta["n_total"] == 4
+    assert meta["n_visible"] == 4
+    assert meta["n_filtered_out"] == 0
+    _assert_pca_artifact(
+        v1,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=1,
+    )
+
+    versions_before = _pca_version_snapshot(db, viz.id)
+    files_before = _pca_output_files(output_root)
+
+    with pytest.raises(
+        (VisualizationDataIntegrityError, VisualizationPatchError)
+    ):
+        _pca_apply_phrase(
+            db, env, output_root, viz.id, "只显示 Cancer 组的样本"
+        )
+    assert _pca_version_snapshot(db, viz.id) == versions_before
+    assert _pca_output_files(output_root) == files_before
+    assert _pca_staging_entries(output_root) == []
+    assert get_current_version(db, viz.id).id == v1.id
+    assert not canonical_artifact_path(
+        output_root, viz.id, 2, "pca"
+    ).exists()
+    assert env.matrix_path.read_bytes() == matrix_before
+    assert env.group_path.read_bytes() == group_before
+    assert result_json_path.read_bytes() == result_json_before
+
+
+def test_pca_tampered_matrix_rejected_on_create(db, tmp_path):
+    env = _make_env(db, tmp_path, name="ws-task4-stale-create")
+    output_root = tmp_path / "output-task4-stale-create"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+    group_before = env.group_path.read_bytes()
+
+    env.matrix_path.write_bytes(env.matrix_path.read_bytes() + b"G4,1,2,3,4\n")
+    tampered_bytes = env.matrix_path.read_bytes()
+    tampered_sha = _sha256(env.matrix_path)
+    assert tampered_sha != env.matrix_sha
+
+    with pytest.raises(
+        (VisualizationStaleError, VisualizationDataIntegrityError)
+    ):
+        _pca_create(db, env, output_root)
+    assert db.query(Visualization).filter_by(project_id="p1").count() == 0
+    assert db.query(VisualizationVersion).count() == 0
+    assert _pca_output_files(output_root) == []
+    assert _pca_staging_entries(output_root) == []
+    assert env.matrix_path.read_bytes() == tampered_bytes
+    assert env.group_path.read_bytes() == group_before
+    assert result_json_path.read_bytes() == result_json_before
+
+
+def test_pca_tampered_matrix_rejected_on_apply_without_new_version(
+    db, tmp_path
+):
+    env = _make_env(db, tmp_path, name="ws-task4-stale-apply")
+    output_root = tmp_path / "output-task4-stale-apply"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+    viz, v1 = _pca_create(db, env, output_root)
+    versions_before = _pca_version_snapshot(db, viz.id)
+    files_before = _pca_output_files(output_root)
+
+    env.matrix_path.write_bytes(env.matrix_path.read_bytes() + b"G4,1,2,3,4\n")
+    tampered_bytes = env.matrix_path.read_bytes()
+    assert _sha256(env.matrix_path) != env.matrix_sha
+
+    with pytest.raises(
+        (VisualizationStaleError, VisualizationDataIntegrityError)
+    ):
+        _pca_apply_phrase(
+            db, env, output_root, viz.id, "把标题改成 PCA 样本分布"
+        )
+    assert _pca_version_snapshot(db, viz.id) == versions_before
+    assert _pca_output_files(output_root) == files_before
+    assert _pca_staging_entries(output_root) == []
+    assert get_current_version(db, viz.id).id == v1.id
+    assert not canonical_artifact_path(
+        output_root, viz.id, 2, "pca"
+    ).exists()
+    assert env.matrix_path.read_bytes() == tampered_bytes
+    assert result_json_path.read_bytes() == result_json_before
+
+
+def test_pca_tampered_group_metadata_rejected_on_filter_apply(db, tmp_path):
+    env = _make_env(db, tmp_path, name="ws-task4-group-tamper")
+    output_root = tmp_path / "output-task4-group-tamper"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+    viz, v1 = _pca_create(db, env, output_root)
+    versions_before = _pca_version_snapshot(db, viz.id)
+    files_before = _pca_output_files(output_root)
+
+    env.group_path.write_bytes(env.group_path.read_bytes() + b"S5,Other\n")
+    tampered_group = env.group_path.read_bytes()
+    tampered_group_sha = _sha256(env.group_path)
+    assert tampered_group_sha != env.group_sha
+
+    with pytest.raises(
+        (VisualizationDataIntegrityError, VisualizationPatchError)
+    ):
+        _pca_apply_phrase(
+            db, env, output_root, viz.id, "只显示 Cancer 组的样本"
+        )
+    assert _pca_version_snapshot(db, viz.id) == versions_before
+    assert _pca_output_files(output_root) == files_before
+    assert _pca_staging_entries(output_root) == []
+    assert get_current_version(db, viz.id).id == v1.id
+    assert not canonical_artifact_path(
+        output_root, viz.id, 2, "pca"
+    ).exists()
+    # Validation never rewrites the source group file.
+    assert env.group_path.read_bytes() == tampered_group
+    assert result_json_path.read_bytes() == result_json_before
+
+
+def test_pca_restore_branch_and_missing_canonical_regeneration(db, tmp_path):
+    env = _make_env(db, tmp_path, name="ws-task4-restore")
+    output_root = tmp_path / "output-task4-restore"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+    matrix_before = env.matrix_path.read_bytes()
+    group_before = env.group_path.read_bytes()
+
+    viz, v1 = _pca_create(db, env, output_root)
+    v2 = _pca_apply_phrase(
+        db, env, output_root, viz.id, "把标题改成 PCA 样本分布"
+    )
+    assert v2.version_number == 2
+    baseline = _pca_version_snapshot(db, viz.id)
+    v1_row = _pca_version_row_snapshot(db, v1.id)
+    v2_row = _pca_version_row_snapshot(db, v2.id)
+    v1_path, _ = _assert_pca_artifact(
+        v1,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=1,
+    )
+    v2_path, v2_ref = _assert_pca_artifact(
+        v2,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=2,
+    )
+    v1_bytes = v1_path.read_bytes()
+    v2_bytes = v2_path.read_bytes()
+
+    # Missing canonical v2 artifact is deterministically regenerated on restore.
+    v2_path.unlink()
+    assert not v2_path.exists()
+    restored_v2 = restore_visualization_version(
+        db,
+        visualization_id=viz.id,
+        version_id_or_number=2,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+    assert restored_v2.id == v2.id
+    assert restored_v2.version_number == 2
+    assert v2_path.is_file()
+    assert v2_path.read_bytes() == v2_bytes
+    assert "sha256:" + hashlib.sha256(v2_path.read_bytes()).hexdigest() == v2_ref[
+        "sha256"
+    ]
+    assert _pca_version_row_snapshot(db, v1.id) == v1_row
+    assert _pca_version_row_snapshot(db, v2.id) == v2_row
+    assert _pca_version_snapshot(db, viz.id) == baseline
+    assert get_current_version(db, viz.id).id == v2.id
+    assert _pca_staging_entries(output_root) == []
+
+    # Restore v1 then branch: next apply becomes v3 with parent v1.
+    restored_v1 = restore_visualization_version(
+        db,
+        visualization_id=viz.id,
+        version_id_or_number=v1.id,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+    assert restored_v1.id == v1.id
+    assert get_current_version(db, viz.id).id == v1.id
+    assert _pca_version_snapshot(db, viz.id) == baseline
+    assert v1_path.read_bytes() == v1_bytes
+
+    v3 = _pca_apply_phrase(
+        db, env, output_root, viz.id, "只显示 Cancer 组的样本"
+    )
+    assert v3.version_number == 3
+    assert v3.parent_version_id == v1.id
+    assert v3.operation == "DISPLAY_FILTER"
+    spec3 = version_spec(v3)
+    assert spec3.filters.display_only == {"groups": ["Cancer"]}
+    assert spec3.style.title is None
+    meta3 = _assert_pca_metadata(
+        v3,
+        visualization_id=viz.id,
+        version_number=3,
+        result_id=env.result.result_id,
+        artifact_id=env.artifact.artifact_id,
+        content_hash=env.matrix_sha,
+    )
+    assert meta3["display_filters"] == {"groups": ["Cancer"]}
+    assert meta3["n_total"] == 4
+    assert meta3["n_visible"] == 2
+    assert meta3["n_filtered_out"] == 2
+    _assert_pca_artifact(
+        v3,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=3,
+    )
+    after = _pca_version_snapshot(db, viz.id)
+    assert after[: len(baseline)] == baseline
+    assert [row["version_number"] for row in after] == [1, 2, 3]
+    assert _pca_version_row_snapshot(db, v1.id) == v1_row
+    assert _pca_version_row_snapshot(db, v2.id) == v2_row
+    assert v1_path.read_bytes() == v1_bytes
+    assert v2_path.read_bytes() == v2_bytes
+    assert env.matrix_path.read_bytes() == matrix_before
+    assert env.group_path.read_bytes() == group_before
+    assert result_json_path.read_bytes() == result_json_before
+    assert _pca_staging_entries(output_root) == []
+
+
+def test_pca_export_and_missing_canonical_regeneration_no_version_mutation(
+    db, tmp_path
+):
+    env = _make_env(db, tmp_path, name="ws-task4-export")
+    output_root = tmp_path / "output-task4-export"
+    viz, v1 = _pca_create(db, env, output_root)
+    v2 = _pca_apply_phrase(
+        db, env, output_root, viz.id, "把标题改成 PCA 样本分布"
+    )
+    baseline = _pca_version_snapshot(db, viz.id)
+    v1_row = _pca_version_row_snapshot(db, v1.id)
+    v2_row = _pca_version_row_snapshot(db, v2.id)
+    v2_path, v2_ref = _assert_pca_artifact(
+        v2,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=2,
+    )
+    v2_bytes = v2_path.read_bytes()
+
+    out_dir = tmp_path / "exports" / "pca"
+    result = export_visualization(
+        db,
+        visualization_id=viz.id,
+        out_dir=out_dir,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+    assert result.visualization_id == viz.id
+    assert result.version_id == v2.id
+    assert result.version_number == 2
+    assert result.analysis_result_id == env.result.result_id
+    assert set(result.formats) == {"svg"}
+    copy_path = Path(result.formats["svg"])
+    assert copy_path.is_file()
+    assert copy_path.name == f"{viz.id}_v2.svg"
+    assert copy_path.read_bytes() == v2_bytes
+    embedded = _svg_metadata(copy_path.read_text(encoding="utf-8"))
+    assert embedded["visualization_id"] == viz.id
+    assert embedded["visualization_version_id"] == v2.id
+    assert embedded["visualization_version_number"] == 2
+    assert embedded["analysis_result_id"] == env.result.result_id
+    assert embedded["group"]["status"] == "confirmed"
+    assert embedded["n_features"] == 3
+    metadata = result.metadata
+    assert metadata["analysis_result_id"] == env.result.result_id
+    assert metadata["visualization_id"] == viz.id
+    assert metadata["version_id"] == v2.id
+    assert metadata["version_number"] == 2
+    assert metadata["adapter_version"] == ADAPTER_VERSION
+    assert metadata["renderer"] == "pca"
+    assert metadata["analysis_rerun"] is False
+    assert v2_path.read_bytes() == v2_bytes
+    assert _pca_version_snapshot(db, viz.id) == baseline
+    assert _pca_version_row_snapshot(db, v1.id) == v1_row
+    assert _pca_version_row_snapshot(db, v2.id) == v2_row
+    assert _pca_staging_entries(output_root) == []
+
+    # Missing canonical: export regenerates exact pca bytes without new rows.
+    v2_path.unlink()
+    assert not v2_path.exists()
+    out_missing = tmp_path / "exports" / "pca-missing"
+    result_missing = export_visualization(
+        db,
+        visualization_id=viz.id,
+        out_dir=out_missing,
+        store_root=env.store_root,
+        output_root=output_root,
+        version_id_or_number=2,
+    )
+    assert v2_path.is_file()
+    assert v2_path.read_bytes() == v2_bytes
+    assert "sha256:" + hashlib.sha256(v2_path.read_bytes()).hexdigest() == v2_ref[
+        "sha256"
+    ]
+    assert Path(result_missing.formats["svg"]).read_bytes() == v2_bytes
+    assert _pca_version_snapshot(db, viz.id) == baseline
+    assert _pca_version_row_snapshot(db, v1.id) == v1_row
+    assert _pca_version_row_snapshot(db, v2.id) == v2_row
+    assert _pca_staging_entries(output_root) == []
+
+
+def test_pca_flow_never_calls_r_skill_executor_or_runner(
+    db, tmp_path, monkeypatch
+):
+    calls = _forbid_pca_execution(monkeypatch)
+    env = _make_env(db, tmp_path, name="ws-task4-no-r")
+    output_root = tmp_path / "output-task4-no-r"
+    result_json_path = _pca_result_json_path(env)
+    result_json_before = result_json_path.read_bytes()
+
+    viz, v1 = _pca_create(db, env, output_root)
+    v2 = _pca_apply_phrase(
+        db, env, output_root, viz.id, "把标题改成 PCA 样本分布"
+    )
+    v3 = _pca_apply_phrase(
+        db, env, output_root, viz.id, "只显示 Cancer 组的样本"
+    )
+    baseline = _pca_version_snapshot(db, viz.id)
+
+    v2_path, _ = _assert_pca_artifact(
+        v2,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=2,
+    )
+    v2_bytes = v2_path.read_bytes()
+    v2_path.unlink()
+    restored = restore_visualization_version(
+        db,
+        visualization_id=viz.id,
+        version_id_or_number=2,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+    assert restored.id == v2.id
+    assert v2_path.read_bytes() == v2_bytes
+    assert _pca_version_snapshot(db, viz.id) == baseline
+
+    export_result = export_visualization(
+        db,
+        visualization_id=viz.id,
+        out_dir=tmp_path / "exports-no-r",
+        store_root=env.store_root,
+        output_root=output_root,
+        version_id_or_number=v3.id,
+    )
+    v3_path, _ = _assert_pca_artifact(
+        v3,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=3,
+    )
+    assert Path(export_result.formats["svg"]).read_bytes() == v3_path.read_bytes()
+    assert _pca_version_snapshot(db, viz.id) == baseline
+
+    # Direct regeneration path also works without execution side effects.
+    v1_path, _ = _assert_pca_artifact(
+        v1,
+        output_root=output_root,
+        visualization_id=viz.id,
+        version_number=1,
+    )
+    v1_bytes = v1_path.read_bytes()
+    v1_path.unlink()
+    restored_path = regenerate_version_artifact(
+        db,
+        version_id=v1.id,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+    assert restored_path == v1_path
+    assert v1_path.read_bytes() == v1_bytes
+    assert _pca_version_snapshot(db, viz.id) == baseline
+    assert _pca_staging_entries(output_root) == []
+    assert result_json_path.read_bytes() == result_json_before
+    assert calls == []
