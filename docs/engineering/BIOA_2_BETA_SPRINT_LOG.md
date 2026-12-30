@@ -68,3 +68,17 @@
   - Scenario A real DE: 1 passed, 19.02s (isolated sanitized R wrapper).
   - Subagent reported 27 passed (test_beta_e2e + test_wp2_agent_flow) in sanitized R env; legacy suite 37 passed in sanitized R env.
 - Next: C3 enrichment dotplot MVP (in progress); then final controller focused/audit/benchmark/full-suite verification, docs/completion report.
+
+## Milestone 3 — C3 enrichment dotplot + final focused verification (01:20 CST)
+
+- **C3 commit `0cebca0`**: `EnrichmentDotplotAdapter` (enrichment_result.csv required pathway/n_genes/fold_enrichment/padj with aliases, invalid row skipping, in-memory `max_padj`/`min_gene_count`/`top_n`, counts/filter metadata, source immutable), deterministic `EnrichmentDotplotRenderer` (`enrichment_dotplot`, fold enrichment x, sqrt-size gene count, `-log10(padj)` color, size legend, highlight_terms rings/labels, protected core + extra metadata IDs), `annotations.highlight_terms`, strict enrichment allowlist/spec validation, registry third chart, chart-aware publication (common metadata only/params enrichment-only), generic service create/apply/restore/regenerate/export; tests `tests/test_wp2_enrichment_dotplot.py` (11 tests, 1756 lines).
+  - C3 review: **Approved**, no Critical/Important; minors deferred (alias table duplication, direct-renderer display_filters reporting-only, spec_issues chart-path strictness, no empty-state chart, minor test nits).
+- Controller isolated sanitized focused verification at `0cebca0`:
+  - 295 passed in 206.88s (15 files: test_beta_e2e, test_wp2_agent_flow, test_wp2_enrichment_dotplot, test_data_understanding, test_wp2_operations/volcano_mvp/pca/service/render_persistence/export/persistence/concurrency, test_wp0_compatibility, test_db_migrations, test_presentation_phase5; includes real DE Scenario A under Windows R wrapper).
+  - audit-skills: exit 0, ok=true, n_skills=27, n_errors=0, n_warnings=0.
+  - benchmark: exit 0, bioa.benchmark/v1, total=8, passed=8; no benchmarks/reports left in repo.
+- **Full suite (101 test files, groups A=55/B=46, isolated sanitized env at `0cebca0`)**:
+  - Group A: **616 passed** in 699.03s (11:39, EXIT=0).
+  - Group B clean run: **428 passed / 8 failed** in 571.50s (09:31, EXIT=1) — all 8 are known local Windows R/UNC GEO/TCGA environment failures (4 `test_geo_download.py`, 4 `test_tcga_download.py`; `test_download_analysis_flow.py` passed this run). Initial Group B run had 2 extra failures from a session-created gitignored `envs/bioa-base` conda env; it was moved reversibly to `/tmp/bioa_env_backup_beta/`, the 2 affected tests re-passed, and Group B was rerun clean.
+  - Total: **1044 passed / 8 failed** (1052 tests); no new regressions.
+- Documentation: `ADR-006-data-understanding-and-beta-integration.md` added; ADR-002 WP2-C3/WP2-D section added; `BIOA_2_BETA_COMPLETION_REPORT.md` + memo §13 updated and committed.

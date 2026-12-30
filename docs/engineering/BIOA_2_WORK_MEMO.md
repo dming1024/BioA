@@ -3,7 +3,7 @@
 **日期:** 2026-12-30（Session A + B + C + final review + Session C2 hardening + WP2-A + WP2-B + WP2-B final fix wave + WP2-C1 + WP2-C2 完成）
 **分支:** `feature/bioa-2.0`
 **基线 commit:** `b035d1c854ffa7894dccc619b657e2f942f87992`
-**当前状态:** WP0 + WP1 已提交到 `feature/bioa-2.0`：Commit 1 `72cd80c846e40f011629ddbf7aabe2b64dc2cc56`（WP0）、Commit 2 `8c32892b82bb4e9ea6eaa02830789280d74715d6`（WP1）；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复并包含在提交中。WP2-A（可视化持久化）Task 1–4 已提交（4 个 commit，见 §9），Task 5 文档与聚焦验证已完成。WP2-B（operation model / intent / spec patch）Task 1–4 已提交（4 个 commit，见 §10），final review fix wave 已提交（`467b733`，见 §10）。WP2-C1（Volcano MVP）Task 1–4 已提交（5 个 commit，含 Task 3 review fix，见 §11），Task 5 导出 API、测试、文档与聚焦验证已完成。WP2-C2（PCA）Task 1–4 已提交（6 个 commit，含 2 个修复，见 §12），Task 5 文档与聚焦验证已完成；WP2-C2 final-review fix wave 已提交（`9958e3a`，见 §12）。controller 隔离 sanitized 环境验证（phase5/audit/benchmark/全量，含 fix wave 后）已执行：聚焦 244 passed、phase5 10 passed、audit 27/0/0、benchmark 8/8、全量 992 passed / 9 已知本地环境失败（见 §4）。WP2-C3 / WP2-D 尚未开始（截至 C2 收尾）。最终 Git 状态见 §8。
+**当前状态:** WP0 + WP1 已提交到 `feature/bioa-2.0`：Commit 1 `72cd80c846e40f011629ddbf7aabe2b64dc2cc56`（WP0）、Commit 2 `8c32892b82bb4e9ea6eaa02830789280d74715d6`（WP1）；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复并包含在提交中。WP2-A（可视化持久化）Task 1–4 已提交（4 个 commit，见 §9），Task 5 文档与聚焦验证已完成。WP2-B（operation model / intent / spec patch）Task 1–4 已提交（4 个 commit，见 §10），final review fix wave 已提交（`467b733`，见 §10）。WP2-C1（Volcano MVP）Task 1–4 已提交（5 个 commit，含 Task 3 review fix，见 §11），Task 5 导出 API、测试、文档与聚焦验证已完成。WP2-C2（PCA）Task 1–4 已提交（6 个 commit，含 2 个修复，见 §12），Task 5 文档与聚焦验证已完成；WP2-C2 final-review fix wave 已提交（`9958e3a`，见 §12）。controller 隔离 sanitized 环境验证（phase5/audit/benchmark/全量，含 fix wave 后）已执行：聚焦 244 passed、phase5 10 passed、audit 27/0/0、benchmark 8/8、全量 992 passed / 9 已知本地环境失败（见 §4）。WP2-C3 / WP2-D 尚未开始（截至 C2 收尾）。**2026-12-31 Beta 冲刺**已完成 WP2-C3 enrichment dotplot、WP2-D 对话可视化核心、WP3 数据理解与 WP4 DE 端到端集成（commits/验证见 §13；controller 全量 1044 passed / 8 已知本地环境失败）；最终 Git 状态见 §8。
 **环境:** 当前本地为 WSL2（项目由云端拉取）。`.venv/bin/python` 原为断链（指向 `/root/miniforge3/bin/python3.13`），已本地重指向 `/home/dongl/miniconda3/bin/python3`（当前 CPython 3.13.2；conda base 因旧测试副作用被更新过）并复用 `.venv/lib/python3.13/site-packages`（依赖版本一致）。无 Linux Rscript（conda base 后来因旧测试副作用装有 R 4.5.3）；R 相关测试使用 Windows R 4.5.0（`/mnt/c/R/R-4.5.0/bin/x64/Rscript.exe`，所需 R 包齐全），经 `/tmp/bioa-rbin/Rscript` 转发并设置 `WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED"`（详见 §4）。Session C2 重新生成的 6 份验证报告记录的 `environment` 为本地环境（Python 3.13.2 / R 4.5.0 / WSL2 Linux-6.6.87.2）；静态哈希/数据集哈希校验只依赖技能包与 fixture 内容。
 
 ---
@@ -718,3 +718,44 @@ WP2-C1 聚焦/phase5/audit/benchmark/全量验证结果见 §4 `Session WP2-C1 �
 - **Critical — `PCARenderer` 零方差缺陷修复**：`bioa/presentation/renderers/pca.py` 原 `_power_iteration` 从 uniform 向量出发；feature 中心化后 `Cov @ 1 = 0`，导致 `w` 为 0、`lam1/lam2 = 0`、所有样本坐标 `(0,0)`、variance 0.0%。已替换为确定性对称 Jacobi 特征分解 `_symmetric_eigen`（降序特征值、确定性 tie-break、canonical sign、归一化），保留常量输入显式零方差路径与全部 renderer 参数/metadata/backcompat 契约；不改 `AnalysisResult` schema、科学分析流水线/R 算法。回归测试（更新 `test_pca_renderer_preserves_variance_coordinates_and_backcompat`、新增 `test_pca_renderer_eigen_computation_variance_and_zero_variance_edge`）断言变量输入非零 variance/非重合坐标、重复渲染 SVG/metadata 完全一致、两样本 PC1≈100%/PC2≈0%、常量输入零方差。
 - **Important — service 共享 xlsx-capable 表格读取器**：删除 `bioa/visualization/service.py` 中重复的 CSV-only `_read_local_table`/`_decode_table_bytes`/`_detect_delimiter`，改为复用 `bioa/visualization/data.py` 的同一本地 stdlib reader（CSV/TSV/TXT(.gz)/XLSX/XLSM）；service group-provenance 解析（group 表与 matrix header coverage check）因此与 adapter/`dataset_flow.read_any_table` 一致。新增 service-level 测试 `test_pca_service_group_resolution_with_xlsx_matrix_and_csv_group` 与 `test_pca_service_group_resolution_with_csv_matrix_and_xlsx_group`，覆盖 XLSX 矩阵 + CSV 分组与 CSV 矩阵 + XLSX 分组均解析为 confirmed 并产生分组颜色/filter。
 - **TDD/验证**：RED 4 failed（旧实现 0.0 variance / group.status invalid）→ GREEN 4 passed；最终聚焦套件 244 passed in 10.93s（subagent 本地运行）。Controller 隔离 sanitized 环境（HEAD `ae8ff2b`）验证：聚焦 244 passed、phase5 10 passed、audit 27/0/0、benchmark 8/8、全量 992 passed / 9 已知本地 Windows R/UNC GEO/TCGA 环境失败（详见 §4）；真实 `data/bioa.db` 未被读取或修改；C2 收尾时 WP2-C3（enrichment）与 WP2-D 尚未开始。
+
+---
+
+## 13. BioA 2.0 Beta 冲刺（2026-12-31，feature/bioa-2.0）
+
+**范围：** WP2-C3 enrichment dotplot 基础 MVP、WP2-D 对话可视化核心、WP3 实用结构化数据理解、WP4 DE 端到端集成与 Beta 验证。
+
+### 已提交 commits（2026-12-31）
+
+- `32a4866` docs: Beta sprint baseline/recon log（`docs/engineering/BIOA_2_BETA_SPRINT_LOG.md`）
+- `2a7bd84` feat(bioa-2.0): add conversational visualization flow (B1) — `bioa/agent/visualization_flow.py`、`project_chat.py` hook、intent required phrases、`tests/test_wp2_agent_flow.py`/`test_wp2_operations.py`
+- `a768aa8` feat(bioa-2.0): add deterministic practical data understanding (B2) — `bioa/data/understanding.py`、`profiler.py`、`dataset_flow.py`、`data/__init__.py`、`tests/test_data_understanding.py`
+- `5adc37a` fix(bioa-2.0): address B1 visualization flow review findings — export format phrases, execution `ok` flags, pending proposal/clarification precedence, mixed style+annotation follow-ups
+- `d73deb5` fix(bioa-2.0): harden data understanding evidence and flow failure handling (B2) — unknown dimensions for uninspected files, single-level group confidence/confirmation, diagnostic build/save failure handling
+- `056f4d7` docs(bioa-2.0): record Beta milestone 1 B1/B2 progress
+- `a0146c7` feat(bioa-2.0): integrate DE understanding and visualization e2e (B3) — DE auto-Volcano v1 + PNG preview, legacy DE style compatibility projection, DataUnderstanding proposal/group confirmation UX, missing-group supply, `tests/test_beta_e2e.py`
+- `088df7b` fix(bioa-2.0): harden group confirmation and understanding provenance (B3) — strict mapping/attachment validation, task-scoped understanding/provenance matching, confirmation groups from confirmed proposal/understanding
+- `5d9c3b4` fix(bioa-2.0): preserve attached group metadata and verify samples (B3) — preserve batch/paired metadata columns; sample-set verification
+- `052b3de` docs(bioa-2.0): record Beta milestone 2 B3 e2e integration
+- `0cebca0` feat(bioa-2.0): add basic enrichment dotplot MVP (C3) — `EnrichmentDotplotAdapter`、`EnrichmentDotplotRenderer`、`highlight_terms`、allowlist/validation、chart-aware publication、`tests/test_wp2_enrichment_dotplot.py`
+- 最终文档 commit：`ADR-006`、`ADR-002` 更新、本备忘录 §13、`BIOA_2_BETA_COMPLETION_REPORT.md`、sprint log（hash 见最终提交/Git 状态）
+
+### 关键决策/实现
+
+1. **WP3 `bioa.data_understanding/v1`**：确定性无 LLM 结果模型（files/file_id/observed dimensions、column_profiles、inferred data/expression types、HIGH/MEDIUM/LOW confidence、structured evidence、candidate gene/sample/group columns、warnings、required_user_confirmations）；未检查文件 dimensions 为未知而非 0×0；模糊整数/log/未知矩阵绝不自信标记为 counts；单水平分组降级 LOW 并需确认；`dataset_flow` 持久化 `datasets/<id>.understanding.json`，失败仅记录诊断不阻塞主流程；proposal 中显示 compact understanding + 显式样本分组确认；缺失分组需严格映射/附件（拒绝重复/不完整/未知样本/不可枚举 counts；附件保留 batch/paired 元数据列；sample-set 校验）；manifest/provenance 记录 `dataset_spec_sha256`/`data_understanding_path`/`data_understanding_sha256`（仅 task-scoped 或 dataset-id 匹配）。
+2. **WP2-D 对话流**：`bioa/agent/visualization_flow.py` + 最小 `project_chat` hook（不改写 project_chat）；解析目标/ownership；从已保存 DE result 创建 Volcano v1；style/display filter/reference line/highlight/top-N 产生不可变版本；restore previous/list/export；阈值歧义持久化为一个问题并按参考线/显示过滤/重算确定性路由；分析重算/待确认 proposal 优先交回既有分析流程；不调用 R/SkillExecutor；返回 `AnalysisResult:`/`Visualization: ... vN`/artifact 路径/`analysis_rerun=False`/`execution.ok`；更新 `latest_visualization`。
+3. **WP4 集成/兼容**：成功 DE 后自动创建 Volcano v1（幂等、纯 Python、失败仅警告）并把既有 `volcano.png` 作为终端图像 descriptor，保留旧 artifacts 名称集合；旧 DE style/highlight 请求通过窄兼容投影保持 legacy 字段（`skill=differential_expression`、`execution.rerendered`、`analysis_rerun=False`、同 `run_id`、legacy params/summary style+highlight、assistant `未重新运行统计分析`），仅双写展示字段，不改 scientific counts/latest_run/源文件/AnalysisResult；`visualize_de` 保持 legacy；组合 style+highlight 只产生一个不可变版本。
+4. **WP2-C3 enrichment dotplot**：`enrichment_result.csv` 必需列 `pathway/n_genes/fold_enrichment/padj`；内存 display filters `max_padj`/`min_gene_count`/`top_n`；确定性 SVG 点图（x=fold enrichment、点大小=n_genes、颜色=-log10(padj)、size legend、highlight_terms、受保护核心 metadata + extra IDs）；allowlist/严格值校验；chart-aware publication 仅通用元数据/参数；service create/apply/restore/regenerate/export 通过既有路径；legacy `enrichment_plot` 未改；WP2-D enrichment create 路由未启用（文档明示）。
+5. **已知边界**：完整 legacy DB `Artifact`/`presentation_update` ProvenanceRecord/metadata 双写未穷尽（仅展示上下文/结果产物兼容 + 既有 legacy 测试通过）；PCA create 与 enrichment create 仅 service/API 可用，WP2-D 尚未开放自然语言创建；无 `/viz` slash 命令；WP3 低置信度确认若干仍为建议/现有 interviewer+QC 门控，未统一为所有路径硬阻断；真实 `data/bioa.db` 未触碰。
+
+### 验证（实际运行）
+
+- Controller 隔离 sanitized 环境（HEAD `0cebca0`）：
+  - 聚焦 15 文件（`test_beta_e2e`、`test_wp2_agent_flow`、`test_wp2_enrichment_dotplot`、`test_data_understanding`、`test_wp2_operations/volcano_mvp/pca/service/render_persistence/export/persistence/concurrency`、`test_wp0_compatibility`、`test_db_migrations`、`test_presentation_phase5`）：**295 passed in 206.88s**（含真实 DE Scenario A）。
+  - `--audit-skills --json`：exit 0，27 技能 0 error/0 warning。
+  - `--benchmark --json --benchmark-out /tmp/bioA_benchmark_beta.json`：exit 0，8/8 passed；`benchmarks/reports/` 未留下。
+  - 全量（101 测试文件，A=55/B=46，HEAD `0cebca0`）：Group A **616 passed** in 699.03s（EXIT=0）；Group B 干净重跑 **428 passed / 8 failed** in 571.50s（EXIT=1）；合计 **1044 passed / 8 failed**（1052 tests）。8 个失败全部为已知本地 Windows R/UNC GEO/TCGA 环境限制（4 `test_geo_download.py` + 4 `test_tcga_download.py`；`test_download_analysis_flow.py` 本轮通过），无新增回归，不计为通过。首次 Group B 运行额外出现 2 个与环境副作用有关的失败（会话测试创建了 gitignored `envs/bioa-base` conda env，被检测为 mamba 后端）；已把 `envs/bioa-base` 与锁文件移至 `/tmp/bioa_env_backup_beta/`（可逆备份），受影响两项测试复跑 2 passed，并干净重跑 Group B 得到上述结果。
+- Subagent 本地（不归为 controller 隔离环境）：B3 报告 legacy R 套件 37 passed（sanitized R env）；B3 fix 后 `test_beta_e2e`+`test_wp2_agent_flow` 27 passed；C3 11 tests + 207 focused；controller 已独立复跑 295 focused。
+- 已知 9 个本地 Windows R/UNC GEO/TCGA 环境失败仍不计为通过；云端 Linux+R 环境本机不可用。
+- 审查：B1 review 1 Critical+3 Important → `5adc37a` → re-review Approved；B2 review 3 Important → `d73deb5` → Approved；B3 review 3 Important → `088df7b` + attachment regression → `5d9c3b4` → Approved；C3 review Approved（无 Critical/Important）。
+- 真实 `data/bioa.db` 未读取或修改；无 DB migration/科学算法/AnalysisResult schema 变更；新增文档 `ADR-006`、`BIOA_2_BETA_COMPLETION_REPORT.md`、`BIOA_2_BETA_SPRINT_LOG.md`。

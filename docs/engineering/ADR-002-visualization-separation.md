@@ -622,3 +622,47 @@ source artifacts, `AnalysisResult`, DB schema/migrations or invoking R.
   including PCA annotation/filter schema, patch allowlist/validation and
   intent parser coverage); `tests/test_wp2_volcano_mvp.py` updated for the
   second registered chart type.
+
+## WP2-C3 Enrichment Dotplot and WP2-D Conversational Integration (2026-12-31 Beta sprint)
+
+- **WP2-C3 (commit `0cebca0`)** — `bioa/visualization/data.py`
+  (`EnrichmentDotplotAdapter`, chart type `enrichment_dotplot`,
+  `enrichment_result.csv`, required `pathway/n_genes/fold_enrichment/padj`,
+  invalid-row skipping, deterministic display filters `max_padj` /
+  `min_gene_count` / `top_n`, in-memory counts/metadata);
+  `bioa/presentation/renderers/enrichment_dotplot.py` deterministic SVG
+  dotplot (fold enrichment x, dot size gene count, color `-log10(padj)`,
+  size legend, highlight terms, protected core + extra metadata IDs,
+  registered as `enrichment_dotplot`; legacy `enrichment_plot` untouched);
+  `models.py` (`annotations.highlight_terms`), `operations.py`
+  (enrichment allowlist + strict validation), `validators.py`,
+  `registry.py` (third registered chart type), `publication.py`
+  (chart-aware enrichment params/empty chart-specific required keys),
+  `__init__.py` exports; `tests/test_wp2_enrichment_dotplot.py` (11 tests:
+  adapter/filter/immutability, renderer/metadata/highlight, allowlist/spec
+  validation, service create/apply/restore/regenerate/export, no R).
+- **WP2-D core (commits `2a7bd84`, `5adc37a`)** —
+  `bioa/agent/visualization_flow.py` + minimal `project_chat.py` hook:
+  target resolution/ownership, deterministic create Volcano from saved DE
+  result, immutable style/filter/reference-line/highlight/top-N updates,
+  restore previous/list versions/export, persisted ambiguity clarification
+  (threshold), `latest_visualization` memory, result IDs/version/artifact
+  paths and `analysis_rerun=False`; analysis recalculation falls through to
+  existing proposals; no R/SkillExecutor in viz turns; parser phrase fixes for
+  required EN/ZH requests; `tests/test_wp2_agent_flow.py` + operations tests.
+- **WP4/Beta integration (commits `a0146c7`, `088df7b`, `5d9c3b4`)** —
+  auto-create Volcano v1 after validated DE + existing `volcano.png` terminal
+  image preview; legacy DE style/highlight compatibility projection
+  (`skill`/`execution.params`/`summary`/`run_id`/`rerendered`, display-only
+  context dual-write without touching scientific counts/source/AnalysisResult,
+  single immutable version for combined style+highlight, `visualize_de`
+  remains legacy); DataUnderstanding summary/proposal/group confirmation
+  audit, missing-group mapping/attachment validation + design metadata
+  preservation; `tests/test_beta_e2e.py`.
+- **Known limits:** full legacy DB `Artifact`/`presentation_update` provenance
+  dual-write is not exhaustive; PCA create and enrichment dotplot create are
+  available through service/API paths but not yet through WP2-D natural
+  language create routing; `/viz` slash commands are not implemented;
+  cross-chart conversion remains deferred (`COMPATIBLE_CHART_CONVERSIONS={}`).
+  See `ADR-006-data-understanding-and-beta-integration.md` and
+  `BIOA_2_BETA_COMPLETION_REPORT.md`.
