@@ -269,6 +269,10 @@ def _validate_metadata(
         raise VisualizationPublicationError(
             "rendered metadata source_result_id must be a non-empty string"
         )
+    if source_result_id != spec.analysis_result_id:
+        raise VisualizationPublicationError(
+            "rendered metadata source_result_id must equal analysis_result_id"
+        )
     data_ref = metadata.get("data_ref")
     if not isinstance(data_ref, dict):
         raise VisualizationPublicationError(
@@ -327,6 +331,23 @@ def _validate_metadata(
         )
 
 
+def _canonicalize_spec_content_hash(
+    spec: VisualizationSpec,
+) -> VisualizationSpec:
+    """Normalize ``spec.data_ref.content_hash`` to canonical ``sha256:<hex>``."""
+    try:
+        canonical_hash = normalize_sha256(spec.data_ref.content_hash)
+    except VisualizationDataIntegrityError as exc:
+        raise VisualizationPublicationError(str(exc)) from exc
+    if canonical_hash == spec.data_ref.content_hash:
+        return spec
+    copied = spec.model_copy(deep=True)
+    copied.data_ref = copied.data_ref.model_copy(
+        update={"content_hash": canonical_hash}
+    )
+    return copied
+
+
 def _render_staging(
     *,
     output_root: str | Path,
@@ -350,6 +371,7 @@ def _render_staging(
         raise VisualizationPublicationError(
             "spec must be a VisualizationSpec"
         )
+    spec = _canonicalize_spec_content_hash(spec)
     if not isinstance(version_id, str) or not version_id.strip():
         raise VisualizationPublicationError("version_id must be a non-empty string")
     if not _is_int(version_number) or version_number < 1:
@@ -394,16 +416,13 @@ def _render_staging(
         if isinstance(annotation_ref, dict):
             raw_reference_lines = dict(annotation_ref)
 
-    source_result_id = adapter_metadata.get("source_result_id")
-    if not isinstance(source_result_id, str) or not source_result_id.strip():
-        source_result_id = spec.analysis_result_id
     core_metadata: dict[str, Any] = {
         "visualization_id": spec.visualization_id,
         "visualization_version_id": version_id,
         "visualization_version_number": version_number,
         "spec_schema_version": spec.schema_version,
         "analysis_result_id": spec.analysis_result_id,
-        "source_result_id": source_result_id,
+        "source_result_id": spec.analysis_result_id,
         "data_ref": {
             "artifact_id": spec.data_ref.artifact_id,
             "content_hash": spec.data_ref.content_hash,
@@ -621,6 +640,97 @@ def _cleanup_final_file(target: Path) -> None:
         pass
 
 
+def _validate_staged_for_publish(staged: StagedRender) -> VisualizationSpec:
+    """Verify a staged render is internally consistent and canonical.
+
+    Rejects hand-built or mismatched staged renders before any DB write or
+    final file publication.
+    """
+    if staged.spec is None:
+        raise VisualizationPublicationError(
+            "staged render is missing its visualization spec"
+        )
+    if not isinstance(staged.spec, VisualizationSpec):
+        raise VisualizationPublicationError(
+            "staged spec must be a VisualizationSpec"
+        )
+    spec = _canonicalize_spec_content_hash(staged.spec)
+    if not isinstance(staged.version_id, str) or not staged.version_id.strip():
+        raise VisualizationPublicationError(
+            "staged version_id must be a non-empty string"
+        )
+    if not _is_int(staged.version_number) or staged.version_number < 1:
+        raise VisualizationPublicationError(
+            "staged version_number must be a positive integer"
+        )
+    if not isinstance(staged.visualization_id, str) or not staged.visualization_id.strip():
+        raise VisualizationPublicationError(
+            "staged visualization_id must be a non-empty string"
+        )
+    if not isinstance(staged.renderer, str) or not staged.renderer.strip():
+        raise VisualizationPublicationError(
+            "staged renderer must be a non-empty string"
+        )
+    if staged.visualization_id != spec.visualization_id:
+        raise VisualizationPublicationError(
+            "staged visualization_id does not match spec"
+        )
+    if not isinstance(staged.metadata, dict):
+        raise VisualizationPublicationError("staged metadata must be a dict")
+
+    final_path = Path(staged.final_path)
+    try:
+        resolved_final = final_path.resolve()
+    except OSError as exc:
+        raise VisualizationPublicationError(
+            f"unable to resolve staged final_path {final_path}: {exc}"
+        ) from exc
+    parts = resolved_final.parts
+    if (
+        len(parts) < 5
+        or parts[-1] != f"{staged.renderer}.svg"
+        or parts[-2] != f"v{staged.version_number}"
+        or parts[-3] != staged.visualization_id
+        or parts[-4] != VISUALIZATIONS_DIRNAME
+    ):
+        raise VisualizationPublicationError(
+            f"staged final_path is not in the canonical artifact layout: {final_path}"
+        )
+    output_root = Path(*parts[:-4])
+    expected_final = canonical_artifact_path(
+        output_root,
+        staged.visualization_id,
+        staged.version_number,
+        staged.renderer,
+    )
+    if final_path != expected_final:
+        raise VisualizationPublicationError(
+            f"staged final_path {final_path} does not match canonical artifact "
+            f"path {expected_final}"
+        )
+
+    try:
+        registration = get_chart_registration(spec.chart_type)
+    except VisualizationError as exc:
+        raise VisualizationPublicationError(
+            f"unsupported chart type for publication: {spec.chart_type!r}"
+        ) from exc
+    if staged.renderer != registration.renderer_name:
+        raise VisualizationPublicationError(
+            f"staged renderer {staged.renderer!r} does not match registered "
+            f"renderer {registration.renderer_name!r} for chart_type "
+            f"{spec.chart_type!r}"
+        )
+    _validate_metadata(
+        staged.metadata,
+        spec=spec,
+        version_id=staged.version_id,
+        version_number=staged.version_number,
+        registration=registration,
+    )
+    return spec
+
+
 def publish_staged_version(
     db: Session,
     *,
@@ -643,15 +753,7 @@ def publish_staged_version(
     if not isinstance(staged, StagedRender):
         raise VisualizationPublicationError("staged must be a StagedRender")
     try:
-        if staged.spec is None:
-            raise VisualizationPublicationError(
-                "staged render is missing its visualization spec"
-            )
-        spec = staged.spec
-        if staged.visualization_id != spec.visualization_id:
-            raise VisualizationPublicationError(
-                "staged visualization_id does not match spec"
-            )
+        spec = _validate_staged_for_publish(staged)
         if not staged.staging_path.is_file():
             raise VisualizationPublicationError(
                 f"staging artifact not found: {staged.staging_path}"
@@ -938,6 +1040,19 @@ def _find_recorded_svg_ref(version: VisualizationVersion) -> tuple[Path, str]:
     return Path(raw_path), recorded_sha
 
 
+def _replay_extra_metadata(version: VisualizationVersion) -> dict[str, Any] | None:
+    """Reconstruct deterministic non-core extra metadata recorded at publication."""
+    recorded = version.renderer_metadata_json
+    if not isinstance(recorded, dict):
+        return None
+    extra = {
+        key: value
+        for key, value in recorded.items()
+        if key not in _REQUIRED_METADATA_KEYS
+    }
+    return extra or None
+
+
 def regenerate_version_artifact(
     db: Session,
     *,
@@ -1009,6 +1124,7 @@ def regenerate_version_artifact(
         version_id=version.id,
         version_number=version.version_number,
         parent_version_id=version.parent_version_id,
+        extra_metadata=_replay_extra_metadata(version),
         check_final_exists=False,
     )
     try:

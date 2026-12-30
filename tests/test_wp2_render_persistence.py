@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -21,7 +21,7 @@ from bioa.presentation.renderer_registry import FigureArtifact
 from bioa.presentation.renderers.volcano import VolcanoRenderer
 from bioa.results.artifact_store import ArtifactStore
 from bioa.results.models import AnalysisResult, ArtifactRecord
-from bioa.visualization.data import ADAPTER_VERSION
+from bioa.visualization.data import ADAPTER_VERSION, VisualizationData
 from bioa.visualization.errors import (
     VisualizationArtifactIntegrityError,
     VisualizationDataIntegrityError,
@@ -1006,3 +1006,221 @@ def test_regenerate_missing_artifact_restores_bytes_without_mutating_version_row
     assert _staging_entries(output_root) == []
     assert len(list_versions(db, viz.id)) == 1
     assert get_visualization(db, viz.id).current_version_id == v1.id
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 regression coverage
+# ---------------------------------------------------------------------------
+
+
+def test_render_to_staging_binds_source_result_id_to_analysis_result_id(db, tmp_path):
+    env = _make_env(tmp_path)
+    output_root = tmp_path / "output"
+    spec = _spec(env, visualization_id="viz-source-id-001")
+    validated, registration, data = _load_volcano(db, env, spec)
+    divergent_data = VisualizationData(
+        chart_type=data.chart_type,
+        adapter_version=data.adapter_version,
+        header=data.header,
+        rows=data.rows,
+        metadata={**data.metadata, "source_result_id": "res-adapter-divergent"},
+    )
+    staged = render_to_staging(
+        output_root=output_root,
+        spec=spec,
+        data=divergent_data,
+        registration=registration,
+        version_id="vviz-source-id-0001",
+        version_number=1,
+        extra_metadata={
+            "source_result_id": "res-extra-divergent",
+            "analysis_result_id": "res-extra-divergent",
+        },
+    )
+    try:
+        assert staged.metadata["analysis_result_id"] == env.result.result_id
+        assert staged.metadata["source_result_id"] == env.result.result_id
+        comment = staged.svg.split("<!-- bioa-metadata: ", 1)[1].split(" -->", 1)[0]
+        embedded = json.loads(comment)
+        assert embedded["analysis_result_id"] == env.result.result_id
+        assert embedded["source_result_id"] == env.result.result_id
+    finally:
+        staged.cleanup_staging()
+
+
+def test_publish_and_regenerate_with_bare_uppercase_content_hash(db, tmp_path):
+    env = _make_env(tmp_path)
+    output_root = tmp_path / "output"
+    bare_upper = env.sha256.split(":", 1)[1].upper()
+    base_spec = _spec(env, visualization_id="viz-barehash-001")
+    spec = base_spec.model_copy(deep=True)
+    spec.data_ref = spec.data_ref.model_copy(update={"content_hash": bare_upper})
+
+    staged = _render_staged(
+        db,
+        env,
+        spec,
+        output_root=output_root,
+        version_id="vviz-barehash-0001",
+        version_number=1,
+    )
+    assert staged.spec is not None
+    assert staged.spec.data_ref.content_hash == env.sha256
+    assert staged.metadata["data_ref"]["content_hash"] == env.sha256
+    comment = staged.svg.split("<!-- bioa-metadata: ", 1)[1].split(" -->", 1)[0]
+    assert json.loads(comment)["data_ref"]["content_hash"] == env.sha256
+
+    viz, v1 = publish_staged_version(
+        db, staged=staged, project_id="p1", operation="CREATE"
+    )
+    assert v1.spec_json["data_ref"]["content_hash"] == env.sha256
+    assert v1.renderer_metadata_json["data_ref"]["content_hash"] == env.sha256
+    canonical = staged.final_path
+    original_bytes = canonical.read_bytes()
+    row_before = _version_row(db, v1.id)
+
+    canonical.unlink()
+    restored = regenerate_version_artifact(
+        db,
+        version_id=v1.id,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+    assert restored == canonical
+    assert canonical.read_bytes() == original_bytes
+    assert _sha256_bytes(canonical.read_bytes()) == staged.sha256
+    assert _version_row(db, v1.id) == row_before
+    assert _staging_entries(output_root) == []
+
+
+def test_regenerate_replays_non_core_extra_metadata(db, tmp_path):
+    env = _make_env(tmp_path)
+    output_root = tmp_path / "output"
+    spec = _spec(env, visualization_id="viz-extra-001")
+    staged = _render_staged(
+        db,
+        env,
+        spec,
+        output_root=output_root,
+        version_id="vviz-extra-0001",
+        version_number=1,
+        extra_metadata={
+            "custom_note": "kept",
+            "provenance_tag": {"b": 2, "a": 1},
+            "source_result_id": "res-divergent",
+        },
+    )
+    assert staged.metadata["custom_note"] == "kept"
+    assert staged.metadata["provenance_tag"] == {"b": 2, "a": 1}
+    assert staged.metadata["source_result_id"] == env.result.result_id
+
+    viz, v1 = publish_staged_version(
+        db, staged=staged, project_id="p1", operation="CREATE"
+    )
+    canonical = staged.final_path
+    original_bytes = canonical.read_bytes()
+    row_before = _version_row(db, v1.id)
+
+    canonical.unlink()
+    restored = regenerate_version_artifact(
+        db,
+        version_id=v1.id,
+        store_root=env.store_root,
+        output_root=output_root,
+    )
+    assert restored == canonical
+    assert canonical.read_bytes() == original_bytes
+    assert _sha256_bytes(canonical.read_bytes()) == staged.sha256
+    assert _version_row(db, v1.id) == row_before
+    assert _staging_entries(output_root) == []
+
+
+def test_publish_rejects_mismatched_staged_final_path_spec_and_metadata(db, tmp_path):
+    env = _make_env(tmp_path)
+    output_root = tmp_path / "output"
+    spec = _spec(env, visualization_id="viz-verify-001")
+
+    def fresh_staged(version_id: str) -> StagedRender:
+        return _render_staged(
+            db,
+            env,
+            spec,
+            output_root=output_root,
+            version_id=version_id,
+            version_number=1,
+        )
+
+    # Non-canonical final path is rejected before DB write/publication.
+    staged = fresh_staged("vviz-verify-0001")
+    bad_final = replace(
+        staged, final_path=tmp_path / "elsewhere" / "v1" / "volcano.svg"
+    )
+    with pytest.raises(VisualizationPublicationError):
+        publish_staged_version(
+            db, staged=bad_final, project_id="p1", operation="CREATE"
+        )
+    assert db.query(Visualization).filter_by(id=spec.visualization_id).count() == 0
+    assert not bad_final.final_path.exists()
+    assert not staged.final_path.exists()
+    assert not staged.staging_dir.exists()
+
+    # Spec chart_type not matching staged renderer/chart identity.
+    staged = fresh_staged("vviz-verify-0002")
+    bad_chart = replace(
+        staged, spec=spec.model_copy(update={"chart_type": "pca"})
+    )
+    with pytest.raises(VisualizationPublicationError):
+        publish_staged_version(
+            db, staged=bad_chart, project_id="p1", operation="CREATE"
+        )
+    assert db.query(Visualization).filter_by(id=spec.visualization_id).count() == 0
+    assert not staged.final_path.exists()
+    assert not staged.staging_dir.exists()
+
+    # Spec schema_version not matching staged metadata.
+    staged = fresh_staged("vviz-verify-0003")
+    bad_schema = replace(
+        staged,
+        spec=spec.model_copy(
+            update={"schema_version": "bioa.visualization_spec/v99"}
+        ),
+    )
+    with pytest.raises(VisualizationPublicationError):
+        publish_staged_version(
+            db, staged=bad_schema, project_id="p1", operation="CREATE"
+        )
+    assert db.query(Visualization).filter_by(id=spec.visualization_id).count() == 0
+    assert not staged.final_path.exists()
+    assert not staged.staging_dir.exists()
+
+    # Metadata source_result_id diverging from analysis_result_id.
+    staged = fresh_staged("vviz-verify-0004")
+    bad_source = replace(
+        staged,
+        metadata={**staged.metadata, "source_result_id": "res-divergent"},
+    )
+    with pytest.raises(VisualizationPublicationError):
+        publish_staged_version(
+            db, staged=bad_source, project_id="p1", operation="CREATE"
+        )
+    assert db.query(Visualization).filter_by(id=spec.visualization_id).count() == 0
+    assert not staged.final_path.exists()
+    assert not staged.staging_dir.exists()
+
+    # Metadata visualization_id/version id mismatch.
+    staged = fresh_staged("vviz-verify-0005")
+    bad_meta = replace(
+        staged,
+        metadata={
+            **staged.metadata,
+            "visualization_id": "viz-other-999",
+            "visualization_version_id": "vviz-other-999",
+        },
+    )
+    with pytest.raises(VisualizationPublicationError):
+        publish_staged_version(
+            db, staged=bad_meta, project_id="p1", operation="CREATE"
+        )
+    assert db.query(Visualization).filter_by(id=spec.visualization_id).count() == 0
+    assert not staged.final_path.exists()
+    assert not staged.staging_dir.exists()
