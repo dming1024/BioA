@@ -1,7 +1,8 @@
 # ADR-002 — Visualization separation and domain foundation
 
 - **Status:** Accepted (WP0, 2026-12-29); extended with WP2-A visualization
-  persistence and WP2-B operation model/intent schema (2026-12-30)
+  persistence, WP2-B operation model/intent schema and WP2-C1 Volcano MVP
+  (2026-12-30)
 - **Context:** BioA 2.0 specification §3.3, §6; baseline audit
   `docs/engineering/BIOA_2_BASELINE.md` §4, §5.
 
@@ -113,9 +114,9 @@ contract without changing the AnalysisResult store or `bioa/presentation/`.
    staged filesystem publication (staging render → hash/validation → commit, or
    orphan cleanup), operation/intent taxonomy/spec patches (added in WP2-B,
    see below), or agent/TUI/history/export routing (WP2-D). Staged filesystem
-   publication and renderers belong to **WP2-C1** (Volcano MVP). WP2-C1/C2/C3
-   and WP2-D have not started. Existing `bioa/presentation/rerender.py`
-   behavior is unchanged.
+   publication and renderers were planned for **WP2-C1** (Volcano MVP,
+   implemented below). WP2-C2/C3 and WP2-D have not started. Existing
+   `bioa/presentation/rerender.py` behavior is unchanged.
 
 ## WP2-B — Operation model, intent schema and spec patches
 
@@ -228,13 +229,142 @@ invocation.
 5. **No R invocation for visualization intents:** intent parsing, validation
    and patch application operate only in memory on `VisualizationIntent` /
    `VisualizationSpec`; they do not write AnalysisResult, source artifacts, DB
-   rows or versions. Persisting patched specs as versions and rendering belong
-   to WP2-C/D.
+   rows or versions. Persisting patched specs as versions and rendering are
+   implemented in WP2-C1 below; agent/TUI routing remains WP2-D.
 6. **Out of scope / later work:** WP2-B does not implement renderers, data
    adapters, staged publication, version creation from intents or
-   agent/TUI/routing of control intents. WP2-C1/C2/C3 and WP2-D have not
-   started; `bioa/presentation/rerender.py`, `project_chat.py`,
-   `AnalysisResult` schema, scientific code and DB/migrations are unchanged.
+   agent/TUI/routing of control intents. WP2-C2/C3 and WP2-D have not started
+   (WP2-C1 is tracked below); `bioa/presentation/rerender.py`,
+   `project_chat.py`, `AnalysisResult` schema, scientific code and
+   DB/migrations are unchanged.
+
+## WP2-C1 — Volcano MVP (adapter/registry, renderer, staged publication, export)
+
+WP2-C1 implements the first end-to-end chart type (Volcano) without changing
+the AnalysisResult store, scientific code, DB schema/migrations or invoking R.
+
+1. **Volcano adapter and chart registry** (`bioa/visualization/data.py`,
+   `registry.py`):
+   - `ADAPTER_VERSION = "bioa.viz_adapter/v1"`; `ChartAdapter` ABC,
+     `VisualizationData` frozen dataclass (with `to_table()` returning row
+     copies) and `ResultArtifactSource` protocol.
+   - `VolcanoAdapter` validates required columns gene (`gene`/`gene_id`/
+     `symbol`), logFC (`logfc`/`log2foldchange`/`lfc`) and padj (`padj`/`fdr`/
+     `qvalue`) case/separator-insensitively. Malformed/non-finite rows are
+     skipped and counted (`n_invalid_skipped`); missing required columns yield
+     `validate` issues and `load` raises `VisualizationDataIntegrityError`, as
+     does a table with no valid rows.
+   - Display-only filters (`max_padj`, `min_abs_logfc`) filter only in-memory
+     visible rows; the source CSV/JSON and AnalysisResult are never rewritten.
+     Reference lines default from `AnalysisResult.summary` then `parameters`
+     (`padj_cutoff`/`lfc_cutoff`, fallback `0.05`/`1.0`,
+     `source="result_default"`) and are overridden by
+     `annotations.reference_lines` (`source="spec"`); they never hide points.
+     Count invariant: `n_total == n_visible + n_filtered_out` over valid rows.
+   - `ChartRegistration(chart_type, adapter, renderer_name, adapter_version)`
+     with `register_chart` / `get_chart_registration` /
+     `supported_visualization_charts`; only `volcano` is registered (unknown
+     chart types raise `VisualizationValidationError`).
+2. **Volcano renderer semantics** (`bioa/presentation/renderers/volcano.py`):
+   - Reuses the existing presentation SVG renderer/`FigureArtifact`; accepts
+     the `(header, rows)` table from `VisualizationData.to_table()`.
+   - `reference_lines` resolve threshold guides and visual classification
+     (`padj <= padj_threshold` and `abs(logFC) >= logfc_threshold`); missing or
+     invalid reference-line fields fall back to legacy `padj_cutoff`/
+     `lfc_cutoff` parameters then defaults `0.05`/`1.0`. Reference lines never
+     hide points.
+   - Display filters arrive as already-filtered visible rows: they hide points
+     from the current chart view only, never move reference lines and never
+     edit source data or scientific summaries.
+   - Labels: `labeled_genes` is the sorted unique union of highlight genes
+     (style/params) and top-N Up/Down genes ranked by `-log10(padj)` desc then
+     gene asc; `top_n_up`/`top_n_down` normalize to non-negative integers.
+     Highlight/label rings and text are drawn for genes present in the points.
+   - Renderer metadata and `extra_metadata` are embedded in the SVG as a
+     `<!-- bioa-metadata: {...} -->` comment and returned on
+     `FigureArtifact.metadata`; core provenance/count keys cannot be
+     overridden by extra metadata. Empty/non-numeric tables raise
+     `ValueError("volcano: no numeric DE rows")`.
+3. **Staged artifact publication, reconciliation and regeneration**
+   (`bioa/visualization/publication.py`):
+   - Canonical layout:
+     `<output_root>/visualizations/<visualization_id>/v<n>/<renderer>.svg`
+     (`canonical_artifact_path`). Staging lives under
+     `<output_root>/visualizations/.staging/render-*/render.svg`.
+   - `render_to_staging` renders outside DB write transactions into a unique
+     staging directory, validates a non-empty parseable `<svg>` and required
+     metadata (visualization/version/analysis result IDs,
+     `spec_schema_version`, `data_ref` artifact id + canonical hash,
+     `adapter_version`, `renderer`, `analysis_rerun=False`, counts,
+     `labeled_genes`), writes staged bytes atomically (`mkstemp` + fsync +
+     `os.replace`) and records their SHA-256.
+   - `publish_staged_version` verifies staged bytes against their SHA-256 and
+     re-validates the staged spec/canonical layout inside the repository's
+     per-visualization lock and a short SQLite `BEGIN IMMEDIATE` transaction.
+     It publishes the final file **exclusively** (hardlink, with
+     `O_CREAT|O_EXCL` fallback, never overwriting) and inserts the immutable
+     version row and current pointer; rollback or commit failure unlinks the
+     newly published file; staging is always removed in `finally`. **No
+     cross-filesystem or SQLite/filesystem atomicity claim is made**:
+     staging/final files and the SQLite row are separate resources; crashes
+     are handled by reconciliation and deterministic regeneration.
+   - `reconcile_visualization_artifacts` removes stale staging entries and
+     unreferenced orphan files under `visualizations/`, keeps all referenced
+     files and reports missing referenced files; version rows are only read.
+   - `regenerate_version_artifact` re-derives a missing/corrupt canonical SVG
+     from the validated source artifact and stored spec (replaying recorded
+     non-core extra metadata), requires the deterministic re-render SHA-256 to
+     equal the recorded SHA-256 and atomically restores the recorded canonical
+     path without modifying version rows; a hash mismatch raises
+     `VisualizationArtifactIntegrityError` without overwriting.
+4. **Volcano service flows** (`bioa/visualization/service.py`):
+   - `create_visualization_from_result` validates ownership/integrity, loads
+     adapter data, stages with a pre-generated version id and publishes v1.
+   - `apply_visualization_intent` validates/applies an executable intent to the
+     current spec, re-validates source data (tampered bytes raise
+     `VisualizationStaleError`), stages and publishes the next sequential
+     version with optimistic parent/number expectations; reference-line and
+     display-filter changes remain independent. Clarification/control/analysis/
+     chart-change intents are rejected with `VisualizationPatchError`; no
+     R/SkillExecutor is invoked.
+   - `restore_visualization_version` resolves a version by number/id within the
+     visualization, verifies (or regenerates) its canonical artifact and
+     switches only the visualization's current pointer; a subsequent version
+     branches from the restored version at `max(version_number)+1`.
+5. **Export copies vs canonical artifacts**
+   (`bioa/visualization/exporters.py`):
+   - `EXPORT_FORMATS = ("svg", "png", "pdf", "tiff")`;
+     `ExportResult(visualization_id, version_id, version_number,
+     analysis_result_id, formats, metadata)` maps each requested format to an
+     absolute exported path and carries required metadata
+     (`analysis_result_id`, `visualization_id`, `version_id`, `version_number`,
+     `spec_schema_version`, `adapter_version`, `renderer`,
+     `analysis_rerun=False`) plus the version's recorded metadata.
+   - `export_visualization(db, *, visualization_id, out_dir, store_root,
+     output_root, version_id_or_number=None, formats=("svg",),
+     allowed_roots=None, lock_root=None)` resolves `None` to the current
+     version, an `int` to a version number in that visualization and a `str`
+     to a version id belonging to it; invalid/foreign/missing selectors raise
+     `VisualizationValidationError`. Formats are lowercased with leading dots
+     stripped, deduplicated and must be a non-empty subset of
+     `EXPORT_FORMATS` (else `VisualizationValidationError`).
+   - The recorded canonical SVG reference (path + sha256) is verified; if
+     missing or corrupt, `regenerate_version_artifact` restores it and it is
+     re-verified. Embedded `bioa-metadata` IDs (when present) are verified
+     against the version and spec. Canonical SVG bytes are copied unchanged to
+     `<out_dir>/<visualization_id>_v<version_number>.svg` via a unique hidden
+     staging directory inside `out_dir` plus atomic `os.replace`; non-SVG
+     formats are converted from that SVG using the existing
+     `FigureArtifact(renderer=..., svg=..., metadata=...).export(...)`.
+   - Export **never mutates `visualization_versions` / `visualizations` rows,
+     creates new versions or modifies the canonical artifact** other than
+     deterministically regenerating a missing/corrupt canonical artifact
+     before copying. Export copies are independent files under `out_dir`.
+     Conversion failure or a missing external converter raises
+     `VisualizationPublicationError` with a clear message and removes any
+     partial export files newly produced by that call.
+   - Out of scope: agent/TUI/export routing, other chart adapters, phase5/R
+     flows. **WP2-C2 (PCA), WP2-C3 (enrichment) and WP2-D have not started.**
 
 ## Consequences
 
@@ -248,9 +378,13 @@ invocation.
   reference-line/display-filter/analysis-recalculation intent boundary and
   patch allowlist; routing of ambiguous threshold/analysis requests and removal
   of cutoff parameters from presentation-only handling remain WP2-D work.
-- Rendering/publication is not yet wired: callers must supply a publisher for
-  initial v1 creation, and creating further versions currently requires an
-  external caller to have rendered and supplied metadata/artifact refs.
+- WP2-C1 wires Volcano rendering and publication: callers use
+  `create_visualization_from_result`, `apply_visualization_intent`,
+  `restore_visualization_version` and `export_visualization`. The lower-level
+  WP2-A `create_initial_visualization` publisher-gate API remains available.
+- Export produces independent copies in a caller-chosen directory; it never
+  mutates version rows or starts a new version, and it is not routed through
+  the agent/TUI (WP2-D).
 
 ## Implementation
 
@@ -284,3 +418,19 @@ invocation.
   and final-review regressions for from→to thresholds, title payload masking,
   restore-verb selectors, grid/rotation negations, non-finite values, error
   wrapping, scientific notation and shared multi-key clarification).
+- WP2-C1: `bioa/visualization/data.py`, `registry.py`, `publication.py`,
+  `exporters.py`, `service.py` (`create_visualization_from_result`,
+  `apply_visualization_intent`, `restore_visualization_version`),
+  `bioa/presentation/renderers/volcano.py`, `__init__.py` exports.
+- Tests: `tests/test_wp2_volcano_mvp.py` (16 tests: volcano adapter
+  validation/metadata/filters/invalid rows/source immutability, registry,
+  renderer reference lines/legacy thresholds/top-N labels/extra metadata/empty
+  table, service create/intent/restore flow, missing/corrupt artifact
+  regeneration and no-R flow), `tests/test_wp2_render_persistence.py` (10
+  tests: pre-commit hooks, staging validation/cleanup, exclusive publish,
+  conflicts, reconcile/stale staging/orphans, regeneration replay/hash,
+  malformed staged rejection, source_result_id/content_hash hardening),
+  `tests/test_wp2_export.py` (5 tests: current SVG copy bytes/metadata/IDs,
+  version number/id selection and invalid/foreign rejection, missing/corrupt
+  canonical regeneration without version mutation, unsupported format and
+  converter failure cleanup, multi-format conversion with absolute paths).

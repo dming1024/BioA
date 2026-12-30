@@ -1,9 +1,9 @@
 # BioA 2.0 — 开发备忘录（继续）
 
-**日期:** 2026-12-30（Session A + B + C + final review + Session C2 hardening + WP2-A + WP2-B + WP2-B final fix wave 完成）
+**日期:** 2026-12-30（Session A + B + C + final review + Session C2 hardening + WP2-A + WP2-B + WP2-B final fix wave + WP2-C1 完成）
 **分支:** `feature/bioa-2.0`
 **基线 commit:** `b035d1c854ffa7894dccc619b657e2f942f87992`
-**当前状态:** WP0 + WP1 已提交到 `feature/bioa-2.0`：Commit 1 `72cd80c846e40f011629ddbf7aabe2b64dc2cc56`（WP0）、Commit 2 `8c32892b82bb4e9ea6eaa02830789280d74715d6`（WP1）；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复并包含在提交中。WP2-A（可视化持久化）Task 1–4 已提交（4 个 commit，见 §9），Task 5 文档与聚焦验证已完成。WP2-B（operation model / intent / spec patch）Task 1–4 已提交（4 个 commit，见 §10），final review fix wave 已提交（`467b733`，见 §10）。WP2-C / WP2-D 尚未开始。最终 Git 状态见 §8。
+**当前状态:** WP0 + WP1 已提交到 `feature/bioa-2.0`：Commit 1 `72cd80c846e40f011629ddbf7aabe2b64dc2cc56`（WP0）、Commit 2 `8c32892b82bb4e9ea6eaa02830789280d74715d6`（WP1）；final review 的两个 blocker 与四项 WP1 改进已在 Session C2 修复并包含在提交中。WP2-A（可视化持久化）Task 1–4 已提交（4 个 commit，见 §9），Task 5 文档与聚焦验证已完成。WP2-B（operation model / intent / spec patch）Task 1–4 已提交（4 个 commit，见 §10），final review fix wave 已提交（`467b733`，见 §10）。WP2-C1（Volcano MVP）Task 1–4 已提交（5 个 commit，含 Task 3 review fix，见 §11），Task 5 导出 API、测试、文档与聚焦验证已完成。WP2-C2 / WP2-C3 / WP2-D 尚未开始。最终 Git 状态见 §8。
 **环境:** 当前本地为 WSL2（项目由云端拉取）。`.venv/bin/python` 原为断链（指向 `/root/miniforge3/bin/python3.13`），已本地重指向 `/home/dongl/miniconda3/bin/python3`（当前 CPython 3.13.2；conda base 因旧测试副作用被更新过）并复用 `.venv/lib/python3.13/site-packages`（依赖版本一致）。无 Linux Rscript（conda base 后来因旧测试副作用装有 R 4.5.3）；R 相关测试使用 Windows R 4.5.0（`/mnt/c/R/R-4.5.0/bin/x64/Rscript.exe`，所需 R 包齐全），经 `/tmp/bioa-rbin/Rscript` 转发并设置 `WSLENV="BIOA_WORKSPACE/p:BIOA_SKILL_DIR/p:BIOA_RANDOM_SEED"`（详见 §4）。Session C2 重新生成的 6 份验证报告记录的 `environment` 为本地环境（Python 3.13.2 / R 4.5.0 / WSL2 Linux-6.6.87.2）；静态哈希/数据集哈希校验只依赖技能包与 fixture 内容。
 
 ---
@@ -112,6 +112,28 @@
   - 测试：`tests/test_wp2_operations.py` 79 → 87（新增 8 个回归测试）；`ADR-002` 修正 named-color/range/`CHART_TYPE_CHANGE` 措辞与计数，`__init__.py` docstring 更新为 WP0/WP2-A/WP2-B。
 - **文件改动（WP2-B）：** `bioa/visualization/models.py`、`validators.py`、`errors.py`、`operations.py`（新增）、`intent.py`（新增）、`__init__.py`、`tests/test_wp2_operations.py`（新增）、`docs/engineering/{ADR-002,BIOA_2_WORK_MEMO}.md`。
 - **未触碰/范围外：** 真实 `data/bioa.db` 未被读取或修改；未改 `bioa/presentation/rerender.py`、`project_chat.py`、科学代码、`AnalysisResult` schema、DB/migration；未运行 R/conda 测试、`tests/test_visualization_style.py`、`tests/test_phase5_step3_execution.py` 或全量套件（由 controller 在隔离环境验证）。
+
+### Session WP2-C1 — Volcano MVP（已完成）
+
+已实现 WP2-C1 Task 1–5（Task 1–4 共 5 个 commit，含 Task 3 review fix，见 §11；Task 5 导出 API/测试/文档/验证为本 commit）；范围仅限 Volcano adapter/registry、renderer 语义扩展、staged publication/reconcile/regeneration、create/apply-intent/restore 服务流与 export copies；未实现 WP2-C2/C3/D、agent/TUI 路由或其他图表；真实 `data/bioa.db` 未被读取或修改。
+
+- **Task 1 — Volcano data adapter 与 chart registry**（`1b91cee`）：
+  - `bioa/visualization/data.py`：`ADAPTER_VERSION = "bioa.viz_adapter/v1"`；`ResultArtifactSource` Protocol、`VisualizationData` frozen dataclass（`to_table()` 返回行副本）、`ChartAdapter` ABC、`VolcanoAdapter`。校验 gene/logFC/padj 必需列（别名大小写/分隔符不敏感），无效/非有限行跳过计入 `n_invalid_skipped`；缺列/无有效行时 `validate` 返回 issues、`load` 抛 `VisualizationDataIntegrityError`；display-only filters（`max_padj`/`min_abs_logfc`）只过滤内存可见行，不改源文件/`AnalysisResult`；reference lines 默认取 `AnalysisResult.summary` 再 `parameters`（`padj_cutoff`/`lfc_cutoff`，fallback `0.05`/`1.0`，`source="result_default"`），`annotations.reference_lines` 覆盖为 `source="spec"`；计数不变量 `n_total == n_visible + n_filtered_out`（有效行）。
+  - `bioa/visualization/registry.py`：`ChartRegistration(chart_type, adapter, renderer_name, adapter_version)`、`register_chart`、`get_chart_registration`（未知 chart 抛 `VisualizationValidationError`）、`supported_visualization_charts`；仅注册 `volcano`（renderer `"volcano"`）。
+- **Task 2 — Volcano renderer reference lines / labels / metadata**（`c423804`）：
+  - `bioa/presentation/renderers/volcano.py`：复用既有 SVG renderer/`FigureArtifact`，接受 `VisualizationData.to_table()` 的 `(header, rows)`；`reference_lines` 决定参考线与视觉分类（`padj <= padj_threshold` 且 `abs(logFC) >= logfc_threshold`），不隐藏点；缺失/非法字段回退 legacy `padj_cutoff`/`lfc_cutoff` 参数与默认 `0.05`/`1.0`；`labeled_genes` 为 highlight genes（style+params）与 top-N Up/Down（`-log10(padj)` 降序、gene 升序）排序去重并集；`top_n_up`/`top_n_down` 规范为非负整数；`extra_metadata` 合并进 `FigureArtifact.metadata` 与 SVG `<!-- bioa-metadata: ... -->` 注释，核心 provenance/count 键不可被额外 metadata 覆盖；空/非数值表抛 `ValueError("volcano: no numeric DE rows")`。
+- **Task 3 — Staged publication / reconcile / regeneration**（`14db83b` + review fix `5cc51b6`）：
+  - `bioa/visualization/publication.py`：`canonical_artifact_path` → `<output_root>/visualizations/<viz_id>/v<n>/<renderer>.svg`；staging 位于 `output_root/visualizations/.staging/render-*`；`render_to_staging` 在 DB 写事务外渲染，校验 SVG XML 与必需 metadata（visualization/version/analysis result IDs、`spec_schema_version`、`data_ref` canonical hash、adapter/renderer、`analysis_rerun=False`、counts、`labeled_genes`），原子写 staged 字节并记录 SHA-256；`publish_staged_version` 校验 staged bytes/spec/canonical layout，在 per-visualization lock + 短 `BEGIN IMMEDIATE` 事务内以 hardlink（`O_CREAT|O_EXCL` fallback，不覆盖）独占发布 canonical 文件并插入不可变版本行/current 指针，回滚/提交失败清理新文件，staging 总在 `finally` 清理；明确**不声称跨文件系统或 SQLite/文件系统原子性**。
+  - `reconcile_visualization_artifacts` 清理 stale staging 与未被引用 orphan 文件、保留所有被引用文件、报告缺失引用文件，只读版本行；`regenerate_version_artifact` 从校验后的源数据+spec（含重放记录的非核心 extra metadata）确定性重渲染，要求 SHA-256 与记录一致，原子恢复缺失/损坏 canonical，hash 不一致抛 `VisualizationArtifactIntegrityError` 且不覆盖，绝不改版本行。
+  - `bioa/visualization/errors.py` 增加 `VisualizationPublicationError` / `VisualizationArtifactIntegrityError`；`versioning.py` 增加 `pre_commit` 钩子与显式 `version_id`；review fix `5cc51b6`：`source_result_id` 强制等于 `analysis_result_id`、content hash 规范化、regeneration extra metadata 重放、`_validate_staged_for_publish` 全量校验。
+- **Task 4 — Volcano service create / apply intent / restore**（`028199e`）：
+  - `bioa/visualization/service.py`：`create_visualization_from_result`（ownership/hash/spec 校验→adapter→staging→publish v1）；`apply_visualization_intent`（校验/应用 executable intent，重校验源数据，tamper→`VisualizationStaleError`，以 expected parent/number 乐观并发发布下一版本，reference lines/display filters 独立，澄清/控制/analysis/chart-change 拒绝，无 R）；`restore_visualization_version`（按 number/id 解析当前 viz 内版本，缺失/损坏 canonical 先 regenerate，仅切换 current 指针；后续版本在 `max+1` 分支）。`__init__.py` 增加导出。
+- **Task 5 — Export copies、文档与验证**（本 commit）：
+  - `bioa/visualization/exporters.py`（新增）：`EXPORT_FORMATS = ("svg", "png", "pdf", "tiff")`；frozen `ExportResult`（`visualization_id`、`version_id`、`version_number`、`analysis_result_id`、`formats`、`metadata`）；`export_visualization(db, *, visualization_id, out_dir, store_root, output_root, version_id_or_number=None, formats=("svg",), allowed_roots=None, lock_root=None)`。版本解析：`None`→current，`int`→该 visualization 的 version_number，`str`→属于该 visualization 的 version_id；非法/越界/外部/缺失→`VisualizationValidationError`。formats 小写+lstrip `.`、去重、非空且属于 `EXPORT_FORMATS`，否则 `VisualizationValidationError`。
+  - 校验 canonical SVG ref path+sha256；缺失/损坏调用 `regenerate_version_artifact` 并复验；校验嵌入 `bioa-metadata` IDs（若存在）；`ExportResult.metadata` 含 `analysis_result_id`/`visualization_id`/`version_id`/`version_number`/`spec_schema_version`/`adapter_version`/`renderer`/`analysis_rerun=False` 及记录 metadata。导出目标 stem `f"{visualization_id}_v{version_number}"`；canonical SVG 原 bytes 经 `out_dir` 内隐藏 staging 目录 + 原子 `os.replace` 写入（`<stem>.svg` 与 canonical 字节完全一致）；非 svg 格式用现有 `FigureArtifact(renderer=..., svg=..., metadata=...).export(...)` 转换；转换失败或缺少外部 converter 抛 `VisualizationPublicationError` 并清理本次新建 partial 文件。导出永不创建/修改/删除 `visualizations`/`visualization_versions` 行或新版本，除缺失/损坏 canonical 的确定性恢复外不改 canonical；副本独立于 `out_dir`。
+  - `tests/test_wp2_export.py`（5 tests）；docs 更新 `ADR-002`（WP2-C1 章节）与本备忘录。
+- **文件改动（WP2-C1）：** `bioa/visualization/{data.py,registry.py,publication.py,service.py,exporters.py,__init__.py}`、`bioa/visualization/{errors.py,versioning.py}`、`bioa/presentation/renderers/volcano.py`、`tests/test_wp2_{volcano_mvp,render_persistence,export}.py`、`tests/test_wp2_persistence.py`、`docs/engineering/{ADR-002,BIOA_2_WORK_MEMO}.md`。
+- **未触碰/范围外：** 真实 `data/bioa.db` 未被读取或修改；未改 DB/migration/schema、`bioa/presentation/rerender.py`、`project_chat.py`、科学代码、`AnalysisResult` schema；未运行 R/conda 测试、`tests/test_phase5_step3_execution.py` 或全量套件（由 controller 在隔离 sanitized 环境验证）；WP2-C2/PCA、WP2-C3/enrichment、WP2-D 均未开始。
 
 ---
 
@@ -350,6 +372,27 @@ env -i HOME=/home/dongl PATH="/tmp/bioa-rbin:/usr/local/bin:/usr/bin:/bin" \
 - **Controller 验证（隔离环境，非 subagent 执行）：** `--audit-skills --json`：`ok=true, n_skills=27, n_errors=0, n_warnings=0`；`--benchmark --json`：`total=8, passed=8`（metrics 全 1.0）；controller 在隔离环境复跑聚焦（fix wave 前 162）+ `tests/test_phase5_step3_execution.py` 10 用例均通过（`benchmarks/reports/` 已清理；fix wave 后聚焦计数更新为 170，见下）。全量套件仍待 controller 复跑；本地已知 9 个 GEO/TCGA 下载测试仍受 Windows R 路径限制（见上文），不得记为通过。
 - **WP2-B final fix wave 后（commit `467b733`）：** subagent 重新执行同一聚焦命令，结果 **170 passed**（WP2-B operations 79 → 87，新增 8 个回归测试；其余 25 + 17 + 18 + 8 + 15 不变），0 failed。未在本 subagent 执行：phase5/audit/benchmark/全量测试/R 依赖测试；由 controller 在隔离环境另行复跑。真实 `data/bioa.db` 未被读取或修改。
 
+### Session WP2-C1 聚焦验证（2026-12-30，本地 WSL2 环境）
+
+- **Subagent 执行范围（Task 5，HEAD `028199e` + Task 5 changes）：** 仅执行非 R 聚焦测试、`--audit-skills --json` 与 `--benchmark --json`；未运行 `tests/test_phase5_step3_execution.py`、R/conda 触发测试或全量套件（由 controller 在隔离 sanitized 环境复跑）。
+
+```bash
+.venv/bin/python -m pytest -q --tb=short \
+  tests/test_wp2_export.py tests/test_wp2_volcano_mvp.py tests/test_wp2_render_persistence.py \
+  tests/test_wp2_operations.py tests/test_wp0_compatibility.py \
+  tests/test_wp2_persistence.py tests/test_wp2_concurrency.py tests/test_wp2_service.py tests/test_db_migrations.py
+# 203 passed in 17.40s
+
+.venv/bin/python -m bioa.cli --audit-skills --json
+# exit 0: ok=true, n_skills=27, n_errors=0, n_warnings=0
+
+.venv/bin/python -m bioa.cli --benchmark --json
+# exit 0: benchmark_version=bioa.benchmark/v1, total=8, passed=8, all metrics 1.0
+```
+
+- 聚焦测试实际计数：WP2-C1 export 5 + volcano MVP 16 + render persistence 10 + WP2-B operations 87 + WP0 兼容 25 + WP2 持久化 20 + 并发 8 + service 15 + DB 迁移 17 = **203 passed**（0 failed）。`benchmarks/reports/` 已清理。
+- **Controller 验证状态（隔离 sanitized 环境，非本 subagent 执行）：** 聚焦测试已通过（203）；`--audit-skills`/`--benchmark` 本地已通过；`tests/test_phase5_step3_execution.py` 与全量套件由 controller 在隔离环境另行复跑，尚未由 controller 验证；本地已知 9 个 GEO/TCGA 下载测试受 Windows R 路径限制（见上文），不得记为通过。真实 `data/bioa.db` 未被读取或修改；WP2-C2/C3/D 尚未开始。
+
 ---
 
 ## 5. 已知限制与必须记住的冲突/后续项
@@ -551,3 +594,23 @@ WP2-A 聚焦验证结果见 §4 `Session WP2-A 聚焦验证`；全量测试、`t
   - `bioa/visualization/__init__.py`（docstring）、`docs/engineering/ADR-002-visualization-separation.md`、`docs/engineering/BIOA_2_WORK_MEMO.md`。
 
 WP2-B 聚焦验证结果见 §4 `Session WP2-B 聚焦验证`；全量测试、`tests/test_visualization_style.py`、`tests/test_phase5_step3_execution.py` 与 R 依赖测试未在本 Task 4 subagent 中执行，由 controller 在隔离环境单独验证。
+
+---
+
+## 11. WP2-C1 已提交 commits（2026-12-30）
+
+- **`1b91cee`** — `feat(bioa-2.0): add volcano visualization data adapter and registry`
+  - `bioa/visualization/data.py`、`registry.py`、`__init__.py`、`tests/test_wp2_volcano_mvp.py`
+- **`c423804`** — `feat(bioa-2.0): extend volcano renderer for reference lines, filters and labels`
+  - `bioa/presentation/renderers/volcano.py`、`tests/test_wp2_volcano_mvp.py`
+- **`14db83b`** — `feat(bioa-2.0): add staged visualization artifact publication and reconciliation`
+  - `bioa/visualization/errors.py`、`versioning.py`、`publication.py`、`tests/test_wp2_render_persistence.py`、`tests/test_wp2_persistence.py`
+- **`5cc51b6`** — `fix(bioa-2.0): harden staged publication verification and regeneration replay`
+  - `bioa/visualization/publication.py`、`tests/test_wp2_render_persistence.py`
+- **`028199e`** — `feat(bioa-2.0): add volcano visualization create, intent apply and restore flow`
+  - `bioa/visualization/service.py`、`__init__.py`、`tests/test_wp2_volcano_mvp.py`
+- **Task 5 导出/文档 commit** — `feat(bioa-2.0): add visualization export copies and WP2-C1 documentation`（本 commit）
+  - `bioa/visualization/exporters.py`（新增）、`bioa/visualization/__init__.py`（导出 `EXPORT_FORMATS`/`ExportResult`/`export_visualization`）、`tests/test_wp2_export.py`（5 tests）、`docs/engineering/ADR-002-visualization-separation.md`、`docs/engineering/BIOA_2_WORK_MEMO.md`。
+  - 未触碰 `data/bioa.db`、DB/migration/schema、科学代码、`AnalysisResult` schema、`presentation/rerender.py`、`project_chat.py`。
+
+WP2-C1 聚焦验证结果见 §4 `Session WP2-C1 聚焦验证`；全量测试、`tests/test_phase5_step3_execution.py` 与 R 依赖测试未在本 Task 5 subagent 中执行，由 controller 在隔离 sanitized 环境单独验证。WP2-C2/PCA、WP2-C3/enrichment、WP2-D 尚未开始。

@@ -79,12 +79,19 @@ from bioa.visualization.service import (
     create_visualization_from_result,
     restore_visualization_version,
 )
+from bioa.visualization.exporters import (
+    EXPORT_FORMATS,
+    ExportResult,
+    export_visualization,
+)
 
 __all__ = [
     "ADAPTER_VERSION",
     "ANALYSIS_OPERATIONS",
     "COMPATIBLE_CHART_CONVERSIONS",
     "EXECUTABLE_OPERATIONS",
+    "EXPORT_FORMATS",
+    "ExportResult",
     "LEGACY_VISUAL_METADATA_FORMAT",
     "LegacyVisualMetadata",
     "SUPPORTED_CHART_TYPES",
@@ -120,6 +127,7 @@ __all__ = [
     "apply_visualization_intent",
     "create_visualization_from_result",
     "ensure_valid_spec",
+    "export_visualization",
     "get_chart_registration",
     "is_executable_operation",
     "legacy_metadata_to_spec",
