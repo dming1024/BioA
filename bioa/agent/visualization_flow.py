@@ -15,6 +15,7 @@ analysis/proposal flow should handle it unchanged.
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -63,8 +64,11 @@ from bioa.visualization.models import SUPPORTED_CHART_TYPES
 __all__ = [
     "PENDING_VISUALIZATION_CLARIFICATION_KEY",
     "LATEST_VISUALIZATION_KEY",
+    "ensure_initial_visualization_for_result",
     "try_handle_visualization_turn",
 ]
+
+logger = logging.getLogger(__name__)
 
 PENDING_VISUALIZATION_CLARIFICATION_KEY = "pending_visualization_clarification"
 LATEST_VISUALIZATION_KEY = "latest_visualization"
@@ -819,6 +823,116 @@ def _resolve_volcano_source(
     return None, "未找到已保存的差异分析结果或可用的结果表格，无法创建火山图。"
 
 
+def ensure_initial_visualization_for_result(
+    db: Session,
+    project: Project,
+    *,
+    analysis_result_id: str | None,
+    settings: Any,
+    roots: Sequence[str] | None = None,
+    chart_type: str = "volcano",
+    user_request: str | None = None,
+) -> dict[str, Any]:
+    """Create the initial Volcano v1 for a saved result, never raising.
+
+    Idempotent for an existing ``(analysis_result_id, chart_type)``
+    visualization.  All failures are returned as ``{"ok": False, "error":
+    ...}`` so the caller's differential-expression result is never failed by a
+    visualization problem.  Pure Python: no R, SkillExecutor or subprocess.
+    """
+    chart = str(chart_type or "volcano").strip() or "volcano"
+    base: dict[str, Any] = {
+        "ok": False,
+        "created": False,
+        "chart_type": chart,
+        "analysis_result_id": analysis_result_id,
+    }
+    try:
+        if chart != "volcano":
+            return {**base, "error": f"auto-create does not support chart_type={chart!r}"}
+        if not isinstance(analysis_result_id, str) or not analysis_result_id.strip():
+            return {**base, "error": "缺少 AnalysisResult id，无法创建可视化。"}
+        project_id = project.id
+        store_root, output_root = _project_paths(db, project, settings)
+        if output_root is None:
+            return {**base, "error": "未配置可用的输出目录，无法创建可视化。"}
+
+        existing = versioning.list_visualizations(
+            db,
+            project_id=project_id,
+            analysis_result_id=analysis_result_id,
+            chart_type=chart,
+        )
+        if existing:
+            viz = existing[-1]
+            current = versioning.get_current_version(db, viz.id)
+            return {
+                **base,
+                "ok": True,
+                "created": False,
+                "visualization_id": viz.id,
+                "version_id": current.id,
+                "version_number": current.version_number,
+                "artifacts": _canonical_artifacts(viz, current, output_root),
+            }
+
+        store = ArtifactStore(store_root)
+        try:
+            result = store.load_result(analysis_result_id)
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            return {**base, "error": f"无法加载 AnalysisResult {analysis_result_id}: {exc}"}
+        result_project = getattr(result, "project_id", "") or ""
+        if result_project and result_project != project_id:
+            return {**base, "error": "AnalysisResult 不属于当前项目，无法创建可视化。"}
+        artifact = _pick_volcano_artifact(result)
+        if artifact is None:
+            return {**base, "error": "未找到可用于火山图的结果表格。"}
+        path = Path(str(artifact.file_path))
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            return {**base, "error": f"无法读取结果表格: {exc}"}
+        content_hash = "sha256:" + hashlib.sha256(data).hexdigest()
+        data_ref = VisualizationDataRef(
+            artifact_id=artifact.artifact_id,
+            content_hash=content_hash,
+            name=artifact.name,
+        )
+        allowed = _allowed_roots(roots, store_root, output_root)
+        viz, version = create_visualization_from_result(
+            db,
+            project_id=project_id,
+            store_root=store_root,
+            output_root=output_root,
+            chart_type="volcano",
+            data_ref=data_ref,
+            analysis_result_id=analysis_result_id,
+            user_request=user_request or "差异分析完成后自动创建初始火山图",
+            allowed_roots=allowed,
+            lock_root=output_root,
+        )
+        viz = versioning.get_visualization(db, viz.id)
+        _record_latest_visualization(db, project, viz, version, "AUTO_CREATE")
+        db.commit()
+        return {
+            **base,
+            "ok": True,
+            "created": True,
+            "visualization_id": viz.id,
+            "version_id": version.id,
+            "version_number": version.version_number,
+            "artifacts": _canonical_artifacts(viz, version, output_root),
+            "warning": None,
+        }
+    except Exception as exc:  # visualization must never fail the DE result
+        logger.exception("auto visualization creation failed")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {**base, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _handle_create(
     db: Session,
     project: Project,
@@ -982,6 +1096,574 @@ def _apply_executable(
         output_root=output_root,
         update_latest=True,
     )
+
+
+# ---------------------------------------------------------------------------
+# Legacy differential_expression style/highlight compatibility projection
+# ---------------------------------------------------------------------------
+
+
+def _legacy_de_run_context(
+    db: Session, project: Project, target: Visualization
+) -> dict[str, Any] | None:
+    if target.chart_type != "volcano":
+        return None
+    run = get_project_value(db, project.id, "latest_run:differential_expression")
+    if not isinstance(run, dict) or not str(run.get("run_id") or "").strip():
+        return None
+    latest_rid = get_project_value(
+        db, project.id, "latest_result_id:differential_expression"
+    )
+    if (
+        isinstance(latest_rid, str)
+        and latest_rid.strip()
+        and latest_rid.strip() != target.analysis_result_id
+    ):
+        return None
+    return run
+
+
+def _legacy_style_summary_from_spec(spec: Any) -> dict[str, Any]:
+    style = spec.style
+    label_size: Any = style.label_size
+    try:
+        label_size = (
+            int(label_size)
+            if float(label_size).is_integer()
+            else float(label_size)
+        )
+    except (TypeError, ValueError):
+        pass
+    return {
+        "theme": style.theme,
+        "palette": style.palette or "npg",
+        "background": style.background,
+        "font_family": style.font_family,
+        "font_size": int(style.font_size),
+        "label_size": label_size,
+        "label_rotation": bool(style.label_rotation),
+        "show_grid": bool(style.show_grid),
+        "width": float(style.figure_width),
+        "height": float(style.figure_height),
+        "dpi": int(style.dpi),
+    }
+
+
+def _spec_highlight_genes(spec: Any) -> list[str]:
+    annotations = spec.annotations if isinstance(spec.annotations, dict) else {}
+    raw = annotations.get("highlight_genes")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for token in raw:
+        text = str(token).strip() if isinstance(token, str) else ""
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def _legacy_compat_plan(
+    content: str, spec: Any, intent: VisualizationIntent | None
+) -> dict[str, Any] | None:
+    """Return a style/highlight compatibility plan for legacied DE turns."""
+    if intent is None:
+        return None
+    if intent.control is not None or intent.operation in ANALYSIS_OPERATIONS:
+        return None
+    if intent.needs_clarification:
+        if intent.clarification_question != _CLARIFICATION_MIXED:
+            return None
+        lowered = (content or "").lower()
+        style_patch = _extract_style_patch(content or "", lowered, spec)
+        annotation_patch = _extract_annotation_patch(content or "", lowered, spec)
+        if (
+            style_patch
+            and annotation_patch
+            and set(annotation_patch) <= {"annotations.highlight_genes"}
+        ):
+            return {
+                "combined": True,
+                "operation": "STYLE_UPDATE",
+                "style_patch": style_patch,
+                "annotation_patch": annotation_patch,
+                "intent": None,
+            }
+        return None
+    if intent.operation is VisualizationOperation.STYLE_UPDATE:
+        patch = dict(intent.patch or {})
+        if not patch:
+            return None
+        return {
+            "combined": False,
+            "operation": "STYLE_UPDATE",
+            "style_patch": patch,
+            "annotation_patch": {},
+            "intent": intent,
+        }
+    if intent.operation is VisualizationOperation.ANNOTATION_UPDATE:
+        patch = dict(intent.patch or {})
+        if patch and set(patch) <= {"annotations.highlight_genes"}:
+            return {
+                "combined": False,
+                "operation": "ANNOTATION_UPDATE",
+                "style_patch": {},
+                "annotation_patch": patch,
+                "intent": intent,
+            }
+    return None
+
+
+def _apply_combined_visualization_patches(
+    db: Session,
+    project: Project,
+    *,
+    target: Visualization,
+    current: VisualizationVersion,
+    current_spec: Any,
+    style_patch: dict[str, Any],
+    annotation_patch: dict[str, Any],
+    operation: str,
+    content: str,
+    store_root: Path,
+    output_root: Path,
+    allowed: Sequence[str],
+) -> VisualizationVersion:
+    """Apply a style+highlight patch as ONE immutable version (compat only)."""
+    from bioa.visualization import publication
+    from bioa.visualization import service as viz_service
+    from bioa.visualization.errors import VisualizationDataIntegrityError
+    from bioa.visualization.models import new_version_id
+    from bioa.visualization.operations import apply_patch
+    from bioa.visualization.registry import get_chart_registration
+
+    new_spec = apply_patch(
+        current_spec,
+        style_patch,
+        operation=VisualizationOperation.STYLE_UPDATE,
+    )
+    new_spec = apply_patch(
+        new_spec,
+        annotation_patch,
+        operation=VisualizationOperation.ANNOTATION_UPDATE,
+    )
+    if new_spec.visualization_id != target.id:
+        raise VisualizationError(
+            f"patched spec visualization_id {new_spec.visualization_id!r} "
+            f"does not match {target.id!r}"
+        )
+    validated = viz_service._load_source_artifact_for_visualization(
+        db,
+        project_id=project.id,
+        visualization=target,
+        data_ref=new_spec.data_ref,
+        store_root=store_root,
+        allowed_roots=allowed,
+    )
+    registration = get_chart_registration(new_spec.chart_type)
+    issues = registration.adapter.validate(validated, new_spec)
+    if issues:
+        raise VisualizationDataIntegrityError(
+            "source data is invalid for visualization: "
+            + "; ".join(str(issue) for issue in issues)
+        )
+    data = registration.adapter.load(validated, new_spec)
+    versions = versioning.list_versions(db, target.id)
+    expected_next = max((v.version_number for v in versions), default=0) + 1
+    version_id = new_version_id()
+    staged = publication.render_to_staging(
+        output_root=output_root,
+        spec=new_spec,
+        data=data,
+        registration=registration,
+        version_id=version_id,
+        version_number=expected_next,
+        parent_version_id=current.id,
+        extra_metadata=viz_service._extra_metadata_for(
+            new_spec,
+            version_id=version_id,
+            version_number=expected_next,
+        ),
+    )
+    try:
+        _viz, version = publication.publish_staged_version(
+            db,
+            staged=staged,
+            project_id=None,
+            operation=operation,
+            user_request=content,
+            expected_parent_version_id=current.id,
+            expected_version_number=expected_next,
+            lock_root=output_root,
+        )
+    finally:
+        staged.cleanup_staging()
+    return version
+
+
+def _build_legacy_de_compat_result(
+    db: Session,
+    project: Project,
+    *,
+    target: Visualization,
+    version: VisualizationVersion,
+    run_ctx: dict[str, Any],
+    output_root: Path,
+    operation: str,
+    note: str | None = None,
+):
+    spec = versioning.version_spec(version)
+    style_summary = _legacy_style_summary_from_spec(spec)
+    highlight = _spec_highlight_genes(spec)
+    result_id = target.analysis_result_id
+    run_id = str(run_ctx.get("run_id") or "") or None
+    task_id = run_ctx.get("task_id") if isinstance(run_ctx.get("task_id"), str) else None
+
+    prev_summary = get_project_value(db, project.id, "summary:differential_expression")
+    new_summary = dict(prev_summary) if isinstance(prev_summary, dict) else {}
+    new_summary["style"] = style_summary
+    if highlight:
+        new_summary["highlight_genes"] = list(highlight)
+    else:
+        new_summary.pop("highlight_genes", None)
+
+    prev_params = get_project_value(db, project.id, "params:differential_expression")
+    new_params = dict(prev_params) if isinstance(prev_params, dict) else {}
+    if not new_params and isinstance(run_ctx.get("params"), dict):
+        new_params = dict(run_ctx["params"])
+    new_params["style"] = {
+        **style_summary,
+        **({"highlight_genes": list(highlight)} if highlight else {}),
+    }
+    new_params["highlight_genes"] = ",".join(highlight)
+
+    artifacts = _canonical_artifacts(target, version, output_root)
+    previous_version_id = version.parent_version_id
+    lineage = [
+        {
+            "artifact": "volcano",
+            "artifact_id": version.id,
+            "previous_artifact_id": previous_version_id,
+            "parent_result_id": result_id,
+            "source_result_id": result_id,
+            "source_run_id": run_id,
+            "visualization_id": target.id,
+            "version_id": version.id,
+            "version_number": version.version_number,
+            "analysis_rerun": False,
+        }
+    ]
+    figures_meta = [
+        {
+            "artifact": "volcano",
+            "file": Path(str(item.get("path") or "")).name,
+            "format": item.get("format") or "svg",
+            "bytes": item.get("size_bytes"),
+            "renderer": (
+                (version.renderer_metadata_json or {}).get("renderer")
+                if isinstance(version.renderer_metadata_json, dict)
+                else None
+            )
+            or "volcano",
+        }
+        for item in artifacts
+    ]
+
+    _record_latest_visualization(db, project, target, version, operation)
+
+    # Dual-write ONLY display fields; scientific summary fields and latest_run
+    # stay untouched.
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="summary:differential_expression",
+        value=new_summary,
+        status="file_verified",
+        source="presentation",
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="params:differential_expression",
+        value=new_params,
+        status="user_confirmed",
+        source="presentation",
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="param:style",
+        value=new_params["style"],
+        status="user_confirmed",
+        source="presentation",
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="param:highlight_genes",
+        value=new_params["highlight_genes"],
+        status="user_confirmed",
+        source="presentation",
+    )
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key="latest_presentation:differential_expression",
+        value={
+            "task_id": task_id,
+            "updated_at": _now_iso(),
+            "analysis_rerun": False,
+            "run_id": run_id,
+            "result_id": result_id,
+            "style": style_summary,
+            "figures": artifacts,
+        },
+        status="file_verified",
+        source="presentation",
+    )
+    existing_last = get_project_value(db, project.id, "last_skill")
+    if existing_last in (None, "differential_expression"):
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="last_summary",
+            value=new_summary,
+            status="file_verified",
+            source="presentation",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="last_skill",
+            value="differential_expression",
+            status="file_verified",
+            source="presentation",
+        )
+        if task_id:
+            upsert_project_field(
+                db,
+                project_id=project.id,
+                key="last_task_id",
+                value=task_id,
+                status="file_verified",
+                source="presentation",
+            )
+
+    execution = {
+        "ok": True,
+        "task_id": task_id,
+        "run_id": run_id,
+        "skill": "differential_expression",
+        "rerendered": True,
+        "analysis_rerun": False,
+        "analysis_rerun_not_performed": True,
+        "result_id": result_id,
+        "source_result_id": result_id,
+        "source_run_id": run_id,
+        "params": new_params,
+        "summary": new_summary,
+        "style": style_summary,
+        "figures": figures_meta,
+        "artifacts": artifacts,
+        "artifact_ids": [version.id],
+        "lineage": lineage,
+        "visualization_id": target.id,
+        "version_id": version.id,
+        "version_number": version.version_number,
+        "operation": operation,
+        "chart_type": target.chart_type,
+        "analysis_result_id": result_id,
+    }
+    payload = {
+        "task_id": task_id,
+        "skill": "differential_expression",
+        "summary": new_summary,
+        "artifacts": artifacts,
+        "degraded": False,
+        "rerendered": True,
+        "analysis_rerun": False,
+        "style": style_summary,
+        "result_id": result_id,
+        "source_result_id": result_id,
+        "run_id": run_id,
+        "source_run_id": run_id,
+        "artifact_ids": [version.id],
+        "lineage": lineage,
+        "params": new_params,
+        "visualization_id": target.id,
+        "version_id": version.id,
+        "version_number": version.version_number,
+        "operation": operation,
+        "chart_type": target.chart_type,
+        "analysis_result_id": result_id,
+    }
+
+    style_txt = ", ".join(f"{k}={v}" for k, v in style_summary.items())
+    lines = [
+        "已基于现有分析结果更新图表，**未重新运行统计分析**（统计参数与结果表保持不变）。",
+        f"- 技能：`differential_expression`"
+        + (f"（沿用结果 `{result_id}`）" if result_id else ""),
+        f"- 当前样式：{style_txt}",
+    ]
+    if highlight:
+        lines.append("- 高亮基因：" + "、".join(highlight))
+    lines.append("- 更新后的图表：")
+    for item in artifacts:
+        lines.append(
+            f"  - {item.get('name') or item.get('artifact')}（`{item.get('artifact')}`）：`{item.get('path')}`"
+        )
+    lines.append(f"AnalysisResult: {result_id}")
+    lines.append(f"Visualization: {target.id} v{version.version_number}")
+    lines.append("说明：仅更新可视化展示，未重新运行分析（未重新运行差异分析）。")
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=task_id,
+        role="agent",
+        message_type="result",
+        content="\n".join(lines),
+        payload=payload,
+    )
+    db.commit()
+    return _make_result(
+        db,
+        project,
+        state="completed",
+        intent="visualization",
+        action="message",
+        skill="differential_expression",
+        task_id=task_id,
+        assistant=assistant,
+        artifacts=artifacts,
+        execution=execution,
+        degraded=False,
+        note=note or f"legacy-compatible visualization {operation} {target.id} v{version.version_number}",
+    )
+
+
+def _maybe_handle_legacy_de_compat(
+    db: Session,
+    project: Project,
+    *,
+    target: Visualization,
+    content: str,
+    intent: VisualizationIntent | None,
+    spec: Any,
+    settings: Any,
+    roots: Sequence[str] | None,
+):
+    run_ctx = _legacy_de_run_context(db, project, target)
+    if run_ctx is None:
+        return None
+    plan = _legacy_compat_plan(content, spec, intent)
+    if plan is None:
+        return None
+    store_root, output_root = _project_paths(db, project, settings)
+    if output_root is None:
+        return None
+    allowed = _allowed_roots(roots, store_root, output_root)
+    current = versioning.get_current_version(db, target.id)
+    operation = str(plan["operation"])
+    # Pending session state (e.g. the just-added user message) must be
+    # committed before the visualization repository opens its short write
+    # transaction.
+    db.commit()
+    try:
+        if plan["combined"]:
+            version = _apply_combined_visualization_patches(
+                db,
+                project,
+                target=target,
+                current=current,
+                current_spec=spec,
+                style_patch=plan["style_patch"],
+                annotation_patch=plan["annotation_patch"],
+                operation=operation,
+                content=content,
+                store_root=store_root,
+                output_root=output_root,
+                allowed=allowed,
+            )
+        else:
+            version = apply_visualization_intent(
+                db,
+                project_id=project.id,
+                visualization_id=target.id,
+                intent=plan["intent"],
+                store_root=store_root,
+                output_root=output_root,
+                user_request=content,
+                allowed_roots=allowed,
+                lock_root=output_root,
+            )
+    except Exception as exc:
+        logger.info("legacy DE visualization compatibility update failed: %s", exc)
+        return None
+    viz = versioning.get_visualization(db, target.id)
+    return _build_legacy_de_compat_result(
+        db,
+        project,
+        target=viz,
+        version=version,
+        run_ctx=run_ctx,
+        output_root=output_root,
+        operation=operation,
+    )
+
+
+def _should_defer_to_legacy_presentation(
+    db: Session, project: Project, text: str
+) -> bool:
+    """Keep style/highlight turns on a legacy non-DE figure skill legacy."""
+    if _VIZ_ID_RE.search(text or ""):
+        return False
+    last_skill = get_project_value(db, project.id, "last_skill")
+    if not isinstance(last_skill, str) or not last_skill.strip():
+        return False
+    if last_skill == "differential_expression":
+        return False
+    try:
+        from bioa.presentation.rerender import supports_presentation_update
+
+        if not supports_presentation_update(last_skill):
+            return False
+    except Exception:
+        return False
+    markers = (
+        f"latest_run:{last_skill}",
+        f"summary:{last_skill}",
+        f"latest_presentation:{last_skill}",
+        f"latest_result_id:{last_skill}",
+    )
+    if not any(
+        get_project_value(db, project.id, key) is not None for key in markers
+    ):
+        return False
+    if _detect_chart_hint(text):
+        return False
+    try:
+        all_viz = versioning.list_visualizations(db, project_id=project.id)
+    except Exception:
+        all_viz = []
+    probe, _probe_chart = _probe_intent(
+        text,
+        [viz.chart_type for viz in all_viz] or ["volcano"],
+        None,
+    )
+    if probe is None:
+        return False
+    if probe.control is not None or probe.operation in ANALYSIS_OPERATIONS:
+        return False
+    if probe.operation in (
+        VisualizationOperation.STYLE_UPDATE,
+        VisualizationOperation.ANNOTATION_UPDATE,
+    ):
+        return True
+    if (
+        probe.needs_clarification
+        and probe.clarification_question == _CLARIFICATION_MIXED
+    ):
+        return True
+    return False
 
 
 def _branch_paths(versions: Sequence[VisualizationVersion]) -> list[str]:
@@ -1627,6 +2309,18 @@ def _handle_target_request(
 
     if intent.operation in ANALYSIS_OPERATIONS:
         return None
+    compat = _maybe_handle_legacy_de_compat(
+        db,
+        project,
+        target=target,
+        content=content,
+        intent=intent,
+        spec=spec,
+        settings=settings,
+        roots=roots,
+    )
+    if compat is not None:
+        return compat
     if intent.control is VisualizationControl.CREATE_VISUALIZATION:
         return _handle_create(
             db,
@@ -1810,6 +2504,11 @@ def try_handle_visualization_turn(
     # An existing pending analysis proposal owns confirm/modify/new-analysis
     # turns unless the user was answering a visualization clarification above.
     if has_pending_proposal:
+        return None
+
+    # Style/highlight turns after a non-DE legacy figure skill (e.g.
+    # visualize_de) remain on the legacy presentation-render path.
+    if _should_defer_to_legacy_presentation(db, project, text):
         return None
 
     # --- explicit visualization id ---------------------------------------

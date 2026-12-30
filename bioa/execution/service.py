@@ -986,6 +986,15 @@ def execute_and_record(
         run_workspace=run_workspace,
         environment=environment,
         extra={
+            **(
+                {
+                    key: value
+                    for key, value in provenance_extra.items()
+                    if value is not None
+                }
+                if isinstance(provenance_extra, dict)
+                else {}
+            ),
             "result_id": primary_result_id,
             "result_ids": list(contrast_rids or ([primary_result_id] if primary_result_id else [])),
             "artifact_ids": [a["artifact_id"] for a in artifact_briefs],
