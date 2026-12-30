@@ -45,3 +45,11 @@
 
 ### Execution method
 - Sequential focused subagent tasks with TDD and file-scope ownership; controller runs targeted regressions after each; final stabilization runs focused, audit, benchmark, full suite split in isolated sanitized env and records actual evidence; update sprint log after each milestone.
+
+## Milestone 1 — B1 WP2-D core + B2 WP3 understanding (00:37 CST)
+
+- **B1 (commit `2a7bd84`, fix `5adc37a`)**: new `bioa/agent/visualization_flow.py` (1819+ lines) + minimal hook in `project_chat._handle_project_chat_impl`; deterministic create volcano from saved result, immutable style/filter/annotation/top-N updates, restore previous/list versions/export SVG, pending threshold clarification, target resolution/ownership, `latest_visualization` memory, AnalysisResult/Visualization IDs/version + “未重新运行分析”, no R/SkillExecutor; parser extended for required EN/ZH display-filter/export/top-N phrases. Tests `tests/test_wp2_agent_flow.py` + parser additions.
+  - B1 review: 1 Critical (`导出 SVG`/`export SVG` phrase) + 3 Important (missing `execution["ok"]` causing false TUI/CLI failure; pending clarification over-capturing pending proposal confirmations/new requests; mixed style+annotation clarification losing original request) → fixed in `5adc37a` with parser/flow/send_message tests; scoped re-review in progress.
+- **B2 (commit `a768aa8`)**: new `bioa/data/understanding.py` `DataUnderstandingResult` (`bioa.data_understanding/v1`: files/column_profiles/inferred data/expression types, HIGH/MEDIUM/LOW confidence + evidence, candidate gene/sample/group columns, warnings, required confirmations) + `DataProfiler.column_profiles` + `dataset_flow` persistence `datasets/<id>.understanding.json`; tests `tests/test_data_understanding.py`.
+  - B2 review: 3 Important (uninspected optional files reported 0×0; single-level group column falsely HIGH confidence/no confirmation; understanding build/save failure handling) → fix in progress; scoped re-review next.
+- Next: B3 WP4 end-to-end integration (DE auto-Volcano + PNG preview, legacy style compatibility dual-write, DataUnderstanding proposal/group confirmation UX, Scenario A/B tests).
