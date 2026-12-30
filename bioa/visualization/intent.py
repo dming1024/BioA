@@ -1382,8 +1382,8 @@ _PCA_CLEAR_HIGHLIGHT_RE = re.compile(
 _PCA_HIDE_LABELS_RE = re.compile(
     r"(?:隐藏掉?|不显示|不要显示|别显示|关闭|去掉|取消|hide)\s*"
     r"(?:样本\s*|samples?\s+)?"
-    r"(?:标签|名称|样本标签|样本名称|labels?|sample\s+labels?)|"
-    r"(?:样本\s*)?(?:标签|名称)\s*(?:隐藏|不显示|不要显示|关闭|去掉)|"
+    r"(?:标签|名称|名|样本标签|样本名称|样本名|labels?|sample\s+labels?)|"
+    r"(?:样本\s*)?(?:标签|名称|名)\s*(?:隐藏|不显示|不要显示|关闭|去掉)|"
     r"(?<![a-z])(?:do\s+not|don't|dont)\s+show\s+"
     r"(?:sample\s+)?labels?(?![a-z])|"
     r"(?<![a-z])no\s+sample\s+labels?(?![a-z])",
@@ -1393,7 +1393,7 @@ _PCA_SHOW_LABELS_RE = re.compile(
     r"(?:显示|展示|开启|打开|(?<![a-z])show(?![a-z])|"
     r"(?<![a-z])display(?![a-z]))\s*"
     r"(?:样本\s*|samples?\s+)?"
-    r"(?:标签|名称|样本标签|样本名称|labels?|sample\s+labels?)",
+    r"(?:标签|名称|名|样本标签|样本名称|样本名|labels?|sample\s+labels?)",
     re.IGNORECASE,
 )
 

@@ -2383,16 +2383,23 @@ def test_pca_intent_parser_groups_highlight_labels():
     assert cleared.needs_clarification is False
     assert cleared.patch == {"annotations.highlight_samples": []}
 
-    for text in ("隐藏样本标签", "不显示样本名称"):
+    for text in (
+        "隐藏样本标签",
+        "不显示样本名称",
+        "隐藏样本名",
+        "不显示样本名",
+        "关闭样本名",
+    ):
         hidden = parse_visualization_intent(text, chart_type="pca")
         assert hidden.operation is VisualizationOperation.ANNOTATION_UPDATE, text
         assert hidden.needs_clarification is False, text
         assert hidden.patch == {"annotations.show_labels": False}, text
 
-    shown = parse_visualization_intent("显示样本标签", chart_type="pca")
-    assert shown.operation is VisualizationOperation.ANNOTATION_UPDATE
-    assert shown.needs_clarification is False
-    assert shown.patch == {"annotations.show_labels": True}
+    for text in ("显示样本标签", "显示样本名"):
+        shown = parse_visualization_intent(text, chart_type="pca")
+        assert shown.operation is VisualizationOperation.ANNOTATION_UPDATE, text
+        assert shown.needs_clarification is False, text
+        assert shown.patch == {"annotations.show_labels": True}, text
 
     # existing volcano parsing unchanged
     assert parse_visualization_intent(
