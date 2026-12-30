@@ -3139,6 +3139,17 @@ _RERUN_CUE_RE = re.compile(
 )
 
 
+def _is_visualization_control_message(
+    db: Session, project_id: str, content: str | None
+) -> bool:
+    try:
+        from bioa.agent.visualization_flow import requests_visualization_control
+
+        return requests_visualization_control(db, project_id, content)
+    except Exception:
+        return False
+
+
 def _has_saved_presentation_result(db: Session, project_id: str, skill: str) -> bool:
     try:
         from bioa.presentation.rerender import has_saved_result
@@ -9534,12 +9545,20 @@ def _handle_project_chat_impl(
     )
 
     if cancel_requested:
-        _cancel_pending(db, project.id, pending)
-        cancel_text = (
-            "已取消待确认的分析方案。"
-            if pending is not None
-            else "当前没有待确认的分析方案。"
+        from bioa.agent.visualization_flow import PENDING_VISUALIZATION_CLARIFICATION_KEY
+
+        had_viz_pending = (
+            get_project_value(db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY)
+            is not None
         )
+        delete_project_field(db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY)
+        _cancel_pending(db, project.id, pending)
+        if pending is not None:
+            cancel_text = "已取消待确认的分析方案。"
+        elif had_viz_pending:
+            cancel_text = "已取消待处理的图表澄清。"
+        else:
+            cancel_text = "当前没有待确认的分析方案。"
         assistant = add_project_message(
             db,
             project_id=project.id,
@@ -9551,7 +9570,7 @@ def _handle_project_chat_impl(
         db.commit()
         return ProjectChatResult(
             project_id=project.id,
-            state="cancelled" if pending else "idle",
+            state="cancelled" if (pending or had_viz_pending) else "idle",
             intent="cancel",
             action="cancel",
             skill=(None if pending.get("workflow") else pending["skill"]) if pending else None,
@@ -9671,6 +9690,7 @@ def _handle_project_chat_impl(
         and content
         and not attachments
         and requests_terminal_image_view(content)
+        and not _is_visualization_control_message(db, project.id, content)
     ):
         return _handle_terminal_image_view(
             db,
@@ -10077,6 +10097,23 @@ def _handle_project_chat_impl(
                     else llm
                 ),
             )
+
+    # --- conversational WP2 visualization flow ---------------------------
+    if action == "message" and content and not attachments:
+        from bioa.agent.visualization_flow import try_handle_visualization_turn
+
+        viz_result = try_handle_visualization_turn(
+            db,
+            project,
+            content=content,
+            action=action,
+            attachments=attachments,
+            settings=settings,
+            roots=roots,
+            memory_ctx=memory_ctx,
+        )
+        if viz_result is not None:
+            return viz_result
 
     # --- workflow resume / planning triggers ----------------------------
     workflow_provider = (

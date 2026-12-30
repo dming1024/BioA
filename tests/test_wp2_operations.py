@@ -2436,3 +2436,80 @@ def test_pca_intent_parser_groups_highlight_labels():
     assert hidden.annotations["highlight_samples"] == ["S1", "S2"]
     assert spec.annotations == {}
     assert spec.filters.display_only == {}
+
+
+def test_wp2d_conversational_phrases_parse_deterministically():
+    """Required WP2-D conversational phrases (English + Chinese)."""
+    up_en = parse_visualization_intent(
+        "Change the upregulated genes to red.", chart_type="volcano"
+    )
+    assert up_en.operation is VisualizationOperation.STYLE_UPDATE
+    assert up_en.patch == {"style.up_color": "#D62728"}
+    up_cn = parse_visualization_intent("把上调基因改成红色", chart_type="volcano")
+    assert up_cn.operation is VisualizationOperation.STYLE_UPDATE
+    assert up_cn.patch == {"style.up_color": "#D62728"}
+
+    highlight_en = parse_visualization_intent(
+        "Highlight TP53 and EGFR.", chart_type="volcano"
+    )
+    assert highlight_en.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert highlight_en.patch == {"annotations.highlight_genes": ["TP53", "EGFR"]}
+    highlight_cn = parse_visualization_intent("高亮 TP53 和 EGFR", chart_type="volcano")
+    assert highlight_cn.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert highlight_cn.patch == {"annotations.highlight_genes": ["TP53", "EGFR"]}
+
+    filter_en = parse_visualization_intent(
+        "Show only genes with adjusted p-value below 0.01.", chart_type="volcano"
+    )
+    assert filter_en.operation is VisualizationOperation.DISPLAY_FILTER
+    assert filter_en.patch == {"filters.display_only.max_padj": 0.01}
+    filter_cn = parse_visualization_intent(
+        "只显示 padj < 0.01 的基因", chart_type="volcano"
+    )
+    assert filter_cn.operation is VisualizationOperation.DISPLAY_FILTER
+    assert filter_cn.patch == {"filters.display_only.max_padj": 0.01}
+
+    ref_en = parse_visualization_intent(
+        "Change the significance reference line to 0.01.", chart_type="volcano"
+    )
+    assert ref_en.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert ref_en.patch == {
+        "annotations.reference_lines.padj_threshold": 0.01
+    }
+    ref_cn = parse_visualization_intent(
+        "把显著性参考线改为 0.01", chart_type="volcano"
+    )
+    assert ref_cn.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert ref_cn.patch == {
+        "annotations.reference_lines.padj_threshold": 0.01
+    }
+
+    top_en = parse_visualization_intent(
+        "Label the top 10 upregulated genes.", chart_type="volcano"
+    )
+    assert top_en.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert top_en.patch == {"annotations.top_n_up": 10}
+    top_cn = parse_visualization_intent("标记上调基因前 10 个", chart_type="volcano")
+    assert top_cn.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert top_cn.patch == {"annotations.top_n_up": 10}
+
+    for text in ("Restore the previous plot.", "恢复到上一版"):
+        restore = parse_visualization_intent(text, chart_type="volcano")
+        assert restore.control is VisualizationControl.RESTORE_VERSION, text
+        assert restore.control_args == {"previous": True}, text
+
+    for text in ("Export this figure as SVG.", "导出当前图表为 SVG"):
+        export = parse_visualization_intent(text, chart_type="volcano")
+        assert export.control is VisualizationControl.EXPORT, text
+        assert export.control_args == {"format": "svg"}, text
+
+    for text in (
+        "把显著性阈值改为0.01",
+        "change the significance threshold to 0.01",
+    ):
+        bare = parse_visualization_intent(text, chart_type="volcano")
+        assert bare.needs_clarification is True, text
+        assert bare.operation is None, text
+        assert bare.control is None, text
+        assert bare.patch == {}, text
+        assert bare.clarification_question, text

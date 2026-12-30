@@ -1,0 +1,1819 @@
+"""Conversational visualization flow (WP2-D core).
+
+Bridges the deterministic project-chat turn loop with the WP2 visualization
+domain layer (``bioa.visualization``): create a visualization from a saved
+AnalysisResult, iterate on its immutable versions, restore/list versions and
+export independent copies.  This module never runs R, never invokes
+SkillExecutor or subprocesses, and never mutates AnalysisResult records,
+source tables or existing version rows.
+
+The public entry point is :func:`try_handle_visualization_turn`; returning
+``None`` means the message is not a visualization request and the existing
+analysis/proposal flow should handle it unchanged.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+from sqlalchemy.orm import Session
+
+from bioa.agent.memory import (
+    add_project_message,
+    delete_project_field,
+    get_project_value,
+    list_project_context,
+    upsert_project_field,
+)
+from bioa.agent.progress import emit_progress
+from bioa.data.table_io import TableIOError, read_any_table
+from bioa.db.models import Project, Visualization, VisualizationVersion
+from bioa.execution.outputs import resolve_output_root
+from bioa.results.artifact_store import ArtifactStore
+from bioa.visualization import (
+    ANALYSIS_OPERATIONS,
+    EXECUTABLE_OPERATIONS,
+    VisualizationControl,
+    VisualizationDataRef,
+    VisualizationError,
+    VisualizationIntent,
+    VisualizationOperation,
+    apply_visualization_intent,
+    create_visualization_from_result,
+    export_visualization,
+    parse_visualization_intent,
+    restore_visualization_version,
+)
+from bioa.visualization import versioning
+from bioa.visualization.intent import (
+    _CLARIFICATION_MIXED,
+    _CLARIFICATION_THRESHOLD,
+    _CLARIFICATION_UNKNOWN,
+)
+from bioa.visualization.models import SUPPORTED_CHART_TYPES
+
+__all__ = [
+    "PENDING_VISUALIZATION_CLARIFICATION_KEY",
+    "LATEST_VISUALIZATION_KEY",
+    "try_handle_visualization_turn",
+]
+
+PENDING_VISUALIZATION_CLARIFICATION_KEY = "pending_visualization_clarification"
+LATEST_VISUALIZATION_KEY = "latest_visualization"
+
+_VIZ_ID_RE = re.compile(r"\bviz-[A-Za-z0-9][A-Za-z0-9_-]*\b", re.IGNORECASE)
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.])-?(?:\d+(?:\.\d+)?|\.\d+)")
+
+_CHART_HINTS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "enrichment_dotplot",
+        re.compile(
+            r"富集点图|(?<![a-z])enrichment\s+dot(?:\s*plot)?(?![a-z])|"
+            r"(?<![a-z])dot\s*plot(?![a-z])",
+            re.IGNORECASE,
+        ),
+    ),
+    ("volcano", re.compile(r"火山|(?<![a-z])volcano(?![a-z])", re.IGNORECASE)),
+    ("pca", re.compile(r"(?<![a-z])pca(?![a-z])|主成分", re.IGNORECASE)),
+)
+
+_ANALYSIS_FOLLOWUP_RE = re.compile(
+    r"重新计算|重新分析|重新跑|重算|重跑|重新做|重新选择|重新定义|"
+    r"换.{0,20}方法|换.{0,20}contrast|改.{0,20}对比|换.{0,20}对比|"
+    r"用\s*(?:fdr|padj).{0,30}重新|"
+    r"(?<![a-z])recalculat|(?<![a-z])re-?run|(?<![a-z])redo\s+analysis|"
+    r"(?<![a-z])change\s+(?:method|contrast)",
+    re.IGNORECASE,
+)
+
+_ANALYSIS_REQUEST_RE = re.compile(
+    r"差异分析|差异表达(?:分析)?|differential\s+(?:expression\s+)?analysis|"
+    r"做\s*(?:一个|一下|个)?\s*(?:差异|富集|质控|聚类|生存|gsea|pca)?\s*分析|"
+    r"进行\s*(?:差异|富集|质控|聚类|生存|gsea|pca)?\s*分析|"
+    r"重新分析|重新计算|重新跑|重新做|重新运行|"
+    r"比较\s*[^\s，。,]+\s*(?:和|与|vs\.?|VS\.?)\s*[^\s，。,]+|"
+    r"(?<![a-z])re-?run(?![a-z])|(?<![a-z])recalculat|"
+    r"(?<![a-z])run\s+(?:differential|enrichment|analysis)|"
+    r"(?<![a-z])analy[sz]e(?![a-z])",
+    re.IGNORECASE,
+)
+
+_CANCEL_RE = re.compile(
+    r"^\s*(?:取消|算了|不要了|不用了|放弃|cancel|never\s*mind)\s*[。.!！?？]*\s*$",
+    re.IGNORECASE,
+)
+
+_VISUALIZATION_TEXT_RE = re.compile(
+    r"导出|(?<![a-z])export(?![a-z])|恢复|还原|(?<![a-z])restore(?![a-z])|"
+    r"撤销|(?<![a-z])undo(?![a-z])|列出|查看[^。！？!?\n]{0,12}(?:版本|历史)|"
+    r"list[^。！？!?\n]{0,12}versions?|画|绘制|创建|生成|"
+    r"(?<![a-z])(?:plot|draw|create)(?![a-z])|"
+    r"颜色|色|高亮|highlight|标注|标记|label|只显示|仅显示|显示过滤|过滤|"
+    r"阈值|参考线|虚线|样式|风格|主题|theme|style|palette|配色|字体|font|"
+    r"网格|grid|标题|title|改成|改为|换成",
+    re.IGNORECASE,
+)
+
+_GENE_COLUMNS = frozenset({"gene", "geneid", "symbol"})
+_LOGFC_COLUMNS = frozenset({"logfc", "log2foldchange", "lfc"})
+_PADJ_COLUMNS = frozenset({"padj", "fdr", "qvalue"})
+
+_SENTINEL_FALLTHROUGH = object()
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _norm_column(name: Any) -> str:
+    return str(name or "").strip().lower().replace("_", "").replace("-", "").replace(" ", "")
+
+
+def _detect_chart_hint(text: str) -> str | None:
+    for chart_type, pattern in _CHART_HINTS:
+        if pattern.search(text or ""):
+            return chart_type
+    return None
+
+
+def _chart_label(chart_type: Any) -> str:
+    chart = str(chart_type or "").strip()
+    if chart == "pca":
+        return "PCA (pca)"
+    if chart == "volcano":
+        return "火山图 (volcano)"
+    if chart == "enrichment_dotplot":
+        return "富集点图 (enrichment_dotplot)"
+    return chart or "未知"
+
+
+def _make_result(db: Session, project: Project, **kwargs: Any):
+    from bioa.agent.project_chat import ProjectChatResult
+
+    kwargs.setdefault("project_id", project.id)
+    kwargs.setdefault("context", list_project_context(db, project.id))
+    return ProjectChatResult(**kwargs)
+
+
+def _lookup_project_viz(
+    db: Session, project_id: str, visualization_id: Any
+) -> Visualization | None:
+    if not isinstance(visualization_id, str) or not visualization_id.strip():
+        return None
+    viz = db.get(Visualization, visualization_id.strip())
+    if viz is None or viz.project_id != project_id:
+        return None
+    return viz
+
+
+def _safe_parse(
+    text: str,
+    *,
+    chart_type: str,
+    current_spec: Any = None,
+    target_visualization_id: str | None = None,
+) -> VisualizationIntent | None:
+    chart = chart_type if chart_type in SUPPORTED_CHART_TYPES else "volcano"
+    try:
+        return parse_visualization_intent(
+            text,
+            chart_type=chart,
+            current_spec=current_spec,
+            target_visualization_id=target_visualization_id,
+        )
+    except (VisualizationError, ValueError):
+        return None
+
+
+def _is_viz_request_intent(intent: VisualizationIntent | None) -> bool:
+    if intent is None:
+        return False
+    if intent.control is not None or intent.operation is not None:
+        return True
+    if intent.needs_clarification and intent.clarification_question in (
+        _CLARIFICATION_THRESHOLD,
+        _CLARIFICATION_MIXED,
+    ):
+        return True
+    return False
+
+
+def _probe_intent(
+    text: str, chart_types: Iterable[str], chart_hint: str | None
+) -> tuple[VisualizationIntent | None, str]:
+    if chart_hint:
+        types = [chart_hint]
+    else:
+        types = []
+        for chart_type in chart_types:
+            if chart_type in SUPPORTED_CHART_TYPES and chart_type not in types:
+                types.append(chart_type)
+        if not types:
+            types = ["volcano"]
+    fallback: VisualizationIntent | None = None
+    fallback_type = types[0]
+    for chart_type in types:
+        intent = _safe_parse(text, chart_type=chart_type)
+        if intent is None:
+            continue
+        if intent.operation in ANALYSIS_OPERATIONS:
+            return intent, chart_type
+        if intent.control is not None or intent.operation is not None:
+            return intent, chart_type
+        if intent.needs_clarification and intent.clarification_question in (
+            _CLARIFICATION_THRESHOLD,
+            _CLARIFICATION_MIXED,
+        ):
+            return intent, chart_type
+        if fallback is None:
+            fallback = intent
+            fallback_type = chart_type
+    return fallback, fallback_type
+
+
+def _bound_result_ids(db: Session, project_id: str) -> set[str]:
+    bound: set[str] = set()
+    try:
+        rows = list_project_context(db, project_id)
+    except Exception:
+        rows = []
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str) and value.strip():
+            bound.add(value.strip())
+        elif isinstance(value, dict):
+            rid = value.get("result_id") or value.get("analysis_result_id")
+            if isinstance(rid, str) and rid.strip():
+                bound.add(rid.strip())
+
+    for row in rows:
+        key = str(getattr(row, "field_key", "") or "")
+        raw = getattr(row, "value_json", None)
+        value = raw.get("value") if isinstance(raw, dict) else raw
+        if key.startswith("latest_result_id:") or key in (
+            "latest_result_id",
+            "last_result_id",
+        ):
+            _add(value)
+        elif key.startswith("latest_result:"):
+            _add(value)
+        elif key in ("last_result_ids", "latest_result_ids"):
+            if isinstance(value, dict):
+                for item in value.values():
+                    _add(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    _add(item)
+    return bound
+
+
+def _resolve_target(
+    db: Session, project: Project, pool: Sequence[Visualization]
+) -> tuple[Visualization | None, list[Visualization]]:
+    if not pool:
+        return None, []
+    if len(pool) == 1:
+        return pool[0], []
+
+    latest = get_project_value(db, project.id, LATEST_VISUALIZATION_KEY)
+    latest_id = latest.get("visualization_id") if isinstance(latest, dict) else None
+    if isinstance(latest_id, str):
+        for viz in pool:
+            if viz.id == latest_id:
+                return viz, []
+
+    bound = _bound_result_ids(db, project.id)
+    matching = [viz for viz in pool if viz.analysis_result_id in bound]
+    if len(matching) == 1:
+        return matching[0], []
+    if len(matching) > 1:
+        return None, matching
+    return None, list(pool)
+
+
+def _project_paths(
+    db: Session, project: Project, settings: Any
+) -> tuple[Path, Path | None]:
+    store_root = Path(settings.data_dir) / "workspaces" / project.id
+    try:
+        output_root = resolve_output_root(db, project, settings, create=True)
+    except Exception:
+        output_root = None
+    return store_root, output_root
+
+
+def _allowed_roots(
+    roots: Sequence[str] | None,
+    store_root: Path,
+    output_root: Path | None,
+) -> list[str]:
+    allowed: list[str] = []
+    for item in list(roots or []):
+        if isinstance(item, (str, Path)) and str(item) not in allowed:
+            allowed.append(str(item))
+    for item in (store_root, output_root, getattr(store_root, "parent", None)):
+        if item is None:
+            continue
+        text = str(item)
+        if text not in allowed:
+            allowed.append(text)
+    return allowed
+
+
+def _record_latest_visualization(
+    db: Session,
+    project: Project,
+    visualization: Visualization,
+    version: VisualizationVersion,
+    operation: str,
+) -> None:
+    value = {
+        "visualization_id": visualization.id,
+        "chart_type": visualization.chart_type,
+        "analysis_result_id": visualization.analysis_result_id,
+        "current_version_id": version.id,
+        "current_version_number": version.version_number,
+        "updated_at": _now_iso(),
+        "operation": operation,
+        "status": "file_verified",
+    }
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key=LATEST_VISUALIZATION_KEY,
+        value=value,
+        status="file_verified",
+        source="visualization",
+        evidence=f"{operation} {visualization.id} v{version.version_number}",
+    )
+
+
+def _canonical_artifacts(
+    visualization: Visualization,
+    version: VisualizationVersion,
+    output_root: Path | None,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    refs = version.output_artifact_refs_json or []
+    if isinstance(refs, list):
+        for ref in refs:
+            if not isinstance(ref, dict):
+                continue
+            raw_path = ref.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            path = Path(raw_path)
+            if not path.is_absolute() and output_root is not None:
+                path = Path(output_root) / path
+            fmt = str(ref.get("format") or path.suffix.lstrip(".") or "svg").lower()
+            size: int | None = None
+            try:
+                size = path.stat().st_size if path.is_file() else None
+            except OSError:
+                size = None
+            items.append(
+                {
+                    "artifact": f"{visualization.chart_type}_v{version.version_number}",
+                    "name": path.name,
+                    "kind": "figure",
+                    "format": fmt,
+                    "path": str(path),
+                    "sha256": ref.get("sha256"),
+                    "size_bytes": size,
+                    "visualization_id": visualization.id,
+                    "version_id": version.id,
+                    "version_number": version.version_number,
+                    "analysis_result_id": visualization.analysis_result_id,
+                }
+            )
+    if not items and output_root is not None:
+        renderer = None
+        if isinstance(version.renderer_metadata_json, dict):
+            renderer = version.renderer_metadata_json.get("renderer")
+        renderer = str(renderer or visualization.chart_type)
+        try:
+            from bioa.visualization.publication import canonical_artifact_path
+
+            path = canonical_artifact_path(
+                output_root,
+                visualization.id,
+                version.version_number,
+                renderer,
+            )
+        except Exception:
+            path = None
+        if path is not None:
+            size = None
+            try:
+                size = path.stat().st_size if path.is_file() else None
+            except OSError:
+                size = None
+            items.append(
+                {
+                    "artifact": f"{visualization.chart_type}_v{version.version_number}",
+                    "name": path.name,
+                    "kind": "figure",
+                    "format": "svg",
+                    "path": str(path),
+                    "sha256": None,
+                    "size_bytes": size,
+                    "visualization_id": visualization.id,
+                    "version_id": version.id,
+                    "version_number": version.version_number,
+                    "analysis_result_id": visualization.analysis_result_id,
+                }
+            )
+    return items
+
+
+def _success_result(
+    db: Session,
+    project: Project,
+    *,
+    visualization: Visualization,
+    version: VisualizationVersion,
+    operation: str,
+    message_prefix: str,
+    output_root: Path | None,
+    artifacts: list[dict[str, Any]] | None = None,
+    update_latest: bool = True,
+    extra_execution: dict[str, Any] | None = None,
+    note: str | None = None,
+):
+    if update_latest:
+        _record_latest_visualization(db, project, visualization, version, operation)
+    if artifacts is None:
+        artifacts = _canonical_artifacts(visualization, version, output_root)
+    lines: list[str] = []
+    if message_prefix:
+        lines.append(message_prefix.strip())
+    lines.append(f"AnalysisResult: {visualization.analysis_result_id}")
+    lines.append(f"Visualization: {visualization.id} v{version.version_number}")
+    for item in artifacts:
+        fmt = str(item.get("format") or "file").upper()
+        lines.append(f"- {fmt} 文件: {item.get('path')}")
+    lines.append("说明：仅生成/更新可视化与版本记录，未重新运行分析（未重新运行差异分析）。")
+    content = "\n".join(lines)
+    payload = {
+        "intent": "visualization",
+        "operation": operation,
+        "visualization_id": visualization.id,
+        "version_id": version.id,
+        "version_number": version.version_number,
+        "chart_type": visualization.chart_type,
+        "analysis_result_id": visualization.analysis_result_id,
+        "analysis_rerun": False,
+        "artifacts": artifacts,
+    }
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        role="agent",
+        message_type="result",
+        content=content,
+        payload=payload,
+    )
+    db.commit()
+    execution: dict[str, Any] = {
+        "analysis_rerun": False,
+        "analysis_rerun_not_performed": True,
+        "operation": operation,
+        "visualization_id": visualization.id,
+        "version_id": version.id,
+        "version_number": version.version_number,
+        "chart_type": visualization.chart_type,
+        "analysis_result_id": visualization.analysis_result_id,
+        "artifacts": artifacts,
+    }
+    if extra_execution:
+        execution.update(extra_execution)
+    return _make_result(
+        db,
+        project,
+        state="completed",
+        intent="visualization",
+        action="message",
+        skill=None,
+        task_id=None,
+        assistant=assistant,
+        artifacts=artifacts,
+        execution=execution,
+        degraded=False,
+        note=note or f"visualization {operation} {visualization.id} v{version.version_number}",
+    )
+
+
+def _terminal_result(
+    db: Session,
+    project: Project,
+    *,
+    message: str,
+    operation: str,
+    state: str = "failed",
+    message_type: str = "error",
+    visualization: Visualization | None = None,
+    version: VisualizationVersion | None = None,
+    chart_type: str | None = None,
+    extra_execution: dict[str, Any] | None = None,
+):
+    payload = {
+        "intent": "visualization",
+        "operation": operation,
+        "visualization_id": visualization.id if visualization is not None else None,
+        "analysis_rerun": False,
+    }
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        role="agent",
+        message_type=message_type,
+        content=message,
+        payload=payload,
+    )
+    db.commit()
+    execution: dict[str, Any] = {
+        "analysis_rerun": False,
+        "analysis_rerun_not_performed": True,
+        "operation": operation,
+        "visualization_id": visualization.id if visualization is not None else None,
+        "version_id": version.id if version is not None else None,
+        "version_number": version.version_number if version is not None else None,
+        "chart_type": chart_type
+        or (visualization.chart_type if visualization is not None else None),
+        "analysis_result_id": (
+            visualization.analysis_result_id if visualization is not None else None
+        ),
+    }
+    if extra_execution:
+        execution.update(extra_execution)
+    return _make_result(
+        db,
+        project,
+        state=state,
+        intent="visualization",
+        action="message",
+        skill=None,
+        task_id=None,
+        assistant=assistant,
+        artifacts=[],
+        execution=execution,
+        degraded=False,
+        note=f"visualization {operation} {state}",
+    )
+
+
+def _ask_question(
+    db: Session,
+    project: Project,
+    *,
+    question: str,
+    pending_value: dict[str, Any],
+    visualization: Visualization | None = None,
+    operation: str = "CLARIFICATION",
+    extra_execution: dict[str, Any] | None = None,
+):
+    upsert_project_field(
+        db,
+        project_id=project.id,
+        key=PENDING_VISUALIZATION_CLARIFICATION_KEY,
+        value=pending_value,
+        status="agent_inferred",
+        source="visualization",
+        evidence=f"visualization clarification {pending_value.get('kind')}",
+    )
+    payload = {
+        "intent": "visualization_clarification",
+        "kind": pending_value.get("kind"),
+        "visualization_id": visualization.id if visualization is not None else None,
+    }
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        role="agent",
+        message_type="question",
+        content=question,
+        payload=payload,
+    )
+    db.commit()
+    execution: dict[str, Any] = {
+        "analysis_rerun": False,
+        "operation": operation,
+        "visualization_id": visualization.id if visualization is not None else None,
+        "chart_type": visualization.chart_type if visualization is not None else None,
+    }
+    if extra_execution:
+        execution.update(extra_execution)
+    return _make_result(
+        db,
+        project,
+        state="interview",
+        intent="visualization_clarification",
+        action="message",
+        skill=None,
+        task_id=None,
+        assistant=assistant,
+        question=question,
+        missing_fields=[],
+        execution=execution,
+        degraded=False,
+        note="visualization clarification required",
+    )
+
+
+def _pending_value(
+    *,
+    kind: str,
+    visualization: Visualization | None,
+    original_content: str,
+    question: str | None = None,
+    attempts: int = 0,
+    candidate_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "kind": kind,
+        "visualization_id": visualization.id if visualization is not None else None,
+        "chart_type": visualization.chart_type if visualization is not None else None,
+        "original_content": original_content,
+        "created_at": _now_iso(),
+        "attempts": attempts,
+    }
+    if question:
+        value["question"] = question
+    if candidate_ids is not None:
+        value["candidate_ids"] = list(candidate_ids)
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Create from saved AnalysisResult
+# ---------------------------------------------------------------------------
+
+
+def _artifact_priority(artifact: Any) -> int:
+    name = str(getattr(artifact, "name", "") or "").strip().lower()
+    if name in {"de_result", "de_results", "differential_expression"}:
+        return 0
+    if "de" in name and "result" in name:
+        return 1
+    kind = getattr(artifact, "artifact_type", None)
+    kind_value = str(getattr(kind, "value", kind) or "").upper()
+    if kind_value == "TABLE":
+        return 2
+    return 3
+
+
+def _artifact_columns_compatible(path: Path) -> bool:
+    try:
+        header, _rows = read_any_table(path, max_rows=1)
+    except (TableIOError, OSError, ValueError):
+        return False
+    normalized = {_norm_column(name) for name in header}
+    return bool(
+        normalized & _GENE_COLUMNS
+        and normalized & _LOGFC_COLUMNS
+        and normalized & _PADJ_COLUMNS
+    )
+
+
+def _pick_volcano_artifact(result: Any) -> Any | None:
+    artifacts = list(getattr(result, "artifacts", None) or [])
+    ordered = sorted(enumerate(artifacts), key=lambda pair: (_artifact_priority(pair[1]), pair[0]))
+    for _index, artifact in ordered:
+        raw_path = getattr(artifact, "file_path", None)
+        if not raw_path:
+            continue
+        path = Path(str(raw_path))
+        if not path.is_file():
+            continue
+        if _artifact_columns_compatible(path):
+            return artifact
+    return None
+
+
+def _candidate_result_ids(
+    db: Session, project: Project, store_root: Path
+) -> list[str]:
+    ids: list[str] = []
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str) and value.strip() and value.strip() not in ids:
+            ids.append(value.strip())
+        elif isinstance(value, dict):
+            rid = value.get("result_id") or value.get("analysis_result_id")
+            if isinstance(rid, str) and rid.strip() and rid.strip() not in ids:
+                ids.append(rid.strip())
+
+    rows = list_project_context(db, project.id)
+    row_values: list[tuple[str, Any]] = []
+    for row in rows:
+        key = str(getattr(row, "field_key", "") or "")
+        raw = getattr(row, "value_json", None)
+        value = raw.get("value") if isinstance(raw, dict) else raw
+        row_values.append((key, value))
+    # Prefer the DE binding, then other explicit result bindings.
+    for key, value in sorted(
+        row_values,
+        key=lambda item: (
+            0
+            if item[0] == "latest_result_id:differential_expression"
+            else 1
+            if item[0].startswith("latest_result_id:")
+            else 2
+        ),
+    ):
+        if key.startswith("latest_result_id:") or key in (
+            "latest_result_id",
+            "last_result_id",
+        ):
+            _add(value)
+        elif key.startswith("latest_result:"):
+            _add(value)
+        elif key in ("last_result_ids", "latest_result_ids"):
+            if isinstance(value, dict):
+                for item in value.values():
+                    _add(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    _add(item)
+
+    try:
+        index_rows = ArtifactStore(store_root).list_results()
+    except Exception:
+        index_rows = []
+    de_entries = [
+        entry
+        for entry in reversed(index_rows)
+        if isinstance(entry, dict)
+        and entry.get("skill_name") == "differential_expression"
+    ]
+    other_entries = [
+        entry
+        for entry in reversed(index_rows)
+        if isinstance(entry, dict)
+        and entry.get("skill_name") != "differential_expression"
+    ]
+    for entry in de_entries + other_entries:
+        _add(entry.get("result_id"))
+    return ids
+
+
+def _resolve_volcano_source(
+    db: Session, project: Project, settings: Any, store_root: Path
+) -> tuple[tuple[str, VisualizationDataRef] | None, str | None]:
+    store = ArtifactStore(store_root)
+    for result_id in _candidate_result_ids(db, project, store_root):
+        try:
+            result = store.load_result(result_id)
+        except (FileNotFoundError, OSError, ValueError):
+            continue
+        result_project = getattr(result, "project_id", "") or ""
+        if result_project and result_project != project.id:
+            continue
+        artifact = _pick_volcano_artifact(result)
+        if artifact is None:
+            continue
+        path = Path(str(artifact.file_path))
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        content_hash = "sha256:" + hashlib.sha256(data).hexdigest()
+        data_ref = VisualizationDataRef(
+            artifact_id=artifact.artifact_id,
+            content_hash=content_hash,
+            name=artifact.name,
+        )
+        return (result.result_id, data_ref), None
+    return None, "未找到已保存的差异分析结果或可用的结果表格，无法创建火山图。"
+
+
+def _handle_create(
+    db: Session,
+    project: Project,
+    *,
+    content: str,
+    chart_type: str | None,
+    settings: Any,
+    roots: Sequence[str] | None,
+):
+    chart = str(chart_type or "").strip()
+    if chart != "volcano":
+        emit_progress("visualization", "创建图表", detail="暂不支持该图表类型")
+        if chart == "pca":
+            message = (
+                "当前暂不支持从已保存结果直接创建 PCA 图表（PCA 需要矩阵与分组来源），"
+                "未创建任何可视化。"
+            )
+        else:
+            message = (
+                f"当前暂不支持从已保存结果直接创建 {_chart_label(chart)} 图表，"
+                "未创建任何可视化。"
+            )
+        return _terminal_result(
+            db,
+            project,
+            message=message,
+            operation="CREATE_VISUALIZATION",
+            chart_type=chart or None,
+        )
+
+    emit_progress("visualization", "创建火山图", detail="从已保存差异分析结果生成 v1")
+    store_root, output_root = _project_paths(db, project, settings)
+    if output_root is None:
+        return _terminal_result(
+            db,
+            project,
+            message="未配置可用的输出目录，无法创建可视化。",
+            operation="CREATE_VISUALIZATION",
+            chart_type=chart,
+        )
+    source, error = _resolve_volcano_source(db, project, settings, store_root)
+    if error or source is None:
+        return _terminal_result(
+            db,
+            project,
+            message=error or "未找到已保存的差异分析结果，无法创建火山图。",
+            operation="CREATE_VISUALIZATION",
+            chart_type=chart,
+        )
+    result_id, data_ref = source
+    allowed = _allowed_roots(roots, store_root, output_root)
+    db.commit()
+    try:
+        viz, version = create_visualization_from_result(
+            db,
+            project_id=project.id,
+            store_root=store_root,
+            output_root=output_root,
+            chart_type="volcano",
+            data_ref=data_ref,
+            analysis_result_id=result_id,
+            user_request=content,
+            allowed_roots=allowed,
+            lock_root=output_root,
+        )
+    except (VisualizationError, OSError) as exc:
+        return _terminal_result(
+            db,
+            project,
+            message=f"创建火山图失败：{exc}",
+            operation="CREATE_VISUALIZATION",
+            chart_type=chart,
+        )
+    viz = versioning.get_visualization(db, viz.id)
+    prefix = f"已创建火山图可视化 {viz.id}（v1），来源分析结果 {result_id}。"
+    return _success_result(
+        db,
+        project,
+        visualization=viz,
+        version=version,
+        operation="CREATE_VISUALIZATION",
+        message_prefix=prefix,
+        output_root=output_root,
+        update_latest=True,
+        extra_execution={"source_result_id": result_id},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Executable updates / restore / list / export
+# ---------------------------------------------------------------------------
+
+
+def _apply_executable(
+    db: Session,
+    project: Project,
+    *,
+    target: Visualization,
+    content: str,
+    intent: VisualizationIntent,
+    settings: Any,
+    roots: Sequence[str] | None,
+):
+    operation = intent.operation.value if intent.operation is not None else "UPDATE"
+    emit_progress(
+        "visualization",
+        "更新图表",
+        detail=f"{operation}（{target.chart_type}，仅更新可视化不重跑分析）",
+    )
+    store_root, output_root = _project_paths(db, project, settings)
+    if output_root is None:
+        return _terminal_result(
+            db,
+            project,
+            message="未配置可用的输出目录，无法更新可视化。",
+            operation=operation,
+            visualization=target,
+            chart_type=target.chart_type,
+        )
+    allowed = _allowed_roots(roots, store_root, output_root)
+    db.commit()
+    try:
+        version = apply_visualization_intent(
+            db,
+            project_id=project.id,
+            visualization_id=target.id,
+            intent=intent,
+            store_root=store_root,
+            output_root=output_root,
+            user_request=content,
+            allowed_roots=allowed,
+            lock_root=output_root,
+        )
+    except (VisualizationError, OSError) as exc:
+        return _terminal_result(
+            db,
+            project,
+            message=f"更新图表失败：{exc}",
+            operation=operation,
+            visualization=target,
+            chart_type=target.chart_type,
+        )
+    viz = versioning.get_visualization(db, target.id)
+    if operation == VisualizationOperation.STYLE_UPDATE.value:
+        prefix = "已更新图表样式并生成新版本。"
+    elif operation == VisualizationOperation.DISPLAY_FILTER.value:
+        prefix = "已更新显示过滤（仅隐藏当前图表中的点，不修改分析结果）并生成新版本。"
+    elif operation == VisualizationOperation.ANNOTATION_UPDATE.value:
+        prefix = "已更新图表标注/参考线并生成新版本。"
+    elif operation == VisualizationOperation.PLOT_TRANSFORM.value:
+        prefix = "已更新图表变换并生成新版本。"
+    else:
+        prefix = "已更新图表并生成新版本。"
+    return _success_result(
+        db,
+        project,
+        visualization=viz,
+        version=version,
+        operation=operation,
+        message_prefix=prefix,
+        output_root=output_root,
+        update_latest=True,
+    )
+
+
+def _branch_paths(versions: Sequence[VisualizationVersion]) -> list[str]:
+    by_id = {version.id: version for version in versions}
+    children: dict[str | None, list[VisualizationVersion]] = {}
+    for version in versions:
+        parent = (
+            version.parent_version_id
+            if version.parent_version_id in by_id
+            else None
+        )
+        children.setdefault(parent, []).append(version)
+    paths: list[str] = []
+
+    def _walk(version: VisualizationVersion, chain: list[VisualizationVersion]) -> None:
+        kids = children.get(version.id, [])
+        if not kids:
+            paths.append(" -> ".join(f"v{node.version_number}" for node in chain))
+            return
+        for child in kids:
+            _walk(child, chain + [child])
+
+    for root in children.get(None, []):
+        _walk(root, [root])
+    return paths
+
+
+def _handle_list_versions(
+    db: Session,
+    project: Project,
+    *,
+    target: Visualization,
+    output_root: Path | None,
+):
+    emit_progress("visualization", "查看图表版本", detail=f"列出 {target.id} 的版本")
+    current = versioning.get_current_version(db, target.id)
+    versions = versioning.list_versions(db, target.id)
+    by_id = {version.id: version for version in versions}
+    lines = [f"可视化 {target.id}（{target.chart_type}）共有 {len(versions)} 个版本："]
+    version_rows: list[dict[str, Any]] = []
+    for version in versions:
+        parent_label = "-"
+        if version.parent_version_id:
+            parent = by_id.get(version.parent_version_id)
+            parent_label = (
+                f"v{parent.version_number}"
+                if parent is not None
+                else str(version.parent_version_id)
+            )
+        marker = " [当前 current]" if version.id == current.id else ""
+        created = (
+            version.created_at.isoformat()
+            if hasattr(version.created_at, "isoformat")
+            else str(version.created_at)
+        )
+        lines.append(
+            f"- v{version.version_number}{marker} | parent={parent_label} | "
+            f"operation={version.operation} | time={created}"
+        )
+        version_rows.append(
+            {
+                "version_id": version.id,
+                "version_number": version.version_number,
+                "parent_version_id": version.parent_version_id,
+                "operation": version.operation,
+                "created_at": created,
+                "is_current": version.id == current.id,
+            }
+        )
+    branches = _branch_paths(versions)
+    lines.append("分支 (branch): " + " ; ".join(branches))
+    lines.append(f"当前版本: v{current.version_number}")
+    lines.append(
+        "提示：恢复旧版本不会删除历史；在旧版本上继续修改会从当前版本分叉。"
+    )
+    prefix = "\n".join(lines)
+    return _success_result(
+        db,
+        project,
+        visualization=target,
+        version=current,
+        operation="LIST_VERSIONS",
+        message_prefix=prefix,
+        output_root=output_root,
+        artifacts=[],
+        update_latest=False,
+        extra_execution={"versions": version_rows},
+    )
+
+
+def _handle_restore(
+    db: Session,
+    project: Project,
+    *,
+    target: Visualization,
+    intent: VisualizationIntent,
+    settings: Any,
+    roots: Sequence[str] | None,
+):
+    emit_progress("visualization", "恢复图表版本", detail=f"恢复 {target.id} 的历史版本")
+    current = versioning.get_current_version(db, target.id)
+    args = dict(intent.control_args or {})
+    selector: str | int | None = None
+    if "version_number" in args:
+        selector = int(args["version_number"])
+    elif "version_id" in args:
+        selector = str(args["version_id"])
+    else:
+        parent_id = current.parent_version_id
+        if parent_id:
+            parent = db.get(VisualizationVersion, parent_id)
+            if parent is not None and parent.visualization_id == target.id:
+                selector = parent.id
+        if selector is None:
+            lower = [
+                version
+                for version in versioning.list_versions(db, target.id)
+                if version.version_number < current.version_number
+            ]
+            if lower:
+                selector = max(lower, key=lambda version: version.version_number).id
+        if selector is None:
+            message = (
+                f"当前可视化 {target.id}（v{current.version_number}）没有可恢复的上一版本，"
+                "图表保持不变；未重新运行分析（未重新运行差异分析）。\n"
+                f"AnalysisResult: {target.analysis_result_id}\n"
+                f"Visualization: {target.id} v{current.version_number}"
+            )
+            return _terminal_result(
+                db,
+                project,
+                message=message,
+                operation="RESTORE_VERSION",
+                state="completed",
+                message_type="text",
+                visualization=target,
+                version=current,
+                chart_type=target.chart_type,
+            )
+
+    store_root, output_root = _project_paths(db, project, settings)
+    if output_root is None:
+        return _terminal_result(
+            db,
+            project,
+            message="未配置可用的输出目录，无法恢复可视化版本。",
+            operation="RESTORE_VERSION",
+            visualization=target,
+            version=current,
+            chart_type=target.chart_type,
+        )
+    allowed = _allowed_roots(roots, store_root, output_root)
+    db.commit()
+    try:
+        version = restore_visualization_version(
+            db,
+            visualization_id=target.id,
+            version_id_or_number=selector,
+            store_root=store_root,
+            output_root=output_root,
+            allowed_roots=allowed,
+            lock_root=output_root,
+        )
+    except (VisualizationError, OSError) as exc:
+        return _terminal_result(
+            db,
+            project,
+            message=f"恢复版本失败：{exc}",
+            operation="RESTORE_VERSION",
+            visualization=target,
+            chart_type=target.chart_type,
+        )
+    viz = versioning.get_visualization(db, target.id)
+    prefix = f"已恢复到 v{version.version_number}，未创建新版本。"
+    return _success_result(
+        db,
+        project,
+        visualization=viz,
+        version=version,
+        operation="RESTORE_VERSION",
+        message_prefix=prefix,
+        output_root=output_root,
+        update_latest=True,
+        extra_execution={"restored_version_id": version.id},
+    )
+
+
+def _handle_export(
+    db: Session,
+    project: Project,
+    *,
+    target: Visualization,
+    intent: VisualizationIntent,
+    settings: Any,
+    roots: Sequence[str] | None,
+):
+    fmt = str((intent.control_args or {}).get("format") or "svg").lower()
+    emit_progress(
+        "visualization",
+        "导出图表",
+        detail=f"导出 {target.id} 当前版本为 {fmt.upper()}",
+    )
+    store_root, output_root = _project_paths(db, project, settings)
+    if output_root is None:
+        return _terminal_result(
+            db,
+            project,
+            message="未配置可用的输出目录，无法导出图表。",
+            operation="EXPORT",
+            visualization=target,
+            chart_type=target.chart_type,
+        )
+    allowed = _allowed_roots(roots, store_root, output_root)
+    out_dir = Path(output_root) / "visualizations_exports" / target.id
+    db.commit()
+    try:
+        result = export_visualization(
+            db,
+            visualization_id=target.id,
+            out_dir=out_dir,
+            store_root=store_root,
+            output_root=output_root,
+            formats=(fmt,),
+            allowed_roots=allowed,
+            lock_root=output_root,
+        )
+    except (VisualizationError, OSError) as exc:
+        return _terminal_result(
+            db,
+            project,
+            message=f"导出图表失败：{exc}",
+            operation="EXPORT",
+            visualization=target,
+            chart_type=target.chart_type,
+        )
+    viz = versioning.get_visualization(db, target.id)
+    version = db.get(VisualizationVersion, result.version_id)
+    if version is None:
+        version = versioning.get_current_version(db, target.id)
+    artifacts: list[dict[str, Any]] = []
+    for fmt_name, raw_path in (result.formats or {}).items():
+        path = Path(str(raw_path))
+        sha: str | None = None
+        size: int | None = None
+        try:
+            data = path.read_bytes()
+            sha = "sha256:" + hashlib.sha256(data).hexdigest()
+            size = len(data)
+        except OSError:
+            sha = None
+            size = None
+        artifacts.append(
+            {
+                "artifact": path.name,
+                "name": path.name,
+                "kind": "figure",
+                "format": fmt_name,
+                "path": str(path),
+                "sha256": sha,
+                "size_bytes": size,
+                "visualization_id": viz.id,
+                "version_id": version.id,
+                "version_number": version.version_number,
+                "analysis_result_id": viz.analysis_result_id,
+                "exported": True,
+            }
+        )
+    prefix = (
+        f"已导出当前图表为 {fmt.upper()}（独立副本；版本记录、原始图表文件和"
+        "分析结果均未改变）。"
+    )
+    return _success_result(
+        db,
+        project,
+        visualization=viz,
+        version=version,
+        operation="EXPORT",
+        message_prefix=prefix,
+        output_root=output_root,
+        artifacts=artifacts,
+        update_latest=True,
+        extra_execution={"export_format": fmt, "export_dir": str(out_dir)},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pending clarification resolution
+# ---------------------------------------------------------------------------
+
+
+def _resolve_pending_threshold(
+    db: Session,
+    project: Project,
+    *,
+    pending: dict[str, Any],
+    content: str,
+    settings: Any,
+    roots: Sequence[str] | None,
+):
+    target = _lookup_project_viz(
+        db, project.id, pending.get("visualization_id")
+    )
+    if target is None:
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return _terminal_result(
+            db,
+            project,
+            message="待澄清的可视化已不存在，已清除待处理状态。",
+            operation="CLARIFICATION",
+        )
+
+    if _CANCEL_RE.match(content or ""):
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return None
+    if _ANALYSIS_FOLLOWUP_RE.search(content or ""):
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return None
+
+    try:
+        current = versioning.get_current_version(db, target.id)
+        spec = versioning.version_spec(current)
+    except (VisualizationError, OSError) as exc:
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return _terminal_result(
+            db,
+            project,
+            message=f"无法读取当前可视化版本：{exc}",
+            operation="CLARIFICATION",
+            visualization=target,
+            chart_type=target.chart_type,
+        )
+    original = str(pending.get("original_content") or "")
+    combined = f"{content}\n{original}" if original else str(content)
+    intent = _safe_parse(
+        combined,
+        chart_type=target.chart_type,
+        current_spec=spec,
+        target_visualization_id=target.id,
+    )
+    if intent is not None and intent.operation in ANALYSIS_OPERATIONS:
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return None
+    if (
+        intent is not None
+        and intent.operation in EXECUTABLE_OPERATIONS
+        and not intent.needs_clarification
+    ):
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return _apply_executable(
+            db,
+            project,
+            target=target,
+            content=original or content,
+            intent=intent,
+            settings=settings,
+            roots=roots,
+        )
+
+    attempts = int(pending.get("attempts") or 0) + 1
+    if attempts <= 1:
+        question = str(pending.get("question") or _CLARIFICATION_THRESHOLD)
+        question = (
+            question
+            + "\n请直接回复“参考线”“只显示”或“重新计算”。"
+        )
+        updated = dict(pending)
+        updated["attempts"] = attempts
+        updated["question"] = question
+        return _ask_question(
+            db,
+            project,
+            question=question,
+            pending_value=updated,
+            visualization=target,
+            operation="CLARIFICATION",
+        )
+
+    delete_project_field(db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY)
+    db.commit()
+    version = current
+    return _terminal_result(
+        db,
+        project,
+        message=(
+            "仍无法判断你想如何调整显著性阈值，未修改图表；"
+            "未重新运行分析（未重新运行差异分析）。"
+            "可重新描述为“参考线”“只显示”或“重新计算”。\n"
+            f"AnalysisResult: {target.analysis_result_id}\n"
+            f"Visualization: {target.id} v{version.version_number}"
+        ),
+        operation="CLARIFICATION",
+        state="completed",
+        message_type="text",
+        visualization=target,
+        version=version,
+        chart_type=target.chart_type,
+    )
+
+
+def _resolve_pending_target(
+    db: Session,
+    project: Project,
+    *,
+    pending: dict[str, Any],
+    content: str,
+    settings: Any,
+    roots: Sequence[str] | None,
+):
+    candidate_ids = [
+        str(cid)
+        for cid in (pending.get("candidate_ids") or [])
+        if isinstance(cid, str)
+    ]
+    target: Visualization | None = None
+    match = _VIZ_ID_RE.search(content or "")
+    if match is not None and match.group(0) in candidate_ids:
+        target = _lookup_project_viz(db, project.id, match.group(0))
+    if target is None:
+        stripped = (content or "").strip()
+        if stripped.isdigit():
+            index = int(stripped) - 1
+            if 0 <= index < len(candidate_ids):
+                target = _lookup_project_viz(db, project.id, candidate_ids[index])
+    if target is None:
+        delete_project_field(
+            db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+        )
+        db.commit()
+        return _SENTINEL_FALLTHROUGH
+    delete_project_field(db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY)
+    db.commit()
+    original = str(pending.get("original_content") or content)
+    return _handle_target_request(
+        db,
+        project,
+        target=target,
+        content=original,
+        settings=settings,
+        roots=roots,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Target-specific dispatch
+# ---------------------------------------------------------------------------
+
+
+def _handle_target_request(
+    db: Session,
+    project: Project,
+    *,
+    target: Visualization,
+    content: str,
+    settings: Any,
+    roots: Sequence[str] | None,
+    memory_ctx: dict[str, Any] | None = None,
+):
+    try:
+        current = versioning.get_current_version(db, target.id)
+        spec = versioning.version_spec(current)
+    except (VisualizationError, OSError) as exc:
+        return _terminal_result(
+            db,
+            project,
+            message=f"无法读取可视化 {target.id} 的当前版本：{exc}",
+            operation="UPDATE",
+            visualization=target,
+            chart_type=target.chart_type,
+        )
+    try:
+        intent = parse_visualization_intent(
+            content,
+            chart_type=target.chart_type,
+            current_spec=spec,
+            target_visualization_id=target.id,
+        )
+    except (VisualizationError, ValueError) as exc:
+        return _terminal_result(
+            db,
+            project,
+            message=(
+                f"当前图表（{_chart_label(target.chart_type)}）不支持该修改：{exc}"
+            ),
+            operation="UPDATE",
+            visualization=target,
+            version=current,
+            chart_type=target.chart_type,
+        )
+
+    if intent.operation in ANALYSIS_OPERATIONS:
+        return None
+    if intent.control is VisualizationControl.CREATE_VISUALIZATION:
+        return _handle_create(
+            db,
+            project,
+            content=content,
+            chart_type=intent.target_chart_type,
+            settings=settings,
+            roots=roots,
+        )
+    if intent.control is VisualizationControl.LIST_VERSIONS:
+        store_root, output_root = _project_paths(db, project, settings)
+        return _handle_list_versions(
+            db, project, target=target, output_root=output_root
+        )
+    if intent.control is VisualizationControl.RESTORE_VERSION:
+        return _handle_restore(
+            db,
+            project,
+            target=target,
+            intent=intent,
+            settings=settings,
+            roots=roots,
+        )
+    if intent.control is VisualizationControl.EXPORT:
+        return _handle_export(
+            db,
+            project,
+            target=target,
+            intent=intent,
+            settings=settings,
+            roots=roots,
+        )
+    if intent.operation is VisualizationOperation.CHART_TYPE_CHANGE:
+        return _terminal_result(
+            db,
+            project,
+            message=(
+                f"暂不支持原位切换图表类型（目标 {_chart_label(intent.target_chart_type)}），"
+                "未修改图表；请创建新的可视化图表。"
+            ),
+            operation="CHART_TYPE_CHANGE",
+            visualization=target,
+            version=current,
+            chart_type=target.chart_type,
+        )
+    if (
+        intent.operation in EXECUTABLE_OPERATIONS
+        and not intent.needs_clarification
+    ):
+        return _apply_executable(
+            db,
+            project,
+            target=target,
+            content=content,
+            intent=intent,
+            settings=settings,
+            roots=roots,
+        )
+    if intent.needs_clarification:
+        question = str(intent.clarification_question or "")
+        if question == _CLARIFICATION_THRESHOLD:
+            if _looks_like_analysis_request(content):
+                return None
+            pending = _pending_value(
+                kind="threshold",
+                visualization=target,
+                original_content=content,
+                question=question,
+                attempts=0,
+            )
+            return _ask_question(
+                db,
+                project,
+                question=question,
+                pending_value=pending,
+                visualization=target,
+                operation="CLARIFICATION",
+                extra_execution={"version_number": current.version_number},
+            )
+        if question == _CLARIFICATION_MIXED:
+            pending = _pending_value(
+                kind="generic",
+                visualization=target,
+                original_content=content,
+                question=question,
+                attempts=0,
+            )
+            return _ask_question(
+                db,
+                project,
+                question=question,
+                pending_value=pending,
+                visualization=target,
+                operation="CLARIFICATION",
+            )
+        if question == _CLARIFICATION_UNKNOWN:
+            return None
+        return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Public entry point
+# ---------------------------------------------------------------------------
+
+
+def try_handle_visualization_turn(
+    db: Session,
+    project: Project,
+    *,
+    content: str | None,
+    action: str,
+    attachments: dict[str, str] | None,
+    settings: Any,
+    roots: Sequence[str] | None = None,
+    memory_ctx: dict[str, Any] | None = None,
+):
+    """Handle one conversational visualization turn or return ``None``.
+
+    ``None`` means the message belongs to the existing analysis/proposal flow
+    and must be processed unchanged.
+    """
+    if action != "message":
+        return None
+    text = (content or "").strip()
+    if not text or attachments:
+        return None
+
+    # --- pending clarification from the previous visualization turn ------
+    pending = get_project_value(
+        db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+    )
+    if isinstance(pending, dict):
+        kind = pending.get("kind")
+        if kind == "threshold":
+            return _resolve_pending_threshold(
+                db,
+                project,
+                pending=pending,
+                content=text,
+                settings=settings,
+                roots=roots,
+            )
+        if kind == "target":
+            outcome = _resolve_pending_target(
+                db,
+                project,
+                pending=pending,
+                content=text,
+                settings=settings,
+                roots=roots,
+            )
+            if outcome is not _SENTINEL_FALLTHROUGH:
+                return outcome
+        else:
+            delete_project_field(
+                db, project.id, PENDING_VISUALIZATION_CLARIFICATION_KEY
+            )
+            db.commit()
+
+    # --- explicit visualization id ---------------------------------------
+    match = _VIZ_ID_RE.search(text)
+    if match is not None:
+        viz_id = match.group(0)
+        viz = _lookup_project_viz(db, project.id, viz_id)
+        if viz is None:
+            return _terminal_result(
+                db,
+                project,
+                message=f"未找到可视化 {viz_id}（或它不属于当前项目）。",
+                operation="TARGET",
+                chart_type=None,
+            )
+        hint = _detect_chart_hint(text)
+        if hint and hint != viz.chart_type:
+            return _terminal_result(
+                db,
+                project,
+                message=(
+                    f"图表类型不匹配：可视化 {viz.id} 是 {_chart_label(viz.chart_type)} 图表，"
+                    f"而不是 {_chart_label(hint)}。"
+                ),
+                operation="TARGET",
+                visualization=viz,
+                chart_type=viz.chart_type,
+            )
+        return _handle_target_request(
+            db,
+            project,
+            target=viz,
+            content=text,
+            settings=settings,
+            roots=roots,
+            memory_ctx=memory_ctx,
+        )
+
+    # --- probe the request without a target first ------------------------
+    chart_hint = _detect_chart_hint(text)
+    all_viz = versioning.list_visualizations(db, project_id=project.id)
+    probe_pool = (
+        [viz for viz in all_viz if viz.chart_type == chart_hint]
+        if chart_hint
+        else all_viz
+    )
+    probe, probe_chart = _probe_intent(
+        text,
+        [viz.chart_type for viz in probe_pool] or ([chart_hint] if chart_hint else []),
+        chart_hint,
+    )
+    if probe is not None and probe.operation in ANALYSIS_OPERATIONS:
+        return None
+    if _looks_like_analysis_request(text) and (
+        probe is None or probe.control is None
+    ):
+        return None
+    if (
+        probe is not None
+        and probe.control is VisualizationControl.CREATE_VISUALIZATION
+    ):
+        return _handle_create(
+            db,
+            project,
+            content=text,
+            chart_type=probe.target_chart_type,
+            settings=settings,
+            roots=roots,
+        )
+    if not all_viz:
+        return None
+    if probe is not None and probe.operation is VisualizationOperation.CHART_TYPE_CHANGE:
+        return _terminal_result(
+            db,
+            project,
+            message=(
+                f"暂不支持原位切换图表类型（目标 {_chart_label(probe.target_chart_type)}），"
+                "未修改图表；请创建新的可视化图表。"
+            ),
+            operation="CHART_TYPE_CHANGE",
+            chart_type=probe.target_chart_type,
+        )
+
+    pool = probe_pool if chart_hint else list(all_viz)
+    if chart_hint and not pool:
+        if _is_viz_request_intent(probe) or _looks_like_visualization_text(text):
+            available = ", ".join(
+                f"{viz.id}({viz.chart_type})" for viz in all_viz
+            )
+            return _terminal_result(
+                db,
+                project,
+                message=(
+                    f"当前项目没有 {_chart_label(chart_hint)} 类型的可视化图表"
+                    f"（现有：{available}）。"
+                ),
+                operation="TARGET",
+                chart_type=chart_hint,
+            )
+        return None
+
+    target, ambiguous = _resolve_target(db, project, pool)
+    if ambiguous:
+        if not _is_viz_request_intent(probe):
+            alt, alt_chart = _probe_intent(
+                text,
+                [viz.chart_type for viz in ambiguous],
+                None,
+            )
+            if _is_viz_request_intent(alt):
+                probe, probe_chart = alt, alt_chart
+            else:
+                return None
+        if probe is not None and probe.operation in ANALYSIS_OPERATIONS:
+            return None
+        if (
+            probe is not None
+            and probe.control is VisualizationControl.CREATE_VISUALIZATION
+        ):
+            return _handle_create(
+                db,
+                project,
+                content=text,
+                chart_type=probe.target_chart_type,
+                settings=settings,
+                roots=roots,
+            )
+        lines = [
+            "项目中有多个可视化图表，请说明要操作哪一个？",
+        ]
+        for idx, item in enumerate(ambiguous, start=1):
+            lines.append(f"{idx}. {item.id}（{item.chart_type}）")
+        lines.append("请回复可视化 id（例如 viz-...）或编号。")
+        question = "\n".join(lines)
+        pending_value = _pending_value(
+            kind="target",
+            visualization=None,
+            original_content=text,
+            question=question,
+            candidate_ids=[item.id for item in ambiguous],
+        )
+        return _ask_question(
+            db,
+            project,
+            question=question,
+            pending_value=pending_value,
+            operation="CLARIFICATION",
+            extra_execution={"candidates": [item.id for item in ambiguous]},
+        )
+    if target is None:
+        return None
+    return _handle_target_request(
+        db,
+        project,
+        target=target,
+        content=text,
+        settings=settings,
+        roots=roots,
+        memory_ctx=memory_ctx,
+    )
+
+
+def _looks_like_visualization_text(text: str) -> bool:
+    return bool(_VISUALIZATION_TEXT_RE.search(text or ""))
+
+
+def _looks_like_analysis_request(text: str) -> bool:
+    return bool(_ANALYSIS_REQUEST_RE.search(text or ""))
+
+
+def requests_visualization_control(
+    db: Session, project_id: str, content: str | None
+) -> bool:
+    """True for LIST/RESTORE/EXPORT controls when the project has WP2 charts.
+
+    Used by project_chat's terminal-image branch so phrases such as
+    "查看图表历史" reach the visualization flow when an actual visualization
+    exists, without changing behavior for legacy projects.
+    """
+    text = (content or "").strip()
+    if not text:
+        return False
+    try:
+        intent = parse_visualization_intent(text, chart_type="volcano")
+    except (VisualizationError, ValueError):
+        return False
+    if intent.control not in (
+        VisualizationControl.LIST_VERSIONS,
+        VisualizationControl.RESTORE_VERSION,
+        VisualizationControl.EXPORT,
+    ):
+        return False
+    try:
+        return bool(versioning.list_visualizations(db, project_id=project_id))
+    except Exception:
+        return False

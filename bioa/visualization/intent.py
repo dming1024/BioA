@@ -397,7 +397,9 @@ _RESTORE_VERSION_NUMBER_RE = re.compile(
     re.IGNORECASE,
 )
 _EXPORT_VERB_RE = re.compile(r"导出|(?<![a-z])export(?![a-z])", re.IGNORECASE)
-_EXPORT_CUE_RE = re.compile(r"图表|chart|plot|当前|current", re.IGNORECASE)
+_EXPORT_CUE_RE = re.compile(
+    r"图表|chart|plot|figure|当前|current|图片|图像", re.IGNORECASE
+)
 _EXPORT_FORMAT_RE = re.compile(
     r"(?<![a-z])(png|pdf|tiff|tif|svg)(?![a-z])", re.IGNORECASE
 )
@@ -530,7 +532,8 @@ def _match_chart_type_change(lowered: str) -> str | None:
 # --- threshold classification (reference lines vs filters vs recalc) -------
 
 _THRESHOLD_KEYWORD_RE = re.compile(
-    r"padj|p[_\s.-]?adj|fdr|q[\s_-]*(?:value|值)|显著性|阈值|threshold|"
+    r"padj|p[_\s.-]?adj|adjusted\s+p(?:[\s-]*values?)?|fdr|"
+    r"q[\s_-]*(?:value|值)|显著性|阈值|threshold|"
     r"cutoff|cut-off|log\s*2?\s*[-_]?\s*fc|fold\s*change|倍数|"
     r"参考线|虚线|reference\s*lines?|threshold\s*lines?",
     re.IGNORECASE,
@@ -1202,12 +1205,14 @@ _ANNOTATION_CUE_RE = re.compile(
 )
 _TOP_N_UP_RE = re.compile(
     r"top\s*(\d+)\s*(?:个\s*)?"
-    r"(?:上调|(?<![a-z])(?:upregulated|up)(?![a-z]))",
+    r"(?:上调|(?<![a-z])(?:upregulated|up)(?![a-z]))|"
+    r"上调(?:基因)?\s*(?:前|top)\s*(\d+)\s*(?:个)?",
     re.IGNORECASE,
 )
 _TOP_N_DOWN_RE = re.compile(
     r"top\s*(\d+)\s*(?:个\s*)?"
-    r"(?:下调|(?<![a-z])(?:downregulated|down)(?![a-z]))",
+    r"(?:下调|(?<![a-z])(?:downregulated|down)(?![a-z]))|"
+    r"下调(?:基因)?\s*(?:前|top)\s*(\d+)\s*(?:个)?",
     re.IGNORECASE,
 )
 _HIGHLIGHT_STOPWORDS: frozenset[str] = frozenset(
@@ -1272,6 +1277,13 @@ def _extract_highlight_genes(raw: str) -> list[str] | None:
     return tokens or None
 
 
+def _top_n_number(match: re.Match[str]) -> int:
+    for group in match.groups():
+        if group is not None:
+            return int(group)
+    raise VisualizationPatchError("top-n label phrase is missing a count")
+
+
 def _extract_annotation_patch(
     raw: str,
     lowered: str,
@@ -1285,10 +1297,10 @@ def _extract_annotation_patch(
     if _ANNOTATION_CUE_RE.search(lowered):
         up_match = _TOP_N_UP_RE.search(lowered)
         if up_match is not None:
-            patch["annotations.top_n_up"] = int(up_match.group(1))
+            patch["annotations.top_n_up"] = _top_n_number(up_match)
         down_match = _TOP_N_DOWN_RE.search(lowered)
         if down_match is not None:
-            patch["annotations.top_n_down"] = int(down_match.group(1))
+            patch["annotations.top_n_down"] = _top_n_number(down_match)
 
     genes = _extract_highlight_genes(raw)
     if genes is not None:
