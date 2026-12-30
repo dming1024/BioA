@@ -12,19 +12,24 @@ from bioa.visualization import (
     ANALYSIS_OPERATIONS,
     COMPATIBLE_CHART_CONVERSIONS,
     EXECUTABLE_OPERATIONS,
+    VISUALIZATION_INTENT_SCHEMA_VERSION,
     ReferenceLines,
     VisualizationAnnotations,
     VisualizationControl,
     VisualizationDataRef,
+    VisualizationIntent,
     VisualizationOperation,
     VisualizationPatchError,
     VisualizationSpec,
     VisualizationSpecError,
     VisualizationValidationError,
     allowed_patch_paths,
+    apply_intent,
     apply_patch,
     is_executable_operation,
+    parse_visualization_intent,
     spec_issues,
+    validate_intent,
     validate_patch,
     validate_visualization_spec,
 )
@@ -675,3 +680,863 @@ def test_apply_patch_rejects_invalid_without_changing_spec():
             ["style.theme"],  # type: ignore[arg-type]
             operation=None,
         )
+
+
+# --- Task 3: VisualizationIntent schema and deterministic parser ---
+
+
+def test_intent_schema_validates_version_exclusivity_clarification_control_args():
+    style_intent = VisualizationIntent(
+        operation="STYLE_UPDATE",
+        patch={"style.up_color": "#D62728"},
+        confidence=0.9,
+        target_visualization_id="viz-1",
+        raw_user_request="把上调基因改成红色",
+        normalized_request="把上调基因改成红色",
+    )
+    assert style_intent.schema_version == VISUALIZATION_INTENT_SCHEMA_VERSION
+    assert style_intent.operation is VisualizationOperation.STYLE_UPDATE
+    assert style_intent.control is None
+    assert style_intent.patch == {"style.up_color": "#D62728"}
+
+    analysis_intent = VisualizationIntent(operation="ANALYSIS_UPDATE")
+    assert analysis_intent.patch == {}
+    assert analysis_intent.control is None
+    assert VisualizationIntent(operation="NEW_ANALYSIS").patch == {}
+
+    list_intent = VisualizationIntent(control="LIST_VERSIONS")
+    assert list_intent.operation is None
+    assert list_intent.patch == {}
+    assert list_intent.control is VisualizationControl.LIST_VERSIONS
+
+    clarification = VisualizationIntent(
+        needs_clarification=True,
+        clarification_question="你是想调整参考线还是过滤点？",
+    )
+    assert clarification.operation is None
+    assert clarification.control is None
+    assert clarification.patch == {}
+    assert clarification.control_args == {}
+
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            operation="STYLE_UPDATE",
+            control="LIST_VERSIONS",
+            patch={"style.up_color": "#D62728"},
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent()
+    with pytest.raises(ValidationError):
+        VisualizationIntent(patch={"style.theme": "nature"})
+    with pytest.raises(ValidationError):
+        VisualizationIntent(needs_clarification=True)
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            needs_clarification=True, clarification_question="   "
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            needs_clarification=True,
+            clarification_question="?",
+            patch={"style.theme": "nature"},
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            operation="STYLE_UPDATE",
+            needs_clarification=True,
+            clarification_question="?",
+            patch={"style.theme": "nature"},
+        )
+
+    # executable operations need a non-empty patch unless clarification-only
+    with pytest.raises(ValidationError):
+        VisualizationIntent(operation="STYLE_UPDATE")
+    with pytest.raises(ValidationError):
+        VisualizationIntent(operation="DISPLAY_FILTER")
+    with pytest.raises(ValidationError):
+        VisualizationIntent(operation="ANNOTATION_UPDATE")
+    odd_clarification = VisualizationIntent(
+        operation="STYLE_UPDATE",
+        needs_clarification=True,
+        clarification_question="?",
+    )
+    assert odd_clarification.patch == {}
+
+    # analysis operations never carry a patch
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            operation="ANALYSIS_UPDATE",
+            patch={"style.theme": "nature"},
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            operation="NEW_ANALYSIS",
+            patch={"style.theme": "nature"},
+        )
+
+    # CHART_TYPE_CHANGE requires a valid target and an empty patch
+    with pytest.raises(ValidationError):
+        VisualizationIntent(operation="CHART_TYPE_CHANGE")
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            operation="CHART_TYPE_CHANGE", target_chart_type="neon"
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            operation="CHART_TYPE_CHANGE",
+            target_chart_type="pca",
+            patch={"style.theme": "nature"},
+        )
+    chart_change = VisualizationIntent(
+        operation="CHART_TYPE_CHANGE", target_chart_type="pca"
+    )
+    assert chart_change.patch == {}
+
+    # control intents
+    with pytest.raises(ValidationError):
+        VisualizationIntent(control="CREATE_VISUALIZATION")
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            control="CREATE_VISUALIZATION", target_chart_type="neon"
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            control="CREATE_VISUALIZATION",
+            target_chart_type="volcano",
+            patch={"style.theme": "nature"},
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            control="CREATE_VISUALIZATION",
+            target_chart_type="volcano",
+            control_args={"format": "svg"},
+        )
+    create_intent = VisualizationIntent(
+        control="CREATE_VISUALIZATION", target_chart_type="volcano"
+    )
+    assert create_intent.operation is None
+
+    previous = VisualizationIntent(
+        control="RESTORE_VERSION", control_args={"previous": True}
+    )
+    assert previous.control_args == {"previous": True}
+    by_number = VisualizationIntent(
+        control="RESTORE_VERSION", control_args={"version_number": 2}
+    )
+    assert by_number.control_args == {"version_number": 2}
+    by_id = VisualizationIntent(
+        control="RESTORE_VERSION", control_args={"version_id": "vviz-abc123"}
+    )
+    assert by_id.control_args == {"version_id": "vviz-abc123"}
+    for bad_args in (
+        {},
+        {"previous": False},
+        {"previous": 1},
+        {"previous": True, "version_number": 2},
+        {"version_number": 0},
+        {"version_number": -1},
+        {"version_number": True},
+        {"version_number": 1.0},
+        {"version_id": ""},
+        {"version_id": "   "},
+        {"unknown": 1},
+        {"format": "svg"},
+    ):
+        with pytest.raises(ValidationError):
+            VisualizationIntent(
+                control="RESTORE_VERSION", control_args=bad_args
+            )
+
+    # EXPORT defaults to svg and rejects bad/unknown formats
+    assert VisualizationIntent(control="EXPORT").control_args == {
+        "format": "svg"
+    }
+    assert VisualizationIntent(
+        control="EXPORT", control_args={}
+    ).control_args == {"format": "svg"}
+    for fmt in ("svg", "png", "pdf", "tiff"):
+        assert VisualizationIntent(
+            control="EXPORT", control_args={"format": fmt}
+        ).control_args == {"format": fmt}
+    for bad_args in (
+        {"format": "jpg"},
+        {"format": "SVG"},
+        {"format": "svg", "extra": 1},
+        {"foo": "svg"},
+        {},
+    ):
+        if bad_args == {}:
+            continue
+        with pytest.raises(ValidationError):
+            VisualizationIntent(control="EXPORT", control_args=bad_args)
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            control="LIST_VERSIONS", control_args={"format": "svg"}
+        )
+
+    # control_args require control; control intents reject patches
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            operation="STYLE_UPDATE",
+            patch={"style.theme": "nature"},
+            control_args={"format": "svg"},
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            control="LIST_VERSIONS", patch={"style.theme": "nature"}
+        )
+
+    # confidence range/type
+    for bad_confidence in (1.2, -0.1, True, "0.5", float("nan")):
+        with pytest.raises(ValidationError):
+            VisualizationIntent(
+                needs_clarification=True,
+                clarification_question="?",
+                confidence=bad_confidence,
+            )
+    assert (
+        VisualizationIntent(
+            needs_clarification=True,
+            clarification_question="?",
+            confidence=0.0,
+        ).confidence
+        == 0.0
+    )
+    assert (
+        VisualizationIntent(
+            needs_clarification=True,
+            clarification_question="?",
+            confidence=1.0,
+        ).confidence
+        == 1.0
+    )
+
+    # schema version, extra fields, target ids/chart types
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            needs_clarification=True,
+            clarification_question="?",
+            schema_version="bioa.visualization_intent/v2",
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            needs_clarification=True,
+            clarification_question="?",
+            surprise=1,
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            needs_clarification=True,
+            clarification_question="?",
+            target_visualization_id="   ",
+        )
+    with pytest.raises(ValidationError):
+        VisualizationIntent(
+            needs_clarification=True,
+            clarification_question="?",
+            target_chart_type="neon",
+        )
+
+
+def test_color_style_parsing_examples():
+    cases = [
+        ("把上调基因改成红色。", {"style.up_color": "#D62728"}),
+        ("把下调基因改成蓝色。", {"style.down_color": "#1F77B4"}),
+        ("其他改成灰色。", {"style.neutral_color": "#9E9E9E"}),
+        (
+            "上调红色，下调蓝色，其他灰色",
+            {
+                "style.up_color": "#D62728",
+                "style.down_color": "#1F77B4",
+                "style.neutral_color": "#9E9E9E",
+            },
+        ),
+        ("把上调基因改成 #123456", {"style.up_color": "#123456"}),
+        ("把上调基因改成 #abc", {"style.up_color": "#abc"}),
+        ("把上调基因改成绿色", {"style.up_color": "#2CA02C"}),
+        ("把下调基因改成橙色", {"style.down_color": "#FF7F0E"}),
+        ("把其他改成紫色", {"style.neutral_color": "#9467BD"}),
+        ("把上调改成黄色", {"style.up_color": "#BCBD22"}),
+        ("把下调改成黑色", {"style.down_color": "#000000"}),
+        ("把其他改成白色", {"style.neutral_color": "#FFFFFF"}),
+        ("upregulated red", {"style.up_color": "#D62728"}),
+        ("downregulated blue", {"style.down_color": "#1F77B4"}),
+        ("neutral grey", {"style.neutral_color": "#9E9E9E"}),
+        ("not significant gray", {"style.neutral_color": "#9E9E9E"}),
+    ]
+    for text, expected_patch in cases:
+        intent = parse_visualization_intent(text, chart_type="volcano")
+        assert intent.operation is VisualizationOperation.STYLE_UPDATE, text
+        assert intent.control is None, text
+        assert intent.needs_clarification is False, text
+        assert intent.patch == expected_patch, text
+        assert intent.raw_user_request == text
+
+    meta_intent = parse_visualization_intent(
+        "把上调基因改成红色。",
+        chart_type="volcano",
+        target_visualization_id="viz-abc",
+        confidence=0.75,
+    )
+    assert meta_intent.target_visualization_id == "viz-abc"
+    assert meta_intent.confidence == 0.75
+    assert meta_intent.raw_user_request == "把上调基因改成红色。"
+    assert meta_intent.normalized_request
+
+
+def test_style_theme_palette_relative_font_grid_parsing():
+    nature = parse_visualization_intent("换个 nature 风格", chart_type="volcano")
+    assert nature.operation is VisualizationOperation.STYLE_UPDATE
+    assert nature.patch == {"style.theme": "nature", "style.palette": "npg"}
+
+    lancet = parse_visualization_intent("lancet 风格", chart_type="volcano")
+    assert lancet.patch == {"style.theme": "lancet", "style.palette": "lancet"}
+
+    dark = parse_visualization_intent("换个 dark 主题", chart_type="volcano")
+    assert dark.patch["style.theme"] == "dark"
+    assert dark.patch["style.background"] == "dark"
+
+    viridis = parse_visualization_intent("配色用 viridis", chart_type="volcano")
+    assert viridis.patch == {"style.palette": "viridis"}
+
+    for theme in STYLE_THEMES:
+        intent = parse_visualization_intent(
+            f"{theme} 风格", chart_type="volcano"
+        )
+        assert intent.operation is VisualizationOperation.STYLE_UPDATE, theme
+        assert intent.patch.get("style.theme") == theme, theme
+    for palette in STYLE_PALETTES:
+        intent = parse_visualization_intent(
+            f"{palette} 配色", chart_type="volcano"
+        )
+        assert intent.operation is VisualizationOperation.STYLE_UPDATE, palette
+        assert intent.patch.get("style.palette") == palette, palette
+        assert "style.theme" not in intent.patch, palette
+
+    spec_font = _valid_spec(style={"font_size": 15})
+    bigger = parse_visualization_intent(
+        "字体大一点", chart_type="volcano", current_spec=spec_font
+    )
+    assert bigger.patch == {"style.font_size": 18}
+    smaller = parse_visualization_intent(
+        "字体小一点", chart_type="volcano", current_spec=spec_font
+    )
+    assert smaller.patch == {"style.font_size": 12}
+    high = parse_visualization_intent(
+        "字体大一点",
+        chart_type="volcano",
+        current_spec=_valid_spec(style={"font_size": 34}),
+    )
+    assert high.patch == {"style.font_size": 36}
+    low = parse_visualization_intent(
+        "字体小一点",
+        chart_type="volcano",
+        current_spec=_valid_spec(style={"font_size": 10}),
+    )
+    assert low.patch == {"style.font_size": 8}
+    default_relative = parse_visualization_intent(
+        "字体大一点", chart_type="volcano"
+    )
+    assert default_relative.patch == {"style.font_size": 18}
+    font_size_word = parse_visualization_intent(
+        "字号大一点", chart_type="volcano", current_spec=spec_font
+    )
+    assert font_size_word.patch == {"style.font_size": 18}
+    absolute_font = parse_visualization_intent(
+        "字体大小改成 20", chart_type="volcano"
+    )
+    assert absolute_font.patch == {"style.font_size": 20}
+
+    assert parse_visualization_intent(
+        "不要网格", chart_type="volcano"
+    ).patch == {"style.show_grid": False}
+    assert parse_visualization_intent(
+        "去掉网格", chart_type="volcano"
+    ).patch == {"style.show_grid": False}
+    assert parse_visualization_intent(
+        "显示网格", chart_type="volcano"
+    ).patch == {"style.show_grid": True}
+    assert parse_visualization_intent(
+        "旋转标签", chart_type="volcano"
+    ).patch == {"style.label_rotation": True}
+    assert parse_visualization_intent(
+        "不要旋转标签", chart_type="volcano"
+    ).patch == {"style.label_rotation": False}
+
+    assert parse_visualization_intent(
+        "宽度改成 8", chart_type="volcano"
+    ).patch == {"style.figure_width": 8}
+    assert parse_visualization_intent(
+        "高度设为 5.5", chart_type="volcano"
+    ).patch == {"style.figure_height": 5.5}
+    assert parse_visualization_intent(
+        "宽一点",
+        chart_type="volcano",
+        current_spec=_valid_spec(style={"figure_width": 6.0}),
+    ).patch == {"style.figure_width": 7}
+    assert parse_visualization_intent(
+        "DPI 设为 300", chart_type="volcano"
+    ).patch == {"style.dpi": 300}
+    assert parse_visualization_intent(
+        "标签大一点",
+        chart_type="volcano",
+        current_spec=_valid_spec(style={"label_size": 3.0}),
+    ).patch == {"style.label_size": 4}
+    assert parse_visualization_intent(
+        "透明背景", chart_type="volcano"
+    ).patch == {"style.background": "transparent"}
+    assert parse_visualization_intent(
+        "字体改成 serif", chart_type="volcano"
+    ).patch == {"style.font_family": "serif"}
+    assert parse_visualization_intent(
+        "标题改成差异表达分析", chart_type="volcano"
+    ).patch == {"style.title": "差异表达分析"}
+
+    unknown_theme = parse_visualization_intent(
+        "换个 neon 风格", chart_type="volcano"
+    )
+    assert unknown_theme.needs_clarification is True
+    assert unknown_theme.operation is None
+    assert unknown_theme.control is None
+    assert unknown_theme.patch == {}
+    assert unknown_theme.clarification_question
+
+
+def test_reference_line_vs_display_filter_vs_recalc():
+    ref_padj = parse_visualization_intent(
+        "把阈值线改到 0.01", chart_type="volcano"
+    )
+    assert ref_padj.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert ref_padj.patch == {
+        "annotations.reference_lines.padj_threshold": 0.01
+    }
+    assert ref_padj.needs_clarification is False
+
+    ref_logfc = parse_visualization_intent(
+        "参考线 logFC 设成 2", chart_type="volcano"
+    )
+    assert ref_logfc.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert ref_logfc.patch == {
+        "annotations.reference_lines.logfc_threshold": 2.0
+    }
+
+    for text in (
+        "只显示 padj < 0.01 的点",
+        "过滤掉 padj>0.01 的点",
+    ):
+        filtered = parse_visualization_intent(text, chart_type="volcano")
+        assert filtered.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert filtered.patch == {
+            "filters.display_only.max_padj": 0.01
+        }, text
+
+    filter_logfc = parse_visualization_intent(
+        "只显示 |logFC| > 2 的点", chart_type="volcano"
+    )
+    assert filter_logfc.operation is VisualizationOperation.DISPLAY_FILTER
+    assert filter_logfc.patch == {
+        "filters.display_only.min_abs_logfc": 2.0
+    }
+
+    for text in (
+        "用 FDR 0.01 重新计算差异分析",
+        "把显著性阈值改为0.01并重新计算",
+    ):
+        recalc = parse_visualization_intent(text, chart_type="volcano")
+        assert recalc.operation is VisualizationOperation.ANALYSIS_UPDATE, text
+        assert recalc.patch == {}, text
+        assert recalc.needs_clarification is False, text
+
+    bare = parse_visualization_intent(
+        "把显著性阈值改为 0.01", chart_type="volcano"
+    )
+    assert bare.needs_clarification is True
+    assert bare.operation is None
+    assert bare.control is None
+    assert bare.patch == {}
+    assert bare.clarification_question
+    for cue in ("参考线", "过滤", "重新计算"):
+        assert cue in bare.clarification_question
+
+    # both padj and logfc in the same operation category
+    both_ref = parse_visualization_intent(
+        "把参考线 padj 改成 0.01，logFC 阈值改成 2", chart_type="volcano"
+    )
+    assert both_ref.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert both_ref.patch == {
+        "annotations.reference_lines.padj_threshold": 0.01,
+        "annotations.reference_lines.logfc_threshold": 2.0,
+    }
+    mixed_ref = parse_visualization_intent(
+        "把阈值线改到 0.01，logFC 设成 2", chart_type="volcano"
+    )
+    assert mixed_ref.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert mixed_ref.patch == {
+        "annotations.reference_lines.padj_threshold": 0.01,
+        "annotations.reference_lines.logfc_threshold": 2.0,
+    }
+    both_filter = parse_visualization_intent(
+        "只显示 padj < 0.05 且 |logFC| > 1 的点", chart_type="volcano"
+    )
+    assert both_filter.operation is VisualizationOperation.DISPLAY_FILTER
+    assert both_filter.patch == {
+        "filters.display_only.max_padj": 0.05,
+        "filters.display_only.min_abs_logfc": 1.0,
+    }
+    reversed_both_filter = parse_visualization_intent(
+        "只显示 |logFC| > 2 且 padj < 0.01 的点", chart_type="volcano"
+    )
+    assert reversed_both_filter.operation is VisualizationOperation.DISPLAY_FILTER
+    assert reversed_both_filter.patch == {
+        "filters.display_only.max_padj": 0.01,
+        "filters.display_only.min_abs_logfc": 2.0,
+    }
+
+    # conflicting reference-line and filter cues -> clarification
+    conflict = parse_visualization_intent(
+        "把参考线改到 0.01 并且只显示 padj < 0.05 的点",
+        chart_type="volcano",
+    )
+    assert conflict.needs_clarification is True
+    assert conflict.operation is None
+    assert conflict.control is None
+    assert conflict.patch == {}
+    assert conflict.clarification_question
+    for cue in ("参考线", "过滤", "重新计算"):
+        assert cue in conflict.clarification_question
+
+    recalc_wins = parse_visualization_intent(
+        "把阈值参考线改到 0.01 并重新计算", chart_type="volcano"
+    )
+    assert recalc_wins.operation is VisualizationOperation.ANALYSIS_UPDATE
+    assert recalc_wins.patch == {}
+
+    percent = parse_visualization_intent(
+        "只看 padj < 1% 的点", chart_type="volcano"
+    )
+    assert percent.operation is VisualizationOperation.DISPLAY_FILTER
+    assert percent.patch == {"filters.display_only.max_padj": 0.01}
+
+    log2 = parse_visualization_intent(
+        "只显示 log2FC > 1.5 的点", chart_type="volcano"
+    )
+    assert log2.operation is VisualizationOperation.DISPLAY_FILTER
+    assert log2.patch == {"filters.display_only.min_abs_logfc": 1.5}
+
+    bare_padj = parse_visualization_intent("padj < 0.05", chart_type="volcano")
+    assert bare_padj.needs_clarification is True
+    assert bare_padj.operation is None
+    assert bare_padj.patch == {}
+
+
+def test_highlight_and_top_n_annotation_parsing():
+    highlight = parse_visualization_intent(
+        "只标记 TP53、EGFR 和 MYC", chart_type="volcano"
+    )
+    assert highlight.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert highlight.patch == {
+        "annotations.highlight_genes": ["TP53", "EGFR", "MYC"]
+    }
+
+    for text in ("取消标注", "清除高亮"):
+        cleared = parse_visualization_intent(text, chart_type="volcano")
+        assert cleared.operation is VisualizationOperation.ANNOTATION_UPDATE
+        assert cleared.patch == {"annotations.highlight_genes": []}
+
+    top_up = parse_visualization_intent(
+        "标注 top 10 上调基因", chart_type="volcano"
+    )
+    assert top_up.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert top_up.patch == {"annotations.top_n_up": 10}
+    top_down = parse_visualization_intent(
+        "标注 top 5 下调基因", chart_type="volcano"
+    )
+    assert top_down.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert top_down.patch == {"annotations.top_n_down": 5}
+    top_up_en = parse_visualization_intent(
+        "label top 3 up genes", chart_type="volcano"
+    )
+    assert top_up_en.patch == {"annotations.top_n_up": 3}
+
+    current = _valid_spec(annotations={"highlight_genes": ["TP53"]})
+    additive = parse_visualization_intent(
+        "同时标记 BRCA1", chart_type="volcano", current_spec=current
+    )
+    assert additive.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert additive.patch == {
+        "annotations.highlight_genes": ["TP53", "BRCA1"]
+    }
+    assert current.annotations == {"highlight_genes": ["TP53"]}
+    replace = parse_visualization_intent(
+        "只标记 EGFR", chart_type="volcano", current_spec=current
+    )
+    assert replace.patch == {"annotations.highlight_genes": ["EGFR"]}
+    additive_no_spec = parse_visualization_intent(
+        "同时标记 BRCA1", chart_type="volcano"
+    )
+    assert additive_no_spec.patch == {
+        "annotations.highlight_genes": ["BRCA1"]
+    }
+    clear_with_spec = parse_visualization_intent(
+        "清除高亮", chart_type="volcano", current_spec=current
+    )
+    assert clear_with_spec.patch == {"annotations.highlight_genes": []}
+
+    combined = parse_visualization_intent(
+        "只标记 TP53，并标注 top 5 上调基因", chart_type="volcano"
+    )
+    assert combined.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert combined.patch == {
+        "annotations.highlight_genes": ["TP53"],
+        "annotations.top_n_up": 5,
+    }
+
+    mixed = parse_visualization_intent(
+        "把上调基因改成红色并只标记 TP53", chart_type="volcano"
+    )
+    assert mixed.needs_clarification is True
+    assert mixed.operation is None
+    assert mixed.control is None
+    assert mixed.patch == {}
+    assert mixed.clarification_question
+
+
+def test_control_intents_and_analysis_boundaries():
+    history = parse_visualization_intent("查看图表历史", chart_type="volcano")
+    assert history.control is VisualizationControl.LIST_VERSIONS
+    assert history.operation is None
+    assert history.patch == {}
+    assert history.control_args == {}
+    assert (
+        parse_visualization_intent(
+            "列出历史版本", chart_type="volcano"
+        ).control
+        is VisualizationControl.LIST_VERSIONS
+    )
+
+    for text in ("恢复到上一版", "撤销上一步"):
+        restore = parse_visualization_intent(text, chart_type="volcano")
+        assert restore.control is VisualizationControl.RESTORE_VERSION, text
+        assert restore.operation is None
+        assert restore.patch == {}
+        assert restore.control_args == {"previous": True}
+
+    by_number = parse_visualization_intent(
+        "恢复到第2版", chart_type="volcano"
+    )
+    assert by_number.control is VisualizationControl.RESTORE_VERSION
+    assert by_number.control_args == {"version_number": 2}
+
+    by_id = parse_visualization_intent(
+        "恢复到 vviz-abc123", chart_type="volcano"
+    )
+    assert by_id.control is VisualizationControl.RESTORE_VERSION
+    assert by_id.control_args == {"version_id": "vviz-abc123"}
+
+    export_default = parse_visualization_intent(
+        "导出当前图表", chart_type="volcano"
+    )
+    assert export_default.control is VisualizationControl.EXPORT
+    assert export_default.operation is None
+    assert export_default.patch == {}
+    assert export_default.control_args == {"format": "svg"}
+
+    export_png = parse_visualization_intent(
+        "导出当前图表为PNG", chart_type="volcano"
+    )
+    assert export_png.control is VisualizationControl.EXPORT
+    assert export_png.control_args == {"format": "png"}
+    export_pdf_en = parse_visualization_intent(
+        "export chart as PDF", chart_type="volcano"
+    )
+    assert export_pdf_en.control is VisualizationControl.EXPORT
+    assert export_pdf_en.control_args == {"format": "pdf"}
+
+    create_volcano = parse_visualization_intent(
+        "画火山图", chart_type="volcano"
+    )
+    assert create_volcano.control is VisualizationControl.CREATE_VISUALIZATION
+    assert create_volcano.operation is None
+    assert create_volcano.target_chart_type == "volcano"
+    assert create_volcano.patch == {}
+
+    create_dotplot = parse_visualization_intent(
+        "画富集点图", chart_type="volcano"
+    )
+    assert (
+        create_dotplot.control is VisualizationControl.CREATE_VISUALIZATION
+    )
+    assert create_dotplot.target_chart_type == "enrichment_dotplot"
+    create_pca = parse_visualization_intent(
+        "画 PCA 图", chart_type="volcano"
+    )
+    assert create_pca.control is VisualizationControl.CREATE_VISUALIZATION
+    assert create_pca.target_chart_type == "pca"
+
+    for text in ("做富集分析", "运行GSEA分析"):
+        new_analysis = parse_visualization_intent(text, chart_type="volcano")
+        assert new_analysis.operation is VisualizationOperation.NEW_ANALYSIS, text
+        assert new_analysis.control is None, text
+        assert new_analysis.patch == {}, text
+        assert new_analysis.needs_clarification is False, text
+
+    for text in (
+        "换用 limma 重新分析",
+        "改用 edger 重新跑",
+        "换 contrast 重新分析",
+    ):
+        update = parse_visualization_intent(text, chart_type="volcano")
+        assert update.operation is VisualizationOperation.ANALYSIS_UPDATE, text
+        assert update.control is None, text
+        assert update.patch == {}, text
+        assert update.needs_clarification is False, text
+
+    chart_change = parse_visualization_intent(
+        "把火山图改成 PCA", chart_type="volcano"
+    )
+    assert chart_change.operation is VisualizationOperation.CHART_TYPE_CHANGE
+    assert chart_change.control is None
+    assert chart_change.target_chart_type == "pca"
+    assert chart_change.patch == {}
+    assert chart_change.needs_clarification is False
+    assert (
+        is_executable_operation(chart_change.operation, chart_type="volcano")
+        is False
+    )
+    validated = validate_intent(chart_change, chart_type="volcano")
+    assert validated.operation is VisualizationOperation.CHART_TYPE_CHANGE
+    assert validated.target_chart_type == "pca"
+    with pytest.raises(VisualizationPatchError):
+        validate_intent(chart_change, chart_type="pca")
+
+    same_target = parse_visualization_intent(
+        "把火山图改成火山图", chart_type="volcano"
+    )
+    assert same_target.needs_clarification is True
+    assert same_target.operation is None
+    assert same_target.control is None
+    assert same_target.patch == {}
+
+    empty = parse_visualization_intent("   ", chart_type="volcano")
+    assert empty.needs_clarification is True
+    assert empty.operation is None
+    assert empty.control is None
+    assert empty.patch == {}
+    assert empty.clarification_question
+
+
+def test_parse_validates_against_chart_allowlist_and_apply_intent_sequence():
+    valid = parse_visualization_intent(
+        "把阈值线改到 0.01", chart_type="volcano"
+    )
+    assert valid.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert valid.patch == {
+        "annotations.reference_lines.padj_threshold": 0.01
+    }
+    for text in (
+        "把阈值线改到 0.01",
+        "只显示 padj < 0.01 的点",
+        "只标记 TP53",
+    ):
+        with pytest.raises(VisualizationPatchError):
+            parse_visualization_intent(text, chart_type="pca")
+
+    pca_spec = _valid_spec(chart_type="pca")
+    pca_style = parse_visualization_intent(
+        "把上调基因改成红色", chart_type="pca", current_spec=pca_spec
+    )
+    pca_applied = apply_intent(pca_spec, pca_style)
+    assert pca_applied.chart_type == "pca"
+    assert pca_applied.style.up_color == "#D62728"
+    assert pca_spec.style.up_color is None
+
+    base = _valid_spec()
+    base_dump = base.model_dump(mode="json")
+    style_intent = parse_visualization_intent(
+        "把上调基因改成红色", chart_type=base.chart_type, current_spec=base
+    )
+    assert style_intent.operation is VisualizationOperation.STYLE_UPDATE
+    assert style_intent.patch == {"style.up_color": "#D62728"}
+    step1 = apply_intent(base, style_intent)
+    assert isinstance(step1, VisualizationSpec)
+    assert step1 is not base
+    assert step1.style.up_color == "#D62728"
+    assert base.model_dump(mode="json") == base_dump
+
+    step1_dump = step1.model_dump(mode="json")
+    ref_intent = parse_visualization_intent(
+        "把阈值线改到 0.01",
+        chart_type=base.chart_type,
+        current_spec=step1,
+    )
+    assert ref_intent.operation is VisualizationOperation.ANNOTATION_UPDATE
+    step2 = apply_intent(step1, ref_intent)
+    assert step2.annotations["reference_lines"]["padj_threshold"] == 0.01
+    assert step2.filters.display_only == {}
+    assert step2.style.up_color == "#D62728"
+    assert step1.model_dump(mode="json") == step1_dump
+
+    step2_dump = step2.model_dump(mode="json")
+    filter_intent = parse_visualization_intent(
+        "只显示 padj < 0.01 的点",
+        chart_type=base.chart_type,
+        current_spec=step2,
+    )
+    assert filter_intent.operation is VisualizationOperation.DISPLAY_FILTER
+    step3 = apply_intent(step2, filter_intent)
+    assert step3.filters.display_only == {"max_padj": 0.01}
+    assert step3.annotations["reference_lines"]["padj_threshold"] == 0.01
+    assert step3.style.up_color == "#D62728"
+    assert step2.model_dump(mode="json") == step2_dump
+    assert base.model_dump(mode="json") == base_dump
+
+    step3_dump = step3.model_dump(mode="json")
+    logfc_filter = parse_visualization_intent(
+        "只显示 |logFC| > 2 的点",
+        chart_type=base.chart_type,
+        current_spec=step3,
+    )
+    step4 = apply_intent(step3, logfc_filter)
+    assert step4.filters.display_only == {
+        "max_padj": 0.01,
+        "min_abs_logfc": 2.0,
+    }
+    assert step4.annotations["reference_lines"]["padj_threshold"] == 0.01
+    assert step3.model_dump(mode="json") == step3_dump
+
+    for text in (
+        "重新计算差异分析",
+        "帮我把图弄好看点",
+        "把显著性阈值改为 0.01",
+        "导出当前图表",
+        "把火山图改成 PCA",
+        "做富集分析",
+    ):
+        non_executable = parse_visualization_intent(
+            text, chart_type="volcano", current_spec=base
+        )
+        with pytest.raises(VisualizationPatchError):
+            apply_intent(base, non_executable)
+        assert base.model_dump(mode="json") == base_dump
+
+    with pytest.raises(VisualizationPatchError):
+        validate_intent(style_intent)
+    with pytest.raises(VisualizationPatchError):
+        validate_intent(valid, chart_type=None)
+
+    raw_intent = VisualizationIntent(
+        operation="ANNOTATION_UPDATE",
+        patch={
+            "annotations.highlight_genes": [" TP53 ", "EGFR", "TP53"]
+        },
+    )
+    normalized = validate_intent(raw_intent, chart_type="volcano")
+    assert normalized is not raw_intent
+    assert normalized.patch == {
+        "annotations.highlight_genes": ["TP53", "EGFR"]
+    }
+    assert raw_intent.patch["annotations.highlight_genes"] == [
+        " TP53 ",
+        "EGFR",
+        "TP53",
+    ]

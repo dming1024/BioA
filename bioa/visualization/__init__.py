@@ -35,6 +35,13 @@ from bioa.visualization.models import (
     new_version_id,
     new_visualization_id,
 )
+from bioa.visualization.intent import (
+    VISUALIZATION_INTENT_SCHEMA_VERSION,
+    VisualizationIntent,
+    apply_intent,
+    parse_visualization_intent,
+    validate_intent,
+)
 from bioa.visualization.operations import (
     ANALYSIS_OPERATIONS,
     COMPATIBLE_CHART_CONVERSIONS,
@@ -60,6 +67,7 @@ __all__ = [
     "LEGACY_VISUAL_METADATA_FORMAT",
     "LegacyVisualMetadata",
     "SUPPORTED_CHART_TYPES",
+    "VISUALIZATION_INTENT_SCHEMA_VERSION",
     "VISUALIZATION_SPEC_SCHEMA_VERSION",
     "ReferenceLines",
     "RendererConfig",
@@ -70,6 +78,7 @@ __all__ = [
     "VisualizationDataRef",
     "VisualizationError",
     "VisualizationFilters",
+    "VisualizationIntent",
     "VisualizationNotFoundError",
     "VisualizationOperation",
     "VisualizationOwnershipError",
@@ -80,6 +89,7 @@ __all__ = [
     "VisualizationValidationError",
     "VisualizationVersionConflictError",
     "allowed_patch_paths",
+    "apply_intent",
     "apply_patch",
     "ensure_valid_spec",
     "is_executable_operation",
@@ -87,7 +97,9 @@ __all__ = [
     "load_legacy_visual_metadata",
     "new_version_id",
     "new_visualization_id",
+    "parse_visualization_intent",
     "spec_issues",
+    "validate_intent",
     "validate_patch",
     "validate_visualization_spec",
 ]
