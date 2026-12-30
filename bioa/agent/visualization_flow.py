@@ -3023,6 +3023,11 @@ def requests_visualization_control(
     if not all_viz:
         return False
     chart_hint = _detect_chart_hint(text)
+    if chart_hint is None and not _VIZ_ID_RE.search(text):
+        # Plain/mixed image-view turns (e.g. "显示结果图，字体大一点") must
+        # stay on the terminal-image path unless they carry a chart hint or an
+        # explicit visualization id.
+        return False
     probe, _chart_type = _probe_intent(
         text, [viz.chart_type for viz in all_viz], chart_hint
     )

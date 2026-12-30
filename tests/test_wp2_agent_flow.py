@@ -1976,3 +1976,47 @@ def test_visualization_chart_hint_targeting_and_multi_candidate_clarification(
     assert _versions(env, enr2_id) == enr2_versions
     assert _versions(env, volcano_id) == volcano_versions
     assert calls == []
+
+
+def test_visualization_plain_or_mixed_image_view_not_hijacked_by_wp2_viz(
+    flow_env, monkeypatch
+):
+    env = flow_env
+    calls = _forbid_r_execution(monkeypatch)
+    _seed_enrichment_result(env)
+    created = send_message(
+        env.project_id, content="画富集点图", settings=env.settings
+    )
+    assert created.state == "completed", created.assistant
+    viz_id = created.execution["visualization_id"]
+    versions_before = _versions(env, viz_id)
+    image_path = env.data_root / "results_preview.png"
+    image_path.parent.mkdir(parents=True, exist_ok=True)
+    image_path.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+
+    for phrase in (
+        "显示结果图，字体大一点",
+        "查看图片，主题 dark",
+        "打开图片，高亮 TP53",
+    ):
+        turn = send_message(env.project_id, content=phrase, settings=env.settings)
+        assert turn.intent == "display_image", (phrase, turn.assistant)
+        assert turn.image is not None, phrase
+        assert Path(turn.image["path"]).resolve() == image_path.resolve(), phrase
+        assert _versions(env, viz_id) == versions_before, phrase
+
+    # Chart-hinted update still reaches the visualization flow.
+    hinted = send_message(
+        env.project_id,
+        content="把富集点图只显示前 2 个通路",
+        settings=env.settings,
+    )
+    assert hinted.intent == "visualization", hinted.assistant
+    assert hinted.state == "completed", hinted.assistant
+    assert hinted.execution["visualization_id"] == viz_id
+    assert hinted.execution["version_number"] == 2
+    assert hinted.execution["operation"] == "DISPLAY_FILTER"
+    assert _versions(env, viz_id)[-1]["spec"]["filters"]["display_only"] == {
+        "top_n": 2
+    }
+    assert calls == []

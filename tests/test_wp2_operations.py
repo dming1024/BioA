@@ -2688,3 +2688,73 @@ def test_enrichment_intent_validation_create_commands_and_no_regressions():
     )
     assert pca_title.operation is VisualizationOperation.STYLE_UPDATE
     assert pca_title.patch == {"style.title": "PCA标题"}
+
+
+def test_enrichment_intent_top_n_padj_combination_and_style_boundaries():
+    # top_n masking must not consume the display-filter cue when combined with
+    # a padj threshold (EN/ZH).
+    for text, expected in (
+        (
+            "只显示前 10 个通路 且 padj < 0.01",
+            {
+                "filters.display_only.top_n": 10,
+                "filters.display_only.max_padj": 0.01,
+            },
+        ),
+        (
+            "show top 5 pathways and padj < 0.01",
+            {
+                "filters.display_only.top_n": 5,
+                "filters.display_only.max_padj": 0.01,
+            },
+        ),
+    ):
+        intent = parse_visualization_intent(text, chart_type="enrichment_dotplot")
+        assert intent.operation is VisualizationOperation.DISPLAY_FILTER, text
+        assert intent.needs_clarification is False, text
+        assert intent.patch == expected, text
+    assert parse_visualization_intent(
+        "只显示前 3 个通路", chart_type="enrichment_dotplot"
+    ).patch == {"filters.display_only.top_n": 3}
+    assert parse_visualization_intent(
+        "show top 5 pathways", chart_type="enrichment_dotplot"
+    ).patch == {"filters.display_only.top_n": 5}
+
+    # Highlight term capture stops at style instructions; when a request mixes
+    # highlight and style it returns one clarification with no partial patch.
+    mixed = parse_visualization_intent(
+        "高亮通路 Pathway A、Pathway B，把标题改成 X",
+        chart_type="enrichment_dotplot",
+    )
+    assert mixed.needs_clarification is True
+    assert mixed.operation is None
+    assert mixed.control is None
+    assert mixed.patch == {}
+    assert mixed.clarification_question
+    assert "样式" in mixed.clarification_question
+    assert "标注" in mixed.clarification_question
+
+    reversed_mixed = parse_visualization_intent(
+        "把标题改成 富集标题，高亮通路 Pathway A",
+        chart_type="enrichment_dotplot",
+    )
+    assert reversed_mixed.needs_clarification is True
+    assert reversed_mixed.operation is None
+    assert reversed_mixed.patch == {}
+
+    # Highlight-like words inside a title value are a style update only.
+    title = parse_visualization_intent(
+        "把标题改成 高亮通路 2024", chart_type="enrichment_dotplot"
+    )
+    assert title.operation is VisualizationOperation.STYLE_UPDATE
+    assert title.needs_clarification is False
+    assert title.patch == {"style.title": "高亮通路 2024"}
+
+    # Plain enrichment highlight still works without trailing style text.
+    plain = parse_visualization_intent(
+        "高亮通路 Pathway A、Pathway B", chart_type="enrichment_dotplot"
+    )
+    assert plain.operation is VisualizationOperation.ANNOTATION_UPDATE
+    assert plain.patch == {
+        "annotations.highlight_terms": ["Pathway A", "Pathway B"]
+    }

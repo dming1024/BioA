@@ -741,7 +741,10 @@ def _extract_threshold_values(lowered: str) -> dict[str, float]:
 
 
 def _parse_threshold_intent(
-    lowered: str, meta: dict[str, Any]
+    lowered: str,
+    meta: dict[str, Any],
+    *,
+    display_filter_hint: bool = False,
 ) -> VisualizationIntent | None:
     if not _THRESHOLD_KEYWORD_RE.search(lowered):
         return None
@@ -754,7 +757,9 @@ def _parse_threshold_intent(
             patch={},
         )
     reference = bool(_REFERENCE_LINE_CUE_RE.search(lowered))
-    display_filter = bool(_DISPLAY_FILTER_CUE_RE.search(lowered))
+    display_filter = (
+        bool(_DISPLAY_FILTER_CUE_RE.search(lowered)) or display_filter_hint
+    )
     if reference and display_filter:
         return _intent_with_meta(
             meta,
@@ -1507,13 +1512,10 @@ def _parse_pca_intent(
 
 _ENRICHMENT_TOP_N_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
-        r"(?:只?显示|仅显示|展示|保留|查看|"
-        r"(?<![a-z])show(?![a-z])|(?<![a-z])display(?![a-z]))?"
-        r"\s*前\s*(\d+)\s*个?\s*(?:通路|pathways?|terms?)",
+        r"前\s*(\d+)\s*个?\s*(?:通路|pathways?|terms?)",
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?:(?<![a-z])show(?![a-z])\s+|(?<![a-z])display(?![a-z])\s+)?"
         r"(?<![a-z])top\s*(\d+)\s*(?:个\s*)?(?:通路|pathways?|terms?)",
         re.IGNORECASE,
     ),
@@ -1572,6 +1574,21 @@ _ENRICHMENT_HIGHLIGHT_PATTERNS: tuple[re.Pattern[str], ...] = (
 _ENRICHMENT_TERM_SPLIT_RE = re.compile(
     r"\s*(?:[,，、;；]|和|与|及|\band\b)\s*", re.IGNORECASE
 )
+_ENRICHMENT_TERM_STOP_RE = re.compile(
+    r"(?:[，,;；。！？!?\n]\s*)?(?:把|将|标题|"
+    r"(?<![a-z])title(?![a-z])|改成|改为|换成|换为|换(?:个|成|为)?|"
+    r"设为|设置|颜色|配色|样式|主题|字体|字号|网格|旋转|标签|"
+    r"显示前|只显示|仅显示|padj|至少|"
+    r"(?<![a-z])(?:style|theme|palette)(?![a-z])|"
+    r"(?<![a-z])at\s+least(?![a-z])|(?<![a-z])min\s+gene(?![a-z])|"
+    r"(?<![a-z])show\s+top(?![a-z])|(?<![a-z])top\s*\d+)",
+    re.IGNORECASE,
+)
+_ENRICHMENT_STYLE_VALUE_PREFIX_RE = re.compile(
+    r"(?:标题|(?<![a-z])title(?![a-z])|改成|改为|换成|换为|设为|设置|"
+    r"颜色|配色|样式|主题|字体|字号)\s*(?:[:：=为]|to\s+)?\s*$",
+    re.IGNORECASE,
+)
 
 
 def _extract_enrichment_display_patch(
@@ -1599,6 +1616,27 @@ def _extract_enrichment_display_patch(
     return patch, "".join(masked)
 
 
+def _mask_enrichment_title_spans(raw: str) -> str:
+    masked = list(raw)
+    for match in _TITLE_RE.finditer(raw):
+        for index in range(match.start(), match.end()):
+            masked[index] = " "
+    return "".join(masked)
+
+
+def _trim_enrichment_terms_chunk(raw_chunk: str) -> str:
+    stop = _ENRICHMENT_TERM_STOP_RE.search(raw_chunk)
+    if stop is not None:
+        return raw_chunk[: stop.start()]
+    return raw_chunk
+
+
+def _enrichment_match_is_style_value(raw: str, match_start: int) -> bool:
+    prefix = raw[:match_start]
+    clause = re.split(r"[，,。；;\n]", prefix)[-1]
+    return bool(_ENRICHMENT_STYLE_VALUE_PREFIX_RE.search(clause))
+
+
 def _normalize_enrichment_terms(raw_chunk: str) -> list[str]:
     terms: list[str] = []
     for token in _ENRICHMENT_TERM_SPLIT_RE.split(raw_chunk):
@@ -1610,15 +1648,17 @@ def _normalize_enrichment_terms(raw_chunk: str) -> list[str]:
 
 
 def _extract_enrichment_annotation_patch(raw: str) -> dict[str, Any]:
-    if _ENRICHMENT_CLEAR_HIGHLIGHT_RE.search(raw):
+    masked_raw = _mask_enrichment_title_spans(raw)
+    if _ENRICHMENT_CLEAR_HIGHLIGHT_RE.search(masked_raw):
         return {"annotations.highlight_terms": []}
     for pattern in _ENRICHMENT_HIGHLIGHT_PATTERNS:
-        match = pattern.search(raw)
-        if match is None:
-            continue
-        terms = _normalize_enrichment_terms(match.group(1))
-        if terms:
-            return {"annotations.highlight_terms": terms}
+        for match in pattern.finditer(masked_raw):
+            if _enrichment_match_is_style_value(raw, match.start()):
+                continue
+            chunk = _trim_enrichment_terms_chunk(match.group(1))
+            terms = _normalize_enrichment_terms(chunk)
+            if terms:
+                return {"annotations.highlight_terms": terms}
     return {}
 
 
@@ -1628,13 +1668,15 @@ def _finish_enrichment_intent(
     *,
     threshold_intent: VisualizationIntent | None,
     display_patch: dict[str, Any],
+    style_patch: dict[str, Any],
 ) -> VisualizationIntent | None:
     annotation_patch = _extract_enrichment_annotation_patch(raw)
+    style_present = bool(style_patch)
     if threshold_intent is not None:
         if threshold_intent.needs_clarification:
             return threshold_intent
         if threshold_intent.operation is VisualizationOperation.DISPLAY_FILTER:
-            if annotation_patch:
+            if annotation_patch or style_present:
                 return _intent_with_meta(
                     meta,
                     needs_clarification=True,
@@ -1650,14 +1692,15 @@ def _finish_enrichment_intent(
                 patch=patch,
             )
         if threshold_intent.operation is VisualizationOperation.ANNOTATION_UPDATE:
-            if display_patch or annotation_patch:
+            if display_patch or annotation_patch or style_present:
                 return _intent_with_meta(
                     meta,
                     needs_clarification=True,
                     clarification_question=_CLARIFICATION_MIXED,
                 )
         return threshold_intent
-    if display_patch and annotation_patch:
+    active = [bool(display_patch), bool(annotation_patch), style_present]
+    if sum(active) > 1:
         return _intent_with_meta(
             meta,
             needs_clarification=True,
@@ -1745,13 +1788,18 @@ def parse_visualization_intent(
         enrichment_display, threshold_lowered = _extract_enrichment_display_patch(
             lowered
         )
-    threshold_intent = _parse_threshold_intent(threshold_lowered, meta)
+    threshold_intent = _parse_threshold_intent(
+        threshold_lowered,
+        meta,
+        display_filter_hint=bool(enrichment_display),
+    )
     if chart_type == "enrichment_dotplot":
         enrichment_intent = _finish_enrichment_intent(
             raw,
             meta,
             threshold_intent=threshold_intent,
             display_patch=enrichment_display,
+            style_patch=_extract_style_patch(raw, lowered, current_spec),
         )
         if enrichment_intent is not None:
             return validate_intent(enrichment_intent, chart_type=chart_type)
