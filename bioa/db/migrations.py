@@ -2,8 +2,10 @@
 
 The schema version is stored in SQLite's ``PRAGMA user_version``.  Version 1
 is the frozen baseline schema (17 tables) recorded explicitly below in
-``BASELINE_SCHEMA`` / ``BASELINE_DDL`` so that later ORM models or columns
-never make existing v1 databases fail validation before migrations run.
+``BASELINE_SCHEMA`` / ``BASELINE_DDL``.  Every schema version has its own
+explicit frozen snapshot in ``SCHEMA_SNAPSHOTS``; validation never consults
+the latest ORM metadata, so later ORM models or columns cannot make existing
+databases fail validation before migrations run.
 
 Rules:
 
@@ -11,14 +13,13 @@ Rules:
   version 1, and then apply every registered migration in order (updating
   ``user_version`` after each successful migration).
 * Existing legacy databases (``user_version = 0`` with tables) are validated
-  against the frozen v1 baseline before being marked version 1.
-* Databases at version >= 1 are validated against the expected schema for
+  against the frozen v1 snapshot before being marked version 1.
+* Databases at version >= 1 are validated against the frozen snapshot for
   their actual version before pending migrations run; after migration the
-  resulting schema is validated again.  Future versions compare against the
-  current ORM metadata (which represents the latest schema).
-* Missing baseline tables/columns fail loudly with
-  :class:`SchemaMigrationError`; ``create_all`` is never run over an existing
-  schema to mask missing tables/columns.
+  resulting schema is validated again against the target snapshot.
+* Missing snapshots, missing migrations or missing tables/columns fail loudly
+  with :class:`SchemaMigrationError`; ``create_all`` is never run over an
+  existing schema to mask missing tables/columns.
 * Future migrations live in ``MIGRATIONS`` with explicit increasing versions
   and run inside transactions, updating ``user_version`` in the same
   transaction.  They are additive only, ordered and idempotent (the runner
@@ -34,7 +35,7 @@ from sqlalchemy import inspect
 from sqlalchemy.engine import Connection, Engine
 
 BASELINE_SCHEMA_VERSION = 1
-CURRENT_SCHEMA_VERSION = 1
+CURRENT_SCHEMA_VERSION = 2
 
 BASELINE_TABLES: tuple[str, ...] = (
     "projects",
@@ -263,6 +264,40 @@ BASELINE_SCHEMA: dict[str, tuple[str, ...]] = {
         'payload_json',
         'created_at',
     ),
+}
+
+# Explicit frozen v2 schema description: v1 baseline plus visualization
+# persistence tables.  Each version owns an independent copy; older snapshots
+# are never rewritten.
+V2_SCHEMA: dict[str, tuple[str, ...]] = {
+    **BASELINE_SCHEMA,
+    'visualizations': (
+        'id',
+        'project_id',
+        'analysis_result_id',
+        'chart_type',
+        'current_version_id',
+        'current_version_number',
+        'created_at',
+        'updated_at',
+    ),
+    'visualization_versions': (
+        'id',
+        'visualization_id',
+        'version_number',
+        'parent_version_id',
+        'operation',
+        'user_request',
+        'spec_json',
+        'renderer_metadata_json',
+        'output_artifact_refs_json',
+        'created_at',
+    ),
+}
+
+SCHEMA_SNAPSHOTS: dict[int, dict[str, tuple[str, ...]]] = {
+    1: BASELINE_SCHEMA,
+    2: V2_SCHEMA,
 }
 
 # Explicit frozen v1 baseline DDL used to create fresh databases without
@@ -577,33 +612,82 @@ class Migration:
     upgrade: Callable[[Connection], None]
 
 
-# Additive migrations beyond the version-1 baseline.  Example:
-# Migration(version=2, name="create visualizations", upgrade=_add_viz_tables)
-MIGRATIONS: tuple[Migration, ...] = ()
+_V2_VISUALIZATION_DDL: tuple[str, ...] = (
+    """
+CREATE TABLE IF NOT EXISTS visualizations (
+	id VARCHAR NOT NULL,
+	project_id VARCHAR NOT NULL,
+	analysis_result_id VARCHAR NOT NULL,
+	chart_type VARCHAR NOT NULL,
+	current_version_id VARCHAR,
+	current_version_number INTEGER,
+	created_at DATETIME NOT NULL,
+	updated_at DATETIME NOT NULL,
+	PRIMARY KEY (id),
+	FOREIGN KEY(project_id) REFERENCES projects (id)
+)
+""",
+    """
+CREATE TABLE IF NOT EXISTS visualization_versions (
+	id VARCHAR NOT NULL,
+	visualization_id VARCHAR NOT NULL,
+	version_number INTEGER NOT NULL,
+	parent_version_id VARCHAR,
+	operation VARCHAR NOT NULL,
+	user_request TEXT,
+	spec_json JSON NOT NULL,
+	renderer_metadata_json JSON,
+	output_artifact_refs_json JSON,
+	created_at DATETIME NOT NULL,
+	PRIMARY KEY (id),
+	CONSTRAINT uq_viz_version_number UNIQUE (visualization_id, version_number),
+	FOREIGN KEY(visualization_id) REFERENCES visualizations (id)
+)
+""",
+)
 
 
-def _latest_orm_schema() -> dict[str, set[str]]:
-    # Importing models registers all tables on Base.metadata.
-    import bioa.db.models  # noqa: F401
-    from bioa.db.base import Base
+def _add_visualization_tables(conn: Connection) -> None:
+    for statement in _V2_VISUALIZATION_DDL:
+        conn.exec_driver_sql(statement)
 
-    expected = {
-        table.name: {column.name for column in table.columns}
-        for table in Base.metadata.tables.values()
-    }
-    missing = [name for name in BASELINE_TABLES if name not in expected]
-    if missing:
-        raise SchemaMigrationError(
-            f"ORM metadata is missing baseline table definitions: {missing}"
-        )
-    return expected
+
+# Additive migrations beyond the version-1 baseline.
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(version=2, name="create visualization tables", upgrade=_add_visualization_tables),
+)
 
 
 def expected_schema_for_version(version: int) -> dict[str, set[str]]:
-    """Return the expected table/column schema for a schema ``version``."""
-    if version <= BASELINE_SCHEMA_VERSION:
-        return {table: set(columns) for table, columns in BASELINE_SCHEMA.items()}
-    return _latest_orm_schema()
+    """Return the frozen snapshot table/column schema for a schema ``version``."""
+    snapshot = SCHEMA_SNAPSHOTS.get(version)
+    if snapshot is None:
+        raise SchemaMigrationError(
+            f"no frozen schema snapshot for schema version {version}"
+        )
+    return {table: set(columns) for table, columns in snapshot.items()}
+
+
+def _validate_snapshot_coverage() -> None:
+    missing_snapshots = [
+        version
+        for version in range(1, CURRENT_SCHEMA_VERSION + 1)
+        if version not in SCHEMA_SNAPSHOTS
+    ]
+    if missing_snapshots:
+        raise SchemaMigrationError(
+            f"no frozen schema snapshot for schema version(s) {missing_snapshots}"
+        )
+    migration_versions = [migration.version for migration in MIGRATIONS]
+    problems: list[str] = []
+    for target in range(2, CURRENT_SCHEMA_VERSION + 1):
+        count = migration_versions.count(target)
+        if count == 0:
+            problems.append(f"no migration registered for schema version {target}")
+        elif count > 1:
+            problems.append(f"duplicate migrations registered for schema version {target}")
+    if problems:
+        raise SchemaMigrationError("; ".join(problems))
 
 
 def _user_tables(engine: Engine) -> set[str]:
@@ -652,7 +736,7 @@ def validate_schema(engine: Engine, *, version: int | None = None) -> None:
             problems.append(f"table {table_name!r} missing columns: {missing_columns}")
     if problems:
         raise SchemaMigrationError(
-            f"existing database schema does not match the BioA baseline schema "
+            f"existing database schema does not match the frozen schema snapshot "
             f"(version {version}): {'; '.join(problems)}. No changes were made. "
             "Back up the database (including -wal/-shm files) and repair or "
             "upgrade it explicitly; refusing to mask a partial legacy schema "
@@ -694,6 +778,7 @@ def migrate_database(engine: Engine) -> int:
 
     Returns the resulting schema version.
     """
+    _validate_snapshot_coverage()
     version = get_schema_version(engine)
     if version > CURRENT_SCHEMA_VERSION:
         raise SchemaMigrationError(

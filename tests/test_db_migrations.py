@@ -5,7 +5,8 @@ from __future__ import annotations
 import shutil
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 import bioa.db.models  # noqa: F401
@@ -19,8 +20,9 @@ from bioa.db.migrations import (
     get_schema_version,
     migrate_database,
 )
-from bioa.db.models import Artifact, Project, ProjectMessage, ProvenanceRecord, Task
 from bioa.services import init_runtime
+
+V2_TABLES = {"visualizations", "visualization_versions"}
 
 
 def _engine(path):
@@ -28,45 +30,56 @@ def _engine(path):
 
 
 def _build_legacy_database(path, *, rows: bool = True):
-    """Create a copy of the legacy (user_version=0) 17-table schema with rows."""
+    """Create a copy of the legacy (user_version=0) 17-table v1 baseline schema with rows."""
     engine = _engine(path)
-    Base.metadata.create_all(engine)
-    if rows:
-        Session = sessionmaker(bind=engine, expire_on_commit=False)
-        with Session() as db:
-            db.add(Project(id="legacy-proj", name="Legacy", description="kept"))
-            db.add(Task(id="legacy-task", project_id="legacy-proj", title="Legacy task", state="completed"))
-            db.add(
-                Artifact(
-                    id="legacy-art",
-                    task_id="legacy-task",
-                    kind="table",
-                    path="/tmp/legacy.csv",
-                    sha256="abc123",
-                    size_bytes=10,
-                )
-            )
-            db.add(
-                ProvenanceRecord(
-                    id="legacy-prov",
-                    task_id="legacy-task",
-                    record_type="skill_run",
-                    payload_json={"run_id": "old-run", "result_id": "res-old"},
-                )
-            )
-            db.add(
-                ProjectMessage(
-                    id="legacy-msg",
-                    project_id="legacy-proj",
-                    task_id="legacy-task",
-                    role="user",
-                    content="旧消息",
-                )
-            )
-            db.commit()
     with engine.begin() as conn:
+        for statement in migrations_mod.BASELINE_DDL:
+            conn.exec_driver_sql(statement)
+        if rows:
+            conn.exec_driver_sql(
+                "INSERT INTO projects (id, name, description, created_at, updated_at) "
+                "VALUES ('legacy-proj', 'Legacy', 'kept', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO tasks (id, project_id, title, analysis_type, state, created_at, updated_at) "
+                "VALUES ('legacy-task', 'legacy-proj', 'Legacy task', NULL, 'completed', "
+                "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO artifacts (id, task_id, execution_id, kind, path, sha256, size_bytes, "
+                "inference_type, meta_json, created_at) "
+                "VALUES ('legacy-art', 'legacy-task', NULL, 'table', '/tmp/legacy.csv', 'abc123', "
+                "10, NULL, NULL, CURRENT_TIMESTAMP)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO provenance_records (id, task_id, execution_id, record_type, "
+                "payload_json, created_at) "
+                "VALUES ('legacy-prov', 'legacy-task', NULL, 'skill_run', "
+                "'{\"run_id\": \"old-run\", \"result_id\": \"res-old\"}', CURRENT_TIMESTAMP)"
+            )
+            conn.exec_driver_sql(
+                "INSERT INTO project_messages (id, project_id, task_id, role, message_type, "
+                "content, payload_json, created_at) "
+                "VALUES ('legacy-msg', 'legacy-proj', 'legacy-task', 'user', 'text', '旧消息', "
+                "NULL, CURRENT_TIMESTAMP)"
+            )
         conn.exec_driver_sql("PRAGMA user_version = 0")
     engine.dispose()
+
+
+def _build_v1_database(path, *, insert_project: bool = False):
+    """Create an explicit v1 database from frozen BASELINE_DDL (no ORM create_all)."""
+    engine = _engine(path)
+    with engine.begin() as conn:
+        for statement in migrations_mod.BASELINE_DDL:
+            conn.exec_driver_sql(statement)
+        if insert_project:
+            conn.exec_driver_sql(
+                "INSERT INTO projects (id, name, description, created_at, updated_at) "
+                "VALUES ('v1-proj', 'V1 Project', 'kept', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            )
+        conn.exec_driver_sql(f"PRAGMA user_version = {migrations_mod.BASELINE_SCHEMA_VERSION}")
+    return engine
 
 
 def _row_counts(engine) -> dict[str, int]:
@@ -97,7 +110,7 @@ def test_migration_from_copy_of_legacy_schema_preserves_rows(tmp_path):
 
         assert migrate_database(engine) == CURRENT_SCHEMA_VERSION
         assert get_schema_version(engine) == CURRENT_SCHEMA_VERSION
-        assert set(inspect(engine).get_table_names()) == before_tables
+        assert set(inspect(engine).get_table_names()) == before_tables | V2_TABLES
         assert _row_counts(engine) == before_counts
 
         with engine.connect() as conn:
@@ -122,8 +135,7 @@ def test_fresh_database_initialization(tmp_path):
         assert migrate_database(engine) == CURRENT_SCHEMA_VERSION
         assert get_schema_version(engine) == CURRENT_SCHEMA_VERSION
         tables = set(inspect(engine).get_table_names())
-        assert set(BASELINE_TABLES) <= tables
-        assert set(inspect(engine).get_table_names()) == set(BASELINE_TABLES)
+        assert tables == set(BASELINE_TABLES) | V2_TABLES
         assert all(v == 0 for v in _row_counts(engine).values())
         # Idempotent repeated call.
         assert migrate_database(engine) == CURRENT_SCHEMA_VERSION
@@ -144,7 +156,7 @@ def test_init_runtime_uses_migrations_for_fresh_database(tmp_path):
     engine = _engine(tmp_path / "runtime.db")
     try:
         assert get_schema_version(engine) == CURRENT_SCHEMA_VERSION
-        assert set(inspect(engine).get_table_names()) == set(BASELINE_TABLES)
+        assert set(inspect(engine).get_table_names()) == set(BASELINE_TABLES) | V2_TABLES
     finally:
         engine.dispose()
 
@@ -219,12 +231,19 @@ def test_ordered_future_migration_runner_applies_in_transaction(tmp_path, monkey
             "MIGRATIONS",
             (migrations_mod.Migration(version=2, name="probe", upgrade=_add_probe),),
         )
+        monkeypatch.setattr(
+            migrations_mod,
+            "SCHEMA_SNAPSHOTS",
+            {
+                1: migrations_mod.BASELINE_SCHEMA,
+                2: {**migrations_mod.BASELINE_SCHEMA, "migration_probe": ("id",)},
+            },
+        )
         # Legacy DB first gets baseline version 1 then migration 2.
         assert migrate_database(engine) == 2
         assert get_schema_version(engine) == 2
         tables = set(inspect(engine).get_table_names())
-        assert "migration_probe" in tables
-        assert set(BASELINE_TABLES) <= tables
+        assert tables == set(BASELINE_TABLES) | {"migration_probe"}
         # Repeated run does not re-apply the migration.
         assert migrate_database(engine) == 2
     finally:
@@ -237,10 +256,8 @@ def test_baseline_schema_is_explicit_and_matches_fresh_v1_database(tmp_path):
     schema = getattr(migrations_mod, "BASELINE_SCHEMA", None)
     assert isinstance(schema, dict) and schema, "BASELINE_SCHEMA must be explicitly defined"
     assert set(schema) == set(BASELINE_TABLES)
-    path = tmp_path / "baseline_check.db"
-    engine = _engine(path)
+    engine = _build_v1_database(tmp_path / "baseline_check.db")
     try:
-        assert migrate_database(engine) == 1
         inspector = inspect(engine)
         assert set(inspector.get_table_names()) == set(BASELINE_TABLES)
         for table, columns in schema.items():
@@ -248,60 +265,162 @@ def test_baseline_schema_is_explicit_and_matches_fresh_v1_database(tmp_path):
             assert actual == set(columns), f"column drift for {table}"
         # validate_schema accepts an explicit target version.
         migrations_mod.validate_schema(engine, version=1)
+        assert get_schema_version(engine) == 1
     finally:
         engine.dispose()
 
 
-def test_v1_database_with_future_orm_table_migrates_to_v2(tmp_path, monkeypatch):
+def test_schema_snapshots_exist_for_supported_versions():
+    assert set(migrations_mod.SCHEMA_SNAPSHOTS) >= {1, 2}
+    assert migrations_mod.SCHEMA_SNAPSHOTS[1] == migrations_mod.BASELINE_SCHEMA
+    assert {"visualizations", "visualization_versions"} <= set(migrations_mod.SCHEMA_SNAPSHOTS[2])
+
+
+def test_expected_schema_for_missing_version_raises():
+    with pytest.raises(SchemaMigrationError, match="snapshot"):
+        migrations_mod.expected_schema_for_version(999)
+
+
+def test_future_orm_table_does_not_affect_v1_or_v2_validation(tmp_path):
     from sqlalchemy import Column, String, Table
 
-    path = tmp_path / "forward_v1.db"
+    path = tmp_path / "future_orm.db"
     engine = _engine(path)
-    future = Table("simulated_visualizations", Base.metadata, Column("id", String, primary_key=True))
+    future = Table("simulated_future_table", Base.metadata, Column("id", String, primary_key=True))
     try:
-        assert migrate_database(engine) == 1
-        with engine.begin() as conn:
-            conn.exec_driver_sql(
-                "INSERT INTO projects (id, name, created_at, updated_at) "
-                "VALUES ('proj-keep', 'Keep me', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
-            )
-        # Future ORM model appears in Base.metadata before the migration runs.
-        calls: list[int] = []
-
-        def _add_future(conn):
-            calls.append(2)
-            conn.exec_driver_sql(
-                "CREATE TABLE simulated_visualizations (id VARCHAR NOT NULL PRIMARY KEY)"
-            )
-
-        monkeypatch.setattr(migrations_mod, "CURRENT_SCHEMA_VERSION", 2)
-        monkeypatch.setattr(
-            migrations_mod,
-            "MIGRATIONS",
-            (migrations_mod.Migration(version=2, name="add simulated visualizations", upgrade=_add_future),),
-        )
-        # v1 validation must succeed against the frozen v1 baseline despite
-        # the future ORM table being present in Base.metadata.
-        migrations_mod.validate_schema(engine, version=1)
         assert migrate_database(engine) == 2
         assert get_schema_version(engine) == 2
-        assert calls == [2]
         tables = set(inspect(engine).get_table_names())
-        assert set(BASELINE_TABLES) <= tables
-        assert "simulated_visualizations" in tables
-        with engine.connect() as conn:
-            assert conn.exec_driver_sql(
-                "SELECT name FROM projects WHERE id='proj-keep'"
-            ).scalar() == "Keep me"
-        # Idempotent: a second call does not re-run migration 2.
-        assert migrate_database(engine) == 2
-        assert calls == [2]
+        assert tables == set(BASELINE_TABLES) | V2_TABLES
+        assert "simulated_future_table" not in tables
+        migrations_mod.validate_schema(engine, version=1)
+        migrations_mod.validate_schema(engine, version=2)
     finally:
         Base.metadata.remove(future)
         engine.dispose()
 
 
-def test_legacy_v0_database_with_future_orm_table_validates_baseline_then_migrates(tmp_path, monkeypatch):
+def test_fresh_v2_database_has_visualization_tables_and_rows(tmp_path):
+    from bioa.db.models import Project, Visualization, VisualizationVersion
+
+    path = tmp_path / "fresh_v2.db"
+    engine = _engine(path)
+    try:
+        assert migrate_database(engine) == 2
+        assert get_schema_version(engine) == 2
+        inspector = inspect(engine)
+        snapshot = migrations_mod.SCHEMA_SNAPSHOTS[2]
+        for table in ("visualizations", "visualization_versions"):
+            actual = {c["name"] for c in inspector.get_columns(table)}
+            assert actual == set(snapshot[table]), f"column drift for {table}"
+            orm_columns = {c.name for c in Base.metadata.tables[table].columns}
+            assert orm_columns == set(snapshot[table])
+
+        Session = sessionmaker(bind=engine, expire_on_commit=False)
+        with Session() as db:
+            db.add(Project(id="proj-viz", name="Viz Project"))
+            db.flush()
+            viz = Visualization(
+                project_id="proj-viz",
+                analysis_result_id="res-1",
+                chart_type="volcano",
+            )
+            db.add(viz)
+            db.flush()
+            version = VisualizationVersion(
+                visualization_id=viz.id,
+                version_number=1,
+                operation="CREATE",
+                spec_json={"schema_version": "bioa.visualization_spec/v1"},
+            )
+            db.add(version)
+            db.commit()
+            viz_id = viz.id
+            version_id = version.id
+            assert viz_id.startswith("viz-") and len(viz_id) == len("viz-") + 12
+            assert version_id.startswith("vviz-") and len(version_id) == len("vviz-") + 12
+
+            db.add(
+                VisualizationVersion(
+                    visualization_id=viz_id,
+                    version_number=1,
+                    operation="UPDATE",
+                    spec_json={},
+                )
+            )
+            with pytest.raises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+            stored = db.query(Visualization).one()
+            assert stored.id == viz_id
+            assert stored.chart_type == "volcano"
+            assert stored.current_version_id is None
+            assert stored.current_version_number is None
+            assert db.query(VisualizationVersion).count() == 1
+    finally:
+        engine.dispose()
+
+
+def test_v1_database_upgrades_to_v2_with_rows_preserved(tmp_path):
+    engine = _build_v1_database(tmp_path / "v1_upgrade.db", insert_project=True)
+    try:
+        assert get_schema_version(engine) == 1
+        assert set(inspect(engine).get_table_names()) == set(BASELINE_TABLES)
+        assert migrate_database(engine) == 2
+        assert get_schema_version(engine) == 2
+        tables = set(inspect(engine).get_table_names())
+        assert tables == set(BASELINE_TABLES) | V2_TABLES
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql(
+                "SELECT name FROM projects WHERE id='v1-proj'"
+            ).scalar() == "V1 Project"
+            assert conn.exec_driver_sql("SELECT COUNT(*) FROM visualizations").scalar() == 0
+    finally:
+        engine.dispose()
+
+
+def test_missing_snapshot_for_current_version_raises(tmp_path, monkeypatch):
+    engine = _engine(tmp_path / "missing_snapshot.db")
+    try:
+        monkeypatch.setattr(
+            migrations_mod,
+            "SCHEMA_SNAPSHOTS",
+            {1: migrations_mod.BASELINE_SCHEMA},
+        )
+        with pytest.raises(SchemaMigrationError, match="snapshot"):
+            migrate_database(engine)
+        assert get_schema_version(engine) == 0
+    finally:
+        engine.dispose()
+
+
+def test_v1_database_with_future_orm_table_migrates_to_v2(tmp_path):
+    from sqlalchemy import Column, String, Table
+
+    engine = _build_v1_database(tmp_path / "forward_v1.db", insert_project=True)
+    future = Table("simulated_visualizations", Base.metadata, Column("id", String, primary_key=True))
+    try:
+        # v1 validation must succeed against the frozen v1 snapshot despite
+        # the future ORM table being present in Base.metadata.
+        migrations_mod.validate_schema(engine, version=1)
+        assert migrate_database(engine) == 2
+        assert get_schema_version(engine) == 2
+        tables = set(inspect(engine).get_table_names())
+        assert tables == set(BASELINE_TABLES) | V2_TABLES
+        assert "simulated_visualizations" not in tables
+        with engine.connect() as conn:
+            assert conn.exec_driver_sql(
+                "SELECT name FROM projects WHERE id='v1-proj'"
+            ).scalar() == "V1 Project"
+        # Idempotent: a second call does not re-run migration 2.
+        assert migrate_database(engine) == 2
+    finally:
+        Base.metadata.remove(future)
+        engine.dispose()
+
+
+def test_legacy_v0_database_with_future_orm_table_validates_baseline_then_migrates(tmp_path):
     from sqlalchemy import Column, String, Table
 
     path = tmp_path / "forward_legacy.db"
@@ -309,24 +428,11 @@ def test_legacy_v0_database_with_future_orm_table_validates_baseline_then_migrat
     engine = _engine(path)
     future = Table("simulated_visualizations", Base.metadata, Column("id", String, primary_key=True))
     try:
-        calls: list[int] = []
-
-        def _add_future(conn):
-            calls.append(2)
-            conn.exec_driver_sql(
-                "CREATE TABLE simulated_visualizations (id VARCHAR NOT NULL PRIMARY KEY)"
-            )
-
-        monkeypatch.setattr(migrations_mod, "CURRENT_SCHEMA_VERSION", 2)
-        monkeypatch.setattr(
-            migrations_mod,
-            "MIGRATIONS",
-            (migrations_mod.Migration(version=2, name="add simulated visualizations", upgrade=_add_future),),
-        )
         assert migrate_database(engine) == 2
         assert get_schema_version(engine) == 2
-        assert calls == [2]
-        assert "simulated_visualizations" in set(inspect(engine).get_table_names())
+        tables = set(inspect(engine).get_table_names())
+        assert tables == set(BASELINE_TABLES) | V2_TABLES
+        assert "simulated_visualizations" not in tables
         with engine.connect() as conn:
             assert conn.exec_driver_sql("SELECT COUNT(*) FROM projects").scalar() == 1
             assert conn.exec_driver_sql(
@@ -365,6 +471,8 @@ def test_fresh_database_applies_all_registered_migrations_in_order(tmp_path, mon
             "CREATE TABLE simulated_visualizations (id VARCHAR NOT NULL PRIMARY KEY)"
         )
 
+    v2_snapshot = {**migrations_mod.BASELINE_SCHEMA, "migration_two": ("id",)}
+    v3_snapshot = {**v2_snapshot, "simulated_visualizations": ("id",)}
     monkeypatch.setattr(migrations_mod, "CURRENT_SCHEMA_VERSION", 3)
     monkeypatch.setattr(
         migrations_mod,
@@ -374,14 +482,18 @@ def test_fresh_database_applies_all_registered_migrations_in_order(tmp_path, mon
             migrations_mod.Migration(version=3, name="migration three", upgrade=_m3),
         ),
     )
+    monkeypatch.setattr(
+        migrations_mod,
+        "SCHEMA_SNAPSHOTS",
+        {1: migrations_mod.BASELINE_SCHEMA, 2: v2_snapshot, 3: v3_snapshot},
+    )
     try:
         assert migrate_database(engine) == 3
         assert get_schema_version(engine) == 3
         assert calls == [2, 3]
         assert baseline_seen == {2: True, 3: True}
         tables = set(inspect(engine).get_table_names())
-        assert set(BASELINE_TABLES) <= tables
-        assert {"migration_two", "simulated_visualizations"} <= tables
+        assert tables == set(BASELINE_TABLES) | {"migration_two", "simulated_visualizations"}
         # Idempotent repeat: no migration re-runs.
         assert migrate_database(engine) == 3
         assert calls == [2, 3]

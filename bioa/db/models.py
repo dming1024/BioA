@@ -19,6 +19,14 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _viz_id() -> str:
+    return "viz-" + uuid.uuid4().hex[:12]
+
+
+def _viz_version_id() -> str:
+    return "vviz-" + uuid.uuid4().hex[:12]
+
+
 class Project(Base):
     __tablename__ = "projects"
     id: Mapped[str] = mapped_column(String, primary_key=True, default=_uuid)
@@ -323,4 +331,33 @@ class ProjectMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
     __table_args__ = (
         CheckConstraint(f"role IN {enums.sql_in(enums.MESSAGE_ROLES)}", name="ck_pmsg_role"),
+    )
+
+
+class Visualization(Base):
+    __tablename__ = "visualizations"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_viz_id)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), nullable=False)
+    analysis_result_id: Mapped[str] = mapped_column(String, nullable=False)
+    chart_type: Mapped[str] = mapped_column(String, nullable=False)
+    current_version_id: Mapped[str | None] = mapped_column(String)
+    current_version_number: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=_now, onupdate=_now)
+
+
+class VisualizationVersion(Base):
+    __tablename__ = "visualization_versions"
+    id: Mapped[str] = mapped_column(String, primary_key=True, default=_viz_version_id)
+    visualization_id: Mapped[str] = mapped_column(ForeignKey("visualizations.id"), nullable=False)
+    version_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    parent_version_id: Mapped[str | None] = mapped_column(String)
+    operation: Mapped[str] = mapped_column(String, nullable=False)
+    user_request: Mapped[str | None] = mapped_column(Text)
+    spec_json: Mapped[dict] = mapped_column(JSON, nullable=False)
+    renderer_metadata_json: Mapped[dict | None] = mapped_column(JSON)
+    output_artifact_refs_json: Mapped[list | None] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
+    __table_args__ = (
+        UniqueConstraint("visualization_id", "version_number", name="uq_viz_version_number"),
     )
