@@ -86,6 +86,7 @@ from bioa.data.interview import DataInterviewer
 from bioa.agent.dataset_flow import (
     build_dataset_flow,
     format_question as format_data_question,
+    parse_group_table,
     parse_method_compat_answer,
     parse_scale_answer,
 )
@@ -2861,6 +2862,7 @@ def _evaluate_dataset_flow(
         for key in (
             f"data_understanding:{contract.name}",
             f"data_understanding:{spec.dataset_id}",
+            f"task_data_understanding:{task.id}",
         ):
             upsert_project_field(
                 db,
@@ -2870,6 +2872,13 @@ def _evaluate_dataset_flow(
                 status="file_verified",
                 source="dataset_flow",
             )
+    else:
+        for key in (
+            f"task_data_understanding:{task.id}",
+            f"task_understanding_path:{task.id}",
+            f"task_understanding_sha256:{task.id}",
+        ):
+            delete_project_field(db, project.id, key)
     if understanding_path:
         upsert_project_field(
             db,
@@ -2879,6 +2888,8 @@ def _evaluate_dataset_flow(
             status="file_verified",
             source="dataset_flow",
         )
+    elif understanding_summary:
+        delete_project_field(db, project.id, f"task_understanding_path:{task.id}")
     if understanding_sha256:
         upsert_project_field(
             db,
@@ -2888,6 +2899,8 @@ def _evaluate_dataset_flow(
             status="file_verified",
             source="dataset_flow",
         )
+    elif understanding_summary:
+        delete_project_field(db, project.id, f"task_understanding_sha256:{task.id}")
     upsert_project_field(
         db,
         project_id=project.id,
@@ -5167,6 +5180,62 @@ def _execute_direction_steps(
     )
 
 
+def _task_data_understanding(
+    db: Session,
+    project: Project,
+    *,
+    contract_name: str,
+    task_id: str,
+    task_dataset_id: str | None,
+) -> dict[str, Any] | None:
+    """Return the understanding summary owned by this task/dataset only.
+
+    Task-scoped summaries are authoritative.  Project-level fallback is used
+    only when its ``dataset_id`` matches the task's dataset id, so stale
+    understanding from a previous dataset can never attach to a new run.
+    """
+    scoped = get_project_value(
+        db, project.id, f"task_data_understanding:{task_id}"
+    )
+    if isinstance(scoped, dict):
+        scoped_ds = scoped.get("dataset_id")
+        if (
+            isinstance(task_dataset_id, str)
+            and task_dataset_id
+            and isinstance(scoped_ds, str)
+            and scoped_ds
+            and scoped_ds != task_dataset_id
+        ):
+            return None
+        return scoped
+    if not isinstance(task_dataset_id, str) or not task_dataset_id:
+        return None
+    candidate = get_project_value(db, project.id, f"data_understanding:{contract_name}")
+    if not isinstance(candidate, dict):
+        return None
+    candidate_ds = candidate.get("dataset_id")
+    if isinstance(candidate_ds, str) and candidate_ds == task_dataset_id:
+        return candidate
+    return None
+
+
+def _confirmation_groups_from_summary(summary: dict[str, Any]) -> dict[str, int]:
+    raw_groups = summary.get("groups")
+    groups: dict[str, int] = {}
+    if isinstance(raw_groups, dict):
+        for name, info in raw_groups.items():
+            if isinstance(info, dict):
+                count = info.get("n_samples")
+                samples = info.get("samples")
+                if not isinstance(count, int) and isinstance(samples, list):
+                    count = len(samples)
+                if isinstance(count, int):
+                    groups[str(name)] = count
+            elif isinstance(info, int):
+                groups[str(name)] = info
+    return groups
+
+
 def _record_data_understanding_confirmation(
     db: Session,
     *,
@@ -5174,12 +5243,28 @@ def _record_data_understanding_confirmation(
     contract: SkillContract,
     task: Task,
     readiness: Any,
+    task_dataset_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Record the user's generic confirm as explicit group confirmation."""
     if contract.name != "differential_expression":
         return None
-    summary = get_project_value(db, project.id, "data_understanding:differential_expression")
+    if not isinstance(task_dataset_id, str) or not task_dataset_id:
+        task_dataset_id = get_project_value(
+            db, project.id, f"task_dataset_id:{task.id}"
+        )
+    if not isinstance(task_dataset_id, str) or not task_dataset_id:
+        return None
+    summary = _task_data_understanding(
+        db,
+        project,
+        contract_name=contract.name,
+        task_id=task.id,
+        task_dataset_id=task_dataset_id,
+    )
     if not isinstance(summary, dict):
+        return None
+    summary_ds = summary.get("dataset_id")
+    if isinstance(summary_ds, str) and summary_ds != task_dataset_id:
         return None
     group_path: str | None = None
     for key, raw in (getattr(readiness, "inputs", None) or {}).items():
@@ -5195,32 +5280,68 @@ def _record_data_understanding_confirmation(
         raw_group = (getattr(readiness, "inputs", None) or {}).get("group")
         if isinstance(raw_group, str):
             group_path = raw_group
-    groups: dict[str, int] = {}
+
+    confirmed_groups = _confirmation_groups_from_summary(summary)
+    groups_source = "understanding_summary"
+    if not confirmed_groups:
+        design = get_project_value(db, project.id, f"data_design:{task.id}")
+        if isinstance(design, dict) and isinstance(design.get("groups"), dict):
+            from bioa.data.understanding import _summarize_value
+
+            summarized = _summarize_value("experimental_design", design)
+            if isinstance(summarized, dict) and isinstance(
+                summarized.get("groups"), dict
+            ):
+                for name, count in summarized["groups"].items():
+                    if isinstance(count, int):
+                        confirmed_groups[str(name)] = count
+            if confirmed_groups:
+                groups_source = "data_design_override"
+
+    file_groups: dict[str, int] | None = None
     if group_path and Path(group_path).is_file():
         try:
-            from bioa.agent.dataset_flow import parse_group_table
-
             parsed = parse_group_table(group_path) or {}
             raw_groups = parsed.get("groups") or {}
-            if isinstance(raw_groups, dict):
-                groups = {
+            if isinstance(raw_groups, dict) and raw_groups:
+                file_groups = {
                     str(name): (len(members) if isinstance(members, list) else members)
                     for name, members in raw_groups.items()
                 }
         except Exception:
-            groups = {}
+            file_groups = None
+    mismatch: dict[str, Any] | None = None
+    verified: bool | None = None
+    if file_groups is not None:
+        verified = bool(confirmed_groups) and file_groups == confirmed_groups
+        if not verified:
+            mismatch = {
+                "confirmed_groups": dict(confirmed_groups),
+                "file_groups": dict(file_groups),
+            }
     from datetime import datetime, timezone
 
-    value = {
+    value: dict[str, Any] = {
         "confirmed": True,
-        "dataset_id": summary.get("dataset_id"),
+        "dataset_id": summary.get("dataset_id") or task_dataset_id,
         "schema_version": summary.get("schema_version"),
         "understanding_sha256": summary.get("understanding_sha256"),
-        "groups": groups,
+        "groups": confirmed_groups,
+        "groups_source": groups_source,
         "group_source": group_path,
+        "group_file_verification": {
+            "checked": file_groups is not None,
+            "verified": verified,
+            "file_groups": file_groups,
+            "mismatch": mismatch,
+        },
         "source": "user_confirm",
         "confirmed_at": datetime.now(timezone.utc).isoformat(),
     }
+    if mismatch is not None:
+        value["warnings"] = [
+            "确认的分组与分组文件解析结果不一致；审计记录保留理解/方案中用户确认的分组。"
+        ]
     upsert_project_field(
         db,
         project_id=project.id,
@@ -5510,6 +5631,7 @@ def _execute_task(
         [str(x) for x in raw_upstream_ids if x]
         if isinstance(raw_upstream_ids, list) else None
     )
+    task_dataset_id = task_dataset_id if isinstance(task_dataset_id, str) else None
     provenance_extra: dict[str, Any] = dict(post_hoc_meta or {})
     if contract.name == "differential_expression":
         try:
@@ -5519,6 +5641,7 @@ def _execute_task(
                 contract=contract,
                 task=task,
                 readiness=readiness,
+                task_dataset_id=task_dataset_id,
             )
         except Exception:
             logger.exception("failed to record data understanding confirmation")
@@ -5529,32 +5652,36 @@ def _execute_task(
             )
         except OSError:
             pass
-    understanding_summary = get_project_value(
-        db, project.id, f"data_understanding:{contract.name}"
+    understanding_summary = _task_data_understanding(
+        db,
+        project,
+        contract_name=contract.name,
+        task_id=task.id,
+        task_dataset_id=task_dataset_id,
     )
-    understanding_path = get_project_value(
-        db, project.id, f"task_understanding_path:{task.id}"
-    )
-    if not isinstance(understanding_path, str) and isinstance(understanding_summary, dict):
-        candidate = understanding_summary.get("understanding_path")
-        if isinstance(candidate, str):
-            understanding_path = candidate
-    if isinstance(understanding_path, str) and Path(understanding_path).is_file():
-        provenance_extra.setdefault("data_understanding_path", understanding_path)
-        try:
-            provenance_extra.setdefault(
-                "data_understanding_sha256", sha256_file(understanding_path)
-            )
-        except OSError:
-            pass
-    if (
-        "data_understanding_sha256" not in provenance_extra
-        and isinstance(understanding_summary, dict)
-        and isinstance(understanding_summary.get("understanding_sha256"), str)
-    ):
-        provenance_extra["data_understanding_sha256"] = understanding_summary[
-            "understanding_sha256"
-        ]
+    if isinstance(understanding_summary, dict):
+        understanding_path = get_project_value(
+            db, project.id, f"task_understanding_path:{task.id}"
+        )
+        if not isinstance(understanding_path, str):
+            candidate = understanding_summary.get("understanding_path")
+            if isinstance(candidate, str):
+                understanding_path = candidate
+        if isinstance(understanding_path, str) and Path(understanding_path).is_file():
+            provenance_extra.setdefault("data_understanding_path", understanding_path)
+            try:
+                provenance_extra.setdefault(
+                    "data_understanding_sha256", sha256_file(understanding_path)
+                )
+            except OSError:
+                pass
+        if (
+            "data_understanding_sha256" not in provenance_extra
+            and isinstance(understanding_summary.get("understanding_sha256"), str)
+        ):
+            provenance_extra["data_understanding_sha256"] = understanding_summary[
+                "understanding_sha256"
+            ]
     emit_progress(
         "execute",
         f"运行分析技能：{contract.name}",
@@ -7283,6 +7410,104 @@ def _materialize_group_mapping_file(
     return path
 
 
+def _validate_group_assignment(
+    groups: dict[str, list[str]], sample_order: list[str]
+) -> tuple[dict[str, list[str]] | None, str | None]:
+    """Validate a supplied group assignment strictly against counts samples."""
+    if not isinstance(groups, dict) or not groups:
+        return None, "未能解析出有效的样本分组映射。"
+    cleaned_groups: dict[str, list[str]] = {}
+    seen: dict[str, str] = {}
+    duplicates: list[str] = []
+    for raw_name, raw_members in groups.items():
+        name = str(raw_name).strip()
+        if not name:
+            return None, "分组名不能为空，请使用明确的分组名称。"
+        members = [
+            str(sample).strip()
+            for sample in (raw_members or [])
+            if str(sample).strip()
+        ]
+        if not members:
+            return None, f"分组 {name!r} 没有样本；每个分组都必须包含样本。"
+        for sample in members:
+            if sample in seen:
+                duplicates.append(sample)
+            else:
+                seen[sample] = name
+        cleaned_groups[name] = members
+    if duplicates:
+        dup_txt = "、".join(dict.fromkeys(duplicates))
+        return (
+            None,
+            f"分组映射中样本重复出现：{dup_txt}；每个样本只能属于一个分组。",
+        )
+    if len(cleaned_groups) < 2:
+        return None, "分组映射至少需要两个分组才能进行组间比较。"
+    if not sample_order:
+        return None, "无法读取 counts 样本列，无法验证分组映射；请检查 counts 文件后重试。"
+    valid = set(sample_order)
+    unknown = [sample for sample in seen if sample not in valid]
+    if unknown:
+        return (
+            None,
+            "分组映射包含不在 counts 中的样本：" + "、".join(unknown) + "。",
+        )
+    missing = [sample for sample in sample_order if sample not in seen]
+    if missing:
+        return (
+            None,
+            "分组映射未覆盖全部 counts 样本，缺少：" + "、".join(missing) + "。",
+        )
+    ordered_samples: dict[str, list[str]] = {}
+    for sample in sample_order:
+        ordered_samples.setdefault(seen[sample], []).append(sample)
+    final: dict[str, list[str]] = {}
+    for name in cleaned_groups:
+        if name in ordered_samples:
+            final[name] = ordered_samples[name]
+    return final, None
+
+
+def _group_supply_retry_result(
+    db: Session,
+    *,
+    project: Project,
+    task: Task,
+    contract: SkillContract,
+    group_key: str,
+    readiness: Any,
+    detail: str,
+) -> ProjectChatResult:
+    question = _with_missing_group_hint(contract, readiness, detail)
+    assistant = add_project_message(
+        db,
+        project_id=project.id,
+        task_id=task.id,
+        role="agent",
+        message_type="question",
+        content=question,
+        payload={
+            "missing_fields": [group_key],
+            "group_mapping_validation": True,
+        },
+    )
+    db.commit()
+    return ProjectChatResult(
+        project_id=project.id,
+        state="interview",
+        intent="clarify_dataset",
+        action="message",
+        skill=contract.name,
+        task_id=task.id,
+        assistant=assistant,
+        question=question,
+        missing_fields=[group_key],
+        context=list_project_context(db, project.id),
+        note="group mapping validation failed; re-asked",
+    )
+
+
 def _try_handle_pending_group_supply(
     db: Session,
     *,
@@ -7295,7 +7520,7 @@ def _try_handle_pending_group_supply(
     settings: Settings,
     llm: LLMProvider | None,
 ) -> ProjectChatResult | None:
-    """Accept a group mapping answer or group attachment for a pending task."""
+    """Accept a validated group mapping answer or attachment for a pending task."""
     if pending is None or pending.get("workflow"):
         return None
     skill = pending.get("skill")
@@ -7322,6 +7547,17 @@ def _try_handle_pending_group_supply(
     if group_key not in (getattr(readiness, "missing_inputs", None) or []):
         return None
 
+    counts_key = None
+    for key, spec in contract.inputs.items():
+        try:
+            if resolve_profile(spec) == "counts_matrix":
+                counts_key = key
+                break
+        except Exception:
+            continue
+    counts_path = readiness.inputs.get(counts_key) if counts_key else None
+    sample_order = _counts_sample_columns(counts_path) if counts_path else []
+
     supplied_path: str | None = None
     evidence = ""
     if attachments and group_key in attachments:
@@ -7332,64 +7568,92 @@ def _try_handle_pending_group_supply(
         except PathNotAllowedError:
             raise
         source = Path(att_paths[group_key]).resolve()
-        target_dir = _project_inline_inputs_dir(project, settings)
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / (
-            f"group_input_{task.id}_{uuid.uuid4().hex[:12]}{source.suffix or '.csv'}"
-        )
-        target.write_bytes(source.read_bytes())
-        supplied_path = str(target.resolve())
-        evidence = f"user attached group file {source.name}"
-    elif content and not attachments:
-        design = DataInterviewer._parse_design(content)
-        raw_groups = design.get("groups") if isinstance(design, dict) else None
-        if not design.get("parsed") or not isinstance(raw_groups, dict) or not raw_groups:
-            return None
-        mapping: dict[str, list[str]] = {}
-        for name, members in raw_groups.items():
-            cleaned = [str(s).strip() for s in (members or []) if str(s).strip()]
-            if cleaned:
-                mapping[str(name).strip()] = cleaned
-        if not mapping:
-            return None
-        all_mapped = [sample for members in mapping.values() for sample in members]
-        counts_key = None
-        for key, spec in contract.inputs.items():
-            try:
-                if resolve_profile(spec) == "counts_matrix":
-                    counts_key = key
-                    break
-            except Exception:
-                continue
-        counts_path = readiness.inputs.get(counts_key) if counts_key else None
-        sample_order = _counts_sample_columns(counts_path) if counts_path else []
-        if sample_order:
-            valid = set(sample_order)
-            if any(sample not in valid for sample in all_mapped):
-                return None
-            sample_group = {
-                sample: group_name
-                for group_name, members in mapping.items()
-                for sample in members
-            }
-            ordered: dict[str, list[str]] = {}
-            for sample in sample_order:
-                group_name = sample_group.get(sample)
-                if group_name is not None:
-                    ordered.setdefault(group_name, []).append(sample)
-            mapping = ordered
-            if not mapping:
-                return None
+        parsed = parse_group_table(source)
+        raw_groups = parsed.get("groups") if isinstance(parsed, dict) else None
+        if not isinstance(raw_groups, dict) or not raw_groups:
+            return _group_supply_retry_result(
+                db,
+                project=project,
+                task=task,
+                contract=contract,
+                group_key=group_key,
+                readiness=readiness,
+                detail=(
+                    f"附件分组表 {source.name} 无法解析为可用的 sample/group 表格，"
+                    "请检查文件内容后重新提供分组表或分组映射。"
+                ),
+            )
+        parsed_groups = {
+            str(name): [str(sample) for sample in (members or [])]
+            for name, members in raw_groups.items()
+        }
+        validated, error = _validate_group_assignment(parsed_groups, sample_order)
+        if error or validated is None:
+            return _group_supply_retry_result(
+                db,
+                project=project,
+                task=task,
+                contract=contract,
+                group_key=group_key,
+                readiness=readiness,
+                detail=f"附件分组表 {source.name} 校验失败：{error}",
+            )
         path = _materialize_group_mapping_file(
             project=project,
             settings=settings,
             task_id=task.id,
-            groups=mapping,
+            groups=validated,
+        )
+        supplied_path = str(path.resolve())
+        evidence = (
+            f"user attached group file {source.name} "
+            f"(validated against counts: {len(validated)} groups, "
+            f"{len(sample_order)} samples)"
+        )
+    elif content and not attachments:
+        design = DataInterviewer._parse_design(content)
+        raw_groups = design.get("groups") if isinstance(design, dict) else None
+        if not design.get("parsed") or not isinstance(raw_groups, dict):
+            return None
+        if not raw_groups:
+            return _group_supply_retry_result(
+                db,
+                project=project,
+                task=task,
+                contract=contract,
+                group_key=group_key,
+                readiness=readiness,
+                detail="未能从回复中解析出样本分组映射，请按“分组: 样本1,样本2; 分组2: 样本3,样本4”格式重试。",
+            )
+        mapping = {
+            str(name).strip(): [
+                str(sample).strip()
+                for sample in (members or [])
+                if str(sample).strip()
+            ]
+            for name, members in raw_groups.items()
+        }
+        validated, error = _validate_group_assignment(mapping, sample_order)
+        if error or validated is None:
+            return _group_supply_retry_result(
+                db,
+                project=project,
+                task=task,
+                contract=contract,
+                group_key=group_key,
+                readiness=readiness,
+                detail=f"分组映射校验失败：{error}",
+            )
+        path = _materialize_group_mapping_file(
+            project=project,
+            settings=settings,
+            task_id=task.id,
+            groups=validated,
         )
         supplied_path = str(path.resolve())
         evidence = (
             f"user group mapping in conversation "
-            f"({len(mapping)} groups, {len(all_mapped)} samples)"
+            f"({len(validated)} groups, {len(sample_order)} samples)"
         )
     if supplied_path is None:
         return None

@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from bioa.agent.context import Readiness
 from bioa.agent.memory import (
     clear_pending_proposal,
     delete_project_field,
@@ -34,6 +35,7 @@ from bioa.agent.memory import (
     list_project_messages,
     upsert_project_field,
 )
+from bioa.agent import project_chat as project_chat_module
 from bioa.agent.visualization_flow import (
     PENDING_VISUALIZATION_CLARIFICATION_KEY,
     try_handle_visualization_turn,
@@ -45,6 +47,7 @@ from bioa.execution.r_packages import rscript_path
 from bioa.results.artifact_store import ArtifactStore
 from bioa.results.models import AnalysisResult, ArtifactRecord
 from bioa.services import create_project, init_runtime, send_message
+from bioa.skills.registry import discover
 from bioa.visualization.versioning import (
     list_versions,
     list_visualizations,
@@ -486,6 +489,8 @@ def test_scenario_a_de_e2e_understanding_auto_volcano_and_preview(tmp_path):
     confirmation_ctx = ctx.get("data_understanding_confirmation:differential_expression")
     assert confirmation_ctx and confirmation_ctx["confirmed"] is True
     assert confirmation_ctx["groups"] == {"treated": 3, "control": 3}
+    assert confirmation_ctx["groups_source"] == "understanding_summary"
+    assert confirmation_ctx["group_file_verification"]["verified"] is True
     assert confirmation_ctx["understanding_sha256"] == du["understanding_sha256"]
 
     # Execution manifest/provenance bind the dataset/understanding hashes.
@@ -911,6 +916,475 @@ def test_missing_group_question_then_mapping_or_attachment(tmp_path, mode):
     assert "未重新推断分组" in turn.assistant
     assert "treated" in turn.assistant and "control" in turn.assistant
     assert _sha(data_dir / "counts.csv") == counts_hash
+
+
+def test_missing_group_invalid_mappings_are_rejected_with_retry(tmp_path, monkeypatch):
+    data_dir = tmp_path / "project"
+    _write_counts(data_dir, with_group=False)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = create_project("beta_bad_mapping", str(data_dir))
+    turn = send_message(
+        project.id,
+        content="比较 treated 和 control 做差异分析，用 edger",
+        settings=settings,
+    )
+    assert turn.state == "interview"
+    assert turn.proposal is None
+
+    duplicate = send_message(
+        project.id,
+        content="treated: S4,S5,S6; control: S6,S1,S2,S3",
+        settings=settings,
+    )
+    assert duplicate.state == "interview", duplicate.assistant
+    assert duplicate.proposal is None
+    assert "重复" in (duplicate.question or "")
+    assert "S6" in (duplicate.question or "")
+    assert "分组" in (duplicate.question or "")
+
+    partial = send_message(
+        project.id,
+        content="treated: S4,S5,S6; control: S1,S2",
+        settings=settings,
+    )
+    assert partial.state == "interview", partial.assistant
+    assert partial.proposal is None
+    assert "缺少" in (partial.question or "")
+    assert "S3" in (partial.question or "")
+
+    unknown = send_message(
+        project.id,
+        content="treated: S4,S5,S99; control: S1,S2,S3,S6",
+        settings=settings,
+    )
+    assert unknown.state == "interview", unknown.assistant
+    assert unknown.proposal is None
+    assert "不在 counts" in (unknown.question or "")
+
+    single_group = send_message(
+        project.id,
+        content="treated: S1,S2,S3,S4,S5,S6",
+        settings=settings,
+    )
+    assert single_group.state == "interview", single_group.assistant
+    assert single_group.proposal is None
+    assert "至少需要两个分组" in (single_group.question or "")
+
+    # Unenumerable counts columns must never bypass sample validation.
+    monkeypatch.setattr(
+        project_chat_module, "_counts_sample_columns", lambda *a, **kwargs: []
+    )
+    unenumerable = send_message(
+        project.id,
+        content="treated: S4,S5,S6; control: S1,S2,S3",
+        settings=settings,
+    )
+    assert unenumerable.state == "interview", unenumerable.assistant
+    assert unenumerable.proposal is None
+    assert "无法读取 counts 样本列" in (unenumerable.question or "")
+
+    ctx = _context(project.id)
+    assert "data_understanding:differential_expression" not in ctx
+    assert "dataset_spec:differential_expression" not in ctx
+    assert "latest_visualization" not in ctx
+    assert _visualizations(project.id) == []
+    store = ArtifactStore(Path(settings.data_dir) / "workspaces" / project.id)
+    assert store.list_results() == []
+
+
+def test_invalid_group_attachment_rejected_then_valid_attachment_recovers(tmp_path):
+    data_dir = tmp_path / "project"
+    _write_counts(data_dir, with_group=False)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = create_project("beta_bad_attach", str(data_dir))
+    turn = send_message(
+        project.id,
+        content="比较 treated 和 control 做差异分析，用 edger",
+        settings=settings,
+    )
+    assert turn.state == "interview"
+
+    partial = tmp_path / "partial_group.csv"
+    partial.write_text(
+        "sample,group\nS1,control\nS2,control\nS4,treated\n", encoding="utf-8"
+    )
+    bad_partial = send_message(
+        project.id,
+        content="使用附件分组",
+        attachments={"group": str(partial)},
+        settings=settings,
+    )
+    assert bad_partial.state == "interview", bad_partial.assistant
+    assert bad_partial.proposal is None
+    assert "校验失败" in (bad_partial.question or "")
+    assert "缺少" in (bad_partial.question or "")
+    assert "分组" in (bad_partial.question or "")
+
+    malformed = tmp_path / "malformed_group.csv"
+    malformed.write_text("foo\n1\n2\n", encoding="utf-8")
+    bad_parse = send_message(
+        project.id,
+        content="使用附件分组",
+        attachments={"group": str(malformed)},
+        settings=settings,
+    )
+    assert bad_parse.state == "interview", bad_parse.assistant
+    assert bad_parse.proposal is None
+    assert "无法解析" in (bad_parse.question or "")
+    assert "分组" in (bad_parse.question or "")
+
+    ctx = _context(project.id)
+    assert "data_understanding:differential_expression" not in ctx
+    assert "dataset_spec:differential_expression" not in ctx
+    assert "latest_visualization" not in ctx
+
+    valid = data_dir / "valid_attached_group.csv"
+    _write_group(valid)
+    recovered = send_message(
+        project.id,
+        content="使用附件分组",
+        attachments={"group": str(valid)},
+        settings=settings,
+    )
+    assert recovered.state == "awaiting_execution_approval", recovered.assistant
+    assert recovered.skill == "differential_expression"
+    assert recovered.proposal is not None
+    groups = recovered.proposal["dataset_spec"]["experimental_design"]["groups"]
+    assert set(groups) == {"treated", "control"}
+    assert set(groups["treated"]) == {"S4", "S5", "S6"}
+    assert set(groups["control"]) == {"S1", "S2", "S3"}
+    du = recovered.proposal["data_understanding"]
+    assert du["groups"]["treated"]["n_samples"] == 3
+    assert "未重新推断分组" in du["group_confirmation"]["statement"]
+    assert Path(du["understanding_path"]).is_file()
+
+
+def test_stale_project_understanding_not_bound_to_new_task(tmp_path):
+    data_dir = tmp_path / "project"
+    _write_counts(data_dir)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = create_project("beta_stale_understanding", str(data_dir))
+    contract = discover(SKILLS_DIR).get("differential_expression")
+
+    stale_path = tmp_path / "stale.understanding.json"
+    stale_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "bioa.data_understanding/v1",
+                "dataset_id": "ds-stale",
+                "files": [],
+                "created_at": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    stale_sha = _sha(stale_path)
+    stale_summary = {
+        "schema_version": "bioa.data_understanding/v1",
+        "dataset_id": "ds-stale",
+        "understanding_path": str(stale_path),
+        "understanding_sha256": stale_sha,
+        "groups": {
+            "control": {"n_samples": 2, "samples": ["S1", "S2"]},
+            "treated": {"n_samples": 4, "samples": ["S3", "S4", "S5", "S6"]},
+        },
+    }
+    with db_base.SessionLocal() as db:
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="data_understanding:differential_expression",
+            value=stale_summary,
+            status="file_verified",
+            source="dataset_flow",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="data_understanding:ds-stale",
+            value=stale_summary,
+            status="file_verified",
+            source="dataset_flow",
+        )
+        task = Task(
+            project_id=project.id,
+            title="new de",
+            analysis_type="differential_expression",
+            state="awaiting_execution_approval",
+        )
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        task_id = task.id
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"task_dataset_id:{task_id}",
+            value="ds-current",
+            status="file_verified",
+            source="dataset_flow",
+        )
+        db.commit()
+        project_row = db.get(Project, project.id)
+        task_row = db.get(Task, task_id)
+        assert (
+            project_chat_module._task_data_understanding(
+                db,
+                project_row,
+                contract_name="differential_expression",
+                task_id=task_id,
+                task_dataset_id="ds-current",
+            )
+            is None
+        )
+        readiness = Readiness(
+            inputs={
+                "counts": str(data_dir / "counts.csv"),
+                "group": str(data_dir / "group.csv"),
+            },
+            params={"contrast": "treated_vs_control"},
+        )
+        assert (
+            project_chat_module._record_data_understanding_confirmation(
+                db,
+                project=project_row,
+                contract=contract,
+                task=task_row,
+                readiness=readiness,
+                task_dataset_id="ds-current",
+            )
+            is None
+        )
+        db.commit()
+        assert (
+            get_project_value(
+                db, project.id, "data_understanding_confirmation:differential_expression"
+            )
+            is None
+        )
+
+        # Task-scoped understanding for the current dataset is used and verified.
+        current_summary = {
+            "schema_version": "bioa.data_understanding/v1",
+            "dataset_id": "ds-current",
+            "understanding_path": None,
+            "understanding_sha256": "cur-sha",
+            "groups": {
+                "control": {"n_samples": 3, "samples": ["S1", "S2", "S3"]},
+                "treated": {"n_samples": 3, "samples": ["S4", "S5", "S6"]},
+            },
+        }
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"task_data_understanding:{task_id}",
+            value=current_summary,
+            status="file_verified",
+            source="dataset_flow",
+        )
+        db.commit()
+        resolved = project_chat_module._task_data_understanding(
+            db,
+            project_row,
+            contract_name="differential_expression",
+            task_id=task_id,
+            task_dataset_id="ds-current",
+        )
+        assert resolved == current_summary
+        record = project_chat_module._record_data_understanding_confirmation(
+            db,
+            project=project_row,
+            contract=contract,
+            task=task_row,
+            readiness=readiness,
+            task_dataset_id="ds-current",
+        )
+        assert record is not None
+        assert record["dataset_id"] == "ds-current"
+        assert record["understanding_sha256"] == "cur-sha"
+        assert record["groups"] == {"control": 3, "treated": 3}
+        assert record["group_file_verification"]["verified"] is True
+        db.commit()
+        # Project-level stale summary remains untouched.
+        assert (
+            get_project_value(
+                db, project.id, "data_understanding:differential_expression"
+            )["dataset_id"]
+            == "ds-stale"
+        )
+        # Project-level fallback is allowed only when dataset ids match.
+        matched = dict(current_summary, dataset_id="ds-match")
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key="data_understanding:differential_expression",
+            value=matched,
+            status="file_verified",
+            source="dataset_flow",
+        )
+        db.commit()
+        assert (
+            project_chat_module._task_data_understanding(
+                db,
+                project_row,
+                contract_name="differential_expression",
+                task_id="task-without-scope",
+                task_dataset_id="ds-match",
+            )
+            == matched
+        )
+        assert (
+            project_chat_module._task_data_understanding(
+                db,
+                project_row,
+                contract_name="differential_expression",
+                task_id="task-without-scope",
+                task_dataset_id="ds-other",
+            )
+            is None
+        )
+
+
+def test_confirmation_record_uses_understanding_groups_over_file(tmp_path):
+    data_dir = tmp_path / "project"
+    _write_counts(data_dir)
+    settings = _settings(tmp_path)
+    init_runtime(settings)
+    project = create_project("beta_confirm_groups", str(data_dir))
+    contract = discover(SKILLS_DIR).get("differential_expression")
+    readiness = Readiness(
+        inputs={
+            "counts": str(data_dir / "counts.csv"),
+            "group": str(data_dir / "group.csv"),
+        },
+        params={"contrast": "Drug_vs_Vehicle"},
+    )
+    with db_base.SessionLocal() as db:
+        project_row = db.get(Project, project.id)
+        task = Task(
+            project_id=project.id,
+            title="override de",
+            analysis_type="differential_expression",
+            state="awaiting_execution_approval",
+        )
+        db.add(task)
+        db.commit()
+        db.refresh(task)
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"task_dataset_id:{task.id}",
+            value="ds-override",
+            status="file_verified",
+            source="dataset_flow",
+        )
+        override_summary = {
+            "schema_version": "bioa.data_understanding/v1",
+            "dataset_id": "ds-override",
+            "understanding_sha256": "override-sha",
+            "groups": {
+                "Drug": {"n_samples": 4, "samples": ["S1", "S2", "S4", "S5"]},
+                "Vehicle": {"n_samples": 2, "samples": ["S3", "S6"]},
+            },
+            "group_confirmation": {
+                "statement": "确认本方案将同时确认样本分组：Drug(4)、Vehicle(2)；未重新推断分组。"
+            },
+        }
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"task_data_understanding:{task.id}",
+            value=override_summary,
+            status="file_verified",
+            source="dataset_flow",
+        )
+        db.commit()
+        task_row = db.get(Task, task.id)
+        record = project_chat_module._record_data_understanding_confirmation(
+            db,
+            project=project_row,
+            contract=contract,
+            task=task_row,
+            readiness=readiness,
+            task_dataset_id="ds-override",
+        )
+        assert record is not None
+        assert record["groups"] == {"Drug": 4, "Vehicle": 2}
+        assert record["groups_source"] == "understanding_summary"
+        assert record["dataset_id"] == "ds-override"
+        verification = record["group_file_verification"]
+        assert verification["checked"] is True
+        assert verification["verified"] is False
+        assert verification["file_groups"] == {"control": 3, "treated": 3}
+        assert verification["mismatch"]["confirmed_groups"] == {
+            "Drug": 4,
+            "Vehicle": 2,
+        }
+        assert record["warnings"]
+
+        # design_override groups are used when the understanding summary has no groups.
+        task2 = Task(
+            project_id=project.id,
+            title="design override de",
+            analysis_type="differential_expression",
+            state="awaiting_execution_approval",
+        )
+        db.add(task2)
+        db.commit()
+        db.refresh(task2)
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"task_dataset_id:{task2.id}",
+            value="ds-override-2",
+            status="file_verified",
+            source="dataset_flow",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"task_data_understanding:{task2.id}",
+            value={
+                "schema_version": "bioa.data_understanding/v1",
+                "dataset_id": "ds-override-2",
+                "understanding_sha256": "override-sha-2",
+                "groups": {},
+            },
+            status="file_verified",
+            source="dataset_flow",
+        )
+        upsert_project_field(
+            db,
+            project_id=project.id,
+            key=f"data_design:{task2.id}",
+            value={
+                "groups": {
+                    "Drug": ["S1", "S2", "S4", "S5"],
+                    "Vehicle": ["S3", "S6"],
+                },
+                "parsed": True,
+                "raw": "Drug: S1,S2,S4,S5; Vehicle: S3,S6",
+            },
+            status="user_confirmed",
+            source="data_interview",
+        )
+        db.commit()
+        task2_row = db.get(Task, task2.id)
+        record2 = project_chat_module._record_data_understanding_confirmation(
+            db,
+            project=project_row,
+            contract=contract,
+            task=task2_row,
+            readiness=readiness,
+            task_dataset_id="ds-override-2",
+        )
+        assert record2 is not None
+        assert record2["groups"] == {"Drug": 4, "Vehicle": 2}
+        assert record2["groups_source"] == "data_design_override"
+        assert record2["group_file_verification"]["verified"] is False
 
 
 # ---------------------------------------------------------------------------
