@@ -39,6 +39,10 @@ def new_visualization_id() -> str:
     return f"viz-{uuid.uuid4().hex[:12]}"
 
 
+def new_version_id() -> str:
+    return f"vviz-{uuid.uuid4().hex[:12]}"
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 

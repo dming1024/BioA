@@ -6,6 +6,16 @@ This package defines the minimal, versioned visualization contract
 ``bioa.presentation``; no second renderer or style system is introduced here.
 """
 
+from bioa.visualization.errors import (
+    VisualizationChartTypeMismatchError,
+    VisualizationDataIntegrityError,
+    VisualizationError,
+    VisualizationNotFoundError,
+    VisualizationOwnershipError,
+    VisualizationStaleError,
+    VisualizationValidationError,
+    VisualizationVersionConflictError,
+)
 from bioa.visualization.legacy import (
     LEGACY_VISUAL_METADATA_FORMAT,
     LegacyVisualMetadata,
@@ -19,6 +29,7 @@ from bioa.visualization.models import (
     VisualizationDataRef,
     VisualizationFilters,
     VisualizationSpec,
+    new_version_id,
     new_visualization_id,
 )
 from bioa.visualization.validators import (
@@ -34,13 +45,22 @@ __all__ = [
     "SUPPORTED_CHART_TYPES",
     "VISUALIZATION_SPEC_SCHEMA_VERSION",
     "RendererConfig",
+    "VisualizationChartTypeMismatchError",
+    "VisualizationDataIntegrityError",
     "VisualizationDataRef",
+    "VisualizationError",
     "VisualizationFilters",
+    "VisualizationNotFoundError",
+    "VisualizationOwnershipError",
     "VisualizationSpec",
     "VisualizationSpecError",
+    "VisualizationStaleError",
+    "VisualizationValidationError",
+    "VisualizationVersionConflictError",
     "ensure_valid_spec",
     "legacy_metadata_to_spec",
     "load_legacy_visual_metadata",
+    "new_version_id",
     "new_visualization_id",
     "spec_issues",
     "validate_visualization_spec",
