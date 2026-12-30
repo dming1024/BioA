@@ -74,6 +74,11 @@ from bioa.visualization.registry import (
     register_chart,
     supported_visualization_charts,
 )
+from bioa.visualization.service import (
+    apply_visualization_intent,
+    create_visualization_from_result,
+    restore_visualization_version,
+)
 
 __all__ = [
     "ADAPTER_VERSION",
@@ -112,6 +117,8 @@ __all__ = [
     "allowed_patch_paths",
     "apply_intent",
     "apply_patch",
+    "apply_visualization_intent",
+    "create_visualization_from_result",
     "ensure_valid_spec",
     "get_chart_registration",
     "is_executable_operation",
@@ -121,6 +128,7 @@ __all__ = [
     "new_visualization_id",
     "parse_visualization_intent",
     "register_chart",
+    "restore_visualization_version",
     "spec_issues",
     "supported_visualization_charts",
     "validate_intent",
