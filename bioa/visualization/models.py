@@ -1,0 +1,172 @@
+"""Versioned visualization domain models (ADR-002, WP0 foundation).
+
+Style fields reuse :class:`bioa.presentation.style.StyleSpec` to avoid a second
+style vocabulary.  This module deliberately contains no rendering logic and no
+persistence service; those belong to later work packages.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from bioa.presentation.style import StyleSpec
+
+VISUALIZATION_SPEC_SCHEMA_VERSION = "bioa.visualization_spec/v1"
+
+SUPPORTED_CHART_TYPES: tuple[str, ...] = (
+    "volcano",
+    "pca",
+    "enrichment_dotplot",
+    "enrichment_plot",
+    "heatmap",
+    "ma_plot",
+    "boxplot",
+    "deg_bar",
+    "gsea_plot",
+    "survival_plot",
+    "roc_plot",
+    "network_plot",
+)
+
+SUPPORTED_RENDERERS: tuple[str, ...] = ("ggplot2", "svg", "plotly")
+
+
+def new_visualization_id() -> str:
+    return f"viz-{uuid.uuid4().hex[:12]}"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class VisualizationDataRef(BaseModel):
+    """Reference to the AnalysisResult artifact backing a visualization."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    artifact_id: str
+    content_hash: str | None = None
+    name: str | None = None
+
+    @field_validator("artifact_id")
+    @classmethod
+    def _artifact_id(cls, value: str) -> str:
+        value = str(value or "").strip()
+        if not value:
+            raise ValueError("data_ref.artifact_id must not be empty")
+        return value
+
+
+class VisualizationFilters(BaseModel):
+    """Display-only filters; never scientific selection parameters."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_only: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("display_only")
+    @classmethod
+    def _display_only_keys(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(value, dict):
+            raise ValueError("filters.display_only must be an object")
+        for key in value:
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("filters.display_only keys must be non-empty strings")
+        return value
+
+
+class RendererConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preferred: str = "ggplot2"
+    interactive: bool = False
+
+    @field_validator("preferred")
+    @classmethod
+    def _preferred(cls, value: str) -> str:
+        value = str(value or "").strip().lower()
+        if value not in SUPPORTED_RENDERERS:
+            raise ValueError(
+                f"renderer.preferred must be one of {SUPPORTED_RENDERERS}"
+            )
+        return value
+
+
+class VisualizationSpec(BaseModel):
+    """Declarative, versioned chart intent/state (minimal WP0 contract)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    schema_version: str = VISUALIZATION_SPEC_SCHEMA_VERSION
+    visualization_id: str = Field(default_factory=new_visualization_id)
+    analysis_result_id: str
+    chart_type: str
+    data_ref: VisualizationDataRef
+    encoding: dict[str, str] = Field(default_factory=dict)
+    filters: VisualizationFilters = Field(default_factory=VisualizationFilters)
+    transforms: list[dict[str, Any]] = Field(default_factory=list)
+    style: StyleSpec = Field(default_factory=StyleSpec)
+    annotations: dict[str, Any] = Field(default_factory=dict)
+    renderer: RendererConfig = Field(default_factory=RendererConfig)
+    created_at: str = Field(default_factory=_now)
+
+    @field_validator("schema_version")
+    @classmethod
+    def _schema_version(cls, value: str) -> str:
+        if value != VISUALIZATION_SPEC_SCHEMA_VERSION:
+            raise ValueError(
+                f"schema_version must be {VISUALIZATION_SPEC_SCHEMA_VERSION!r}"
+            )
+        return value
+
+    @field_validator("visualization_id")
+    @classmethod
+    def _visualization_id(cls, value: str) -> str:
+        value = str(value or "").strip()
+        if not value:
+            raise ValueError("visualization_id must not be empty")
+        return value
+
+    @field_validator("analysis_result_id")
+    @classmethod
+    def _analysis_result_id(cls, value: str) -> str:
+        value = str(value or "").strip()
+        if not value:
+            raise ValueError("analysis_result_id must not be empty")
+        return value
+
+    @field_validator("chart_type")
+    @classmethod
+    def _chart_type(cls, value: str) -> str:
+        value = str(value or "").strip()
+        if value not in SUPPORTED_CHART_TYPES:
+            raise ValueError(
+                f"chart_type must be one of {SUPPORTED_CHART_TYPES}"
+            )
+        return value
+
+    @field_validator("encoding")
+    @classmethod
+    def _encoding(cls, value: dict[str, str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for key, field_name in (value or {}).items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("encoding keys must be non-empty strings")
+            if not isinstance(field_name, str) or not field_name.strip():
+                raise ValueError("encoding values must be non-empty strings")
+            out[key] = field_name
+        return out
+
+    @field_validator("transforms")
+    @classmethod
+    def _transforms(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if value is None:
+            return []
+        for item in value:
+            if not isinstance(item, dict):
+                raise ValueError("transforms entries must be objects")
+        return list(value)

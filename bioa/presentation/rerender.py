@@ -3,8 +3,10 @@
 Changing figure appearance (theme, palette, font, labels, highlights, top-N)
 must never re-run the statistical skill.  This module loads the latest saved
 result for a skill, rebuilds figures with the deterministic presentation
-renderers, and updates artifact records / project memory in place while keeping
-the original analysis ``run_id`` and result ID untouched.
+renderers, and records new figure artifacts / project-memory presentation state
+while keeping the original AnalysisResult (immutable, same ``run_id`` and
+``result_id``) untouched.  Presentation updates are recorded as separate
+``presentation_update`` provenance rows.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from bioa.agent.memory import (
     upsert_project_field,
 )
 from bioa.agent.style import current_style, merge_style
-from bioa.db.models import Artifact, Project, Task
+from bioa.db.models import Artifact, Project, ProvenanceRecord, Task
 from bioa.execution.outputs import resolve_output_root
 from bioa.presentation.figure_manager import FigureManager
 from bioa.presentation.style import resolve_style
@@ -212,20 +214,25 @@ def _load_latest_result(db: Session, project: Project, skill: str, settings: Any
 
 
 def _previous_params(db: Session, project_id: str, skill: str, result: Any) -> dict[str, Any]:
+    # The immutable AnalysisResult holds the scientific run parameters; project
+    # memory carries the latest accepted presentation overrides (style/top_n).
     params: dict[str, Any] = {}
     if result is not None and isinstance(getattr(result, "parameters", None), dict):
         params.update(result.parameters)
     mem_params = get_project_value(db, project_id, f"params:{skill}")
-    if isinstance(mem_params, dict):
-        params = {**mem_params, **params} if params else dict(mem_params)
+    if isinstance(mem_params, dict) and mem_params:
+        params.update(mem_params)
     return params
 
 
 def _previous_summary(db: Session, project_id: str, skill: str, result: Any) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
     if result is not None and isinstance(getattr(result, "summary", None), dict) and result.summary:
-        return dict(result.summary)
+        summary.update(result.summary)
     stored = get_project_value(db, project_id, f"summary:{skill}")
-    return dict(stored) if isinstance(stored, dict) else {}
+    if isinstance(stored, dict) and stored:
+        summary.update(stored)
+    return summary
 
 
 def _style_summary(style: dict[str, Any]) -> dict[str, Any]:
@@ -549,16 +556,26 @@ def apply_presentation_update(
     if result is not None:
         for existing in result.artifacts:
             prev_by_logical.setdefault(existing.name, existing)
+    latest_presentation = get_project_value(db, project.id, f"latest_presentation:{skill}")
+    prev_presentation_by_logical: dict[str, dict[str, Any]] = {}
+    if isinstance(latest_presentation, dict):
+        for item in latest_presentation.get("figures") or []:
+            if isinstance(item, dict) and item.get("artifact"):
+                prev_presentation_by_logical.setdefault(str(item["artifact"]), item)
     lineage_by_logical: dict[str, dict[str, Any]] = {}
     artifact_payloads: list[dict[str, Any]] = []
     for logical, fig, path in rendered:
         p = Path(path)
         sha = hashlib.sha256(p.read_bytes()).hexdigest()
         previous = prev_by_logical.get(logical)
-        previous_id = getattr(previous, "artifact_id", None)
-        previous_checksum = getattr(previous, "checksum", None)
+        previous_presentation = prev_presentation_by_logical.get(logical) or {}
+        previous_id = previous_presentation.get("artifact_id") or getattr(previous, "artifact_id", None)
+        previous_checksum = previous_presentation.get("sha256") or getattr(previous, "checksum", None)
         try:
-            version = int(((getattr(previous, "metadata", None) or {}).get("rerender_version", 0)) or 0) + 1
+            if previous_presentation.get("rerender_version") is not None:
+                version = int(previous_presentation.get("rerender_version") or 0) + 1
+            else:
+                version = int(((getattr(previous, "metadata", None) or {}).get("rerender_version", 0)) or 0) + 1
         except (TypeError, ValueError):
             version = 1
         new_artifact_id = f"art-{uuid.uuid4().hex[:12]}"
@@ -638,84 +655,38 @@ def apply_presentation_update(
         )
 
     all_artifact_payloads: list[dict[str, Any]] = list(artifact_payloads)
-    # Update stored AnalysisResult (same result_id/run_id: the analysis was not rerun).
-    if result is not None:
-        try:
-            from bioa.results.artifact_store import ArtifactStore
-            from bioa.results.models import ArtifactRecord
-
-            by_logical = {logical: (fig, path) for logical, fig, path in rendered}
-            for logical, (fig, path) in by_logical.items():
-                p = Path(path)
-                lineage = lineage_by_logical.get(logical) or {}
-                metadata = {
-                    "skill": skill,
-                    "renderer": fig.renderer,
-                    "rerendered": True,
-                    "analysis_rerun": False,
-                    "style": style_summary,
-                    "artifact_id": lineage.get("artifact_id"),
-                    "parent_result_id": result.result_id,
-                    "source_result_id": result.result_id,
-                    "source_run_id": run_id,
-                    "previous_artifact_id": lineage.get("previous_artifact_id"),
-                    "previous_checksum": lineage.get("previous_checksum"),
-                    "rerender_version": lineage.get("rerender_version", 1),
-                    "lineage": lineage,
-                }
-                rec = None
-                rec_index = None
-                for idx, existing in enumerate(result.artifacts):
-                    if existing.name == logical:
-                        rec = existing
-                        rec_index = idx
-                        break
-                if rec is not None:
-                    metadata["previous_checksum"] = (
-                        metadata.get("previous_checksum") or rec.checksum
-                    )
-                    metadata["previous_artifact_id"] = (
-                        metadata.get("previous_artifact_id") or rec.artifact_id
-                    )
-                new_rec = ArtifactRecord.from_file(
-                    logical,
-                    p,
-                    kind="figure",
-                    parent_result_id=result.result_id,
-                    metadata=metadata,
-                    checksum=hashlib.sha256(p.read_bytes()).hexdigest(),
-                )
-                if lineage.get("artifact_id"):
-                    new_rec.artifact_id = lineage["artifact_id"]
-                if rec_index is not None:
-                    result.artifacts[rec_index] = new_rec
-                else:
-                    result.artifacts.append(new_rec)
-            result.parameters = new_params
-            result.summary = new_summary
-            prov = dict(result.provenance or {})
-            updates = list(prov.get("presentation_updates") or [])
-            updates.append({
-                "task_id": task.id,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
-                "analysis_rerun": False,
-                "source_result_id": result.result_id,
-                "source_run_id": run_id,
-                "style": style_summary,
-                "figures": [a["path"] for a in artifact_payloads],
-                "artifact_ids": [a.get("artifact_id") for a in artifact_payloads],
-                "lineage": [a.get("lineage") for a in artifact_payloads],
-            })
-            prov["presentation_updates"] = updates
-            result.provenance = prov
-            store = ArtifactStore(Path(settings.data_dir) / "workspaces" / project.id)
-            store.save_result(result)
-        except Exception:
-            logger.exception("failed to update stored AnalysisResult metadata")
+    # AnalysisResult is immutable (ADR-001): never write presentation state back
+    # into the stored scientific result.  Record the update as a separate
+    # provenance row; project memory + DB artifact rows carry current figure
+    # state for follow-up turns.
+    presentation_payload = {
+        "task_id": task.id,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "analysis_rerun": False,
+        "source_result_id": result_id,
+        "source_run_id": run_id,
+        "result_id": result_id,
+        "run_id": run_id,
+        "skill": skill,
+        "style": style_summary,
+        "figures": [a["path"] for a in artifact_payloads],
+        "artifact_ids": [a.get("artifact_id") for a in artifact_payloads],
+        "lineage": [a.get("lineage") for a in artifact_payloads],
+        "parameters": new_params,
+    }
+    db.add(
+        ProvenanceRecord(
+            task_id=task.id,
+            record_type="presentation_update",
+            payload_json=presentation_payload,
+        )
+    )
+    db.flush()
 
     if result is not None and getattr(result, "artifacts", None):
         # The response must describe the complete current artifact set: the
-        # re-rendered figures plus unchanged tables/summaries from the result.
+        # re-rendered figures plus unchanged tables/summaries from the
+        # immutable result.
         rendered_by_name = {item["artifact"]: item for item in artifact_payloads}
         type_to_kind = {
             "TABLE": "table",
@@ -728,15 +699,15 @@ def apply_presentation_update(
             "OTHER": "other",
         }
         merged: list[dict[str, Any]] = []
+        emitted: set[str] = set()
         for rec in result.artifacts:
+            rendered_item = rendered_by_name.get(rec.name)
+            if rendered_item is not None:
+                merged.append(dict(rendered_item))
+                emitted.add(rec.name)
+                continue
             path = Path(str(rec.file_path))
             if not path.is_file():
-                continue
-            rendered = rendered_by_name.get(rec.name)
-            if rendered is not None:
-                entry = dict(rendered)
-                entry["artifact_id"] = rec.artifact_id or entry.get("artifact_id")
-                merged.append(entry)
                 continue
             atype = getattr(rec, "artifact_type", None)
             atype_val = getattr(atype, "value", str(atype or "OTHER"))
@@ -752,6 +723,9 @@ def apply_presentation_update(
                     "analysis_rerun": False,
                 }
             )
+        for logical, item in rendered_by_name.items():
+            if logical not in emitted:
+                merged.append(dict(item))
         if merged:
             all_artifact_payloads = merged
 

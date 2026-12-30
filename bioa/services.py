@@ -33,7 +33,8 @@ from bioa.agent.project_chat import ProjectChatResult, handle_project_chat
 from bioa.core.config import Settings, get_settings
 from bioa.core.logging import setup_logging
 from bioa.db import base as db_base
-from bioa.db.base import Base, configure_database
+from bioa.db.base import configure_database
+from bioa.db.migrations import migrate_database
 from bioa.db.models import (
     AnalysisPlan,
     ApprovalRecord,
@@ -129,7 +130,7 @@ def init_runtime(settings: Settings | None = None) -> Settings:
     if cfg.env != "test":
         setup_logging(cfg.log_level, os.path.join(cfg.data_dir, "logs"))
     configure_database(cfg)
-    Base.metadata.create_all(db_base.engine)
+    migrate_database(db_base.engine)
     return cfg
 
 

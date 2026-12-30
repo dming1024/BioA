@@ -110,12 +110,102 @@ class SkillContext:
 
 
 def contract_hash(contract: SkillContract) -> str:
+    """Legacy contract hash: bare SHA-256 hex of ``skill.md`` bytes (unchanged)."""
     try:
         return hashlib.sha256(contract.path.read_bytes()).hexdigest()
     except OSError:
         return hashlib.sha256(
             json.dumps({"name": contract.name, "version": contract.version}).encode()
         ).hexdigest()
+
+
+def entrypoint_hash(contract: SkillContract) -> str:
+    """SHA-256 of the declared entrypoint file, in ``sha256:<hex>`` format."""
+    entry = contract.dir / contract.entrypoint.file
+    try:
+        digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+    except OSError:
+        digest = hashlib.sha256(
+            f"missing-entrypoint:{contract.entrypoint.file}".encode("utf-8")
+        ).hexdigest()
+    return f"sha256:{digest}"
+
+
+_PACKAGE_HASH_INCLUDE_ROOTS: tuple[str, ...] = ("lib", "resources")
+_PACKAGE_HASH_EXCLUDED_DIRS = frozenset(
+    {"__pycache__", ".git", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+_PACKAGE_HASH_EXCLUDED_SUFFIXES = (
+    ".pyc", ".pyo", ".tmp", ".swp", ".swo", ".bak", "~",
+)
+
+
+def _package_hash_path_excluded(rel_parts: tuple[str, ...], name: str) -> bool:
+    if any(part in _PACKAGE_HASH_EXCLUDED_DIRS for part in rel_parts):
+        return True
+    if name.startswith("."):
+        return True
+    return name.endswith(_PACKAGE_HASH_EXCLUDED_SUFFIXES)
+
+
+def package_hash(contract: SkillContract) -> str:
+    """Deterministic SHA-256 over contract + executable/library/resources files.
+
+    Inclusion rules (all paths relative to the Skill package directory):
+
+    * the ``skill.md`` contract file;
+    * the declared entrypoint file;
+    * every regular file recursively under ``lib/`` and ``resources/``
+      (static resources that can affect scientific output, e.g. GMT gene sets).
+
+    Exclusion rules:
+
+    * top-level trees other than the contract/entrypoint/``lib``/``resources``
+      are excluded by allow-list, including ``validation/`` (reports, fixtures,
+      expected results), ``tests/``, ``fixtures/``, ``expected/`` and generated
+      output directories such as ``outputs/``;
+    * within included roots, cache directories (``__pycache__``, ``.git``,
+      ``.pytest_cache``, ``.mypy_cache``, ``.ruff_cache``), hidden files
+      (leading ``.``), and temporary/compiled files (``.pyc``, ``.pyo``,
+      ``.tmp``, ``.swp``, ``.swo``, ``.bak``, ``~``) are skipped.
+
+    Returns ``sha256:<hex>``.  Changing a Skill implementation or one of its
+    static resources therefore invalidates existing validation reports.
+    """
+    digest = hashlib.sha256()
+    files: dict[str, Path] = {}
+    try:
+        files[contract.path.relative_to(contract.dir).as_posix()] = contract.path
+    except ValueError:
+        files[contract.path.name] = contract.path
+    entry = contract.dir / contract.entrypoint.file
+    try:
+        files[entry.relative_to(contract.dir).as_posix()] = entry
+    except ValueError:
+        pass
+    for root_name in _PACKAGE_HASH_INCLUDE_ROOTS:
+        root_dir = contract.dir / root_name
+        if not root_dir.is_dir():
+            continue
+        for path in sorted(p for p in root_dir.rglob("*") if p.is_file()):
+            try:
+                rel_path = path.relative_to(contract.dir)
+            except ValueError:
+                continue
+            if _package_hash_path_excluded(rel_path.parts, path.name):
+                continue
+            files[rel_path.as_posix()] = path
+    for rel in sorted(files):
+        path = files[rel]
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        try:
+            file_digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            file_digest = "missing"
+        digest.update(file_digest.encode("ascii"))
+        digest.update(b"\n")
+    return f"sha256:{digest.hexdigest()}"
 
 
 def validate_contract(contract: SkillContract) -> list[str]:
