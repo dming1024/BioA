@@ -2,7 +2,8 @@
 
 - **Status:** Accepted (WP0, 2026-12-29); extended with WP2-A visualization
   persistence, WP2-B operation model/intent schema, WP2-C1 Volcano MVP and
-  WP2-C2 PCA (2026-12-30)
+  WP2-C2 PCA (2026-12-30), including the WP2-C2 final-review fix wave
+  (deterministic PCA eigen computation and shared xlsx-capable table reader)
 - **Context:** BioA 2.0 specification §3.3, §6; baseline audit
   `docs/engineering/BIOA_2_BASELINE.md` §4, §5.
 
@@ -115,7 +116,8 @@ contract without changing the AnalysisResult store or `bioa/presentation/`.
    orphan cleanup), operation/intent taxonomy/spec patches (added in WP2-B,
    see below), or agent/TUI/history/export routing (WP2-D). Staged filesystem
    publication and renderers were planned for **WP2-C1** (Volcano MVP,
-   implemented below). WP2-C2/C3 and WP2-D have not started. Existing
+   implemented below). At the WP2-A stage, WP2-C2/C3 and WP2-D had not
+   started (WP2-C2 is now implemented below). Existing
    `bioa/presentation/rerender.py` behavior is unchanged.
 
 ## WP2-B — Operation model, intent schema and spec patches
@@ -233,8 +235,9 @@ invocation.
    implemented in WP2-C1 below; agent/TUI routing remains WP2-D.
 6. **Out of scope / later work:** WP2-B does not implement renderers, data
    adapters, staged publication, version creation from intents or
-   agent/TUI/routing of control intents. WP2-C2/C3 and WP2-D have not started
-   (WP2-C1 is tracked below); `bioa/presentation/rerender.py`,
+   agent/TUI/routing of control intents. At the WP2-B stage, WP2-C2/C3 and
+   WP2-D had not started (WP2-C1 and WP2-C2 are tracked below);
+   `bioa/presentation/rerender.py`,
    `project_chat.py`, `AnalysisResult` schema, scientific code and
    DB/migrations are unchanged.
 
@@ -364,7 +367,8 @@ the AnalysisResult store, scientific code, DB schema/migrations or invoking R.
      `VisualizationPublicationError` with a clear message and removes any
      partial export files newly produced by that call.
    - Out of scope: agent/TUI/export routing, other chart adapters, phase5/R
-     flows. **WP2-C2 (PCA), WP2-C3 (enrichment) and WP2-D have not started.**
+     flows. At the WP2-C1 stage, **WP2-C2 (PCA), WP2-C3 (enrichment) and
+     WP2-D had not started** (WP2-C2 is now implemented below).
 
 ## WP2-C2 — PCA (adapter/registry, confirmed group provenance, renderer, service flow)
 
@@ -397,11 +401,15 @@ source artifacts, `AnalysisResult`, DB schema/migrations or invoking R.
      may drive colors or filters. `unconfirmed`/`absent`/`invalid` never color
      samples or apply filters, and `filters.display_only.groups` requires
      confirmed status or validation fails.
-   - Group/matrix tables are read by a local stdlib reader (CSV/TSV/TXT/gzip
-     and XLSX/XLSM via `zipfile` + `ElementTree`; UTF-16/UTF-8/GB18030/Latin-1;
-     sample aliases `sample`/`sample_id`/`样本`, group aliases
+   - Group/matrix tables are read by a single shared local stdlib reader in
+     `data.py` (CSV/TSV/TXT/gzip and XLSX/XLSM via `zipfile` + `ElementTree`;
+     UTF-16/UTF-8/GB18030/Latin-1; sample aliases
+     `sample`/`sample_id`/`样本`, group aliases
      `group`/`group_name`/`condition`/`分组`, optional `sample_column` /
-     `group_column`). It preserves Volcano xlsx support and introduces no
+     `group_column`). Both the adapters and service-side group-provenance
+     resolution (group table and matrix header coverage check) reuse this same
+     reader, so XLSX/XLSM matrices or group tables resolve confirmed groups
+     identically; it preserves Volcano xlsx support and introduces no
      `bioa.data`, agent, UI or R dependency.
 2. **PcaAdapter and registry** (`data.py`, `registry.py`):
    - `PcaAdapter` requires at least 2 sample columns and 2 numeric feature
@@ -428,9 +436,19 @@ source artifacts, `AnalysisResult`, DB schema/migrations or invoking R.
      `extra_metadata` is merged without overwriting existing renderer metadata
      keys. Metadata records `group_assignments`, `group_colors`,
      `highlight_samples` and `show_labels`.
-   - PCA math/power iteration is unchanged; the known pre-existing PCA
-     power-iteration zero-variance numeric quirk is preserved (regression
-     tested, not fixed here).
+   - PCA preprocessing remains log2(x+1), per-feature mean centering and
+     sample covariance; the covariance eigenpairs are computed with a
+     deterministic symmetric Jacobi eigensolver (descending eigenvalues,
+     deterministic tie-break and canonical eigenvector sign), so variable input
+     yields non-zero PC1/PC2 variance explained and non-coincident coordinates
+     while repeated renders stay byte-identical. Truly constant input remains
+     zero-variance/zero-centered.
+   - **Final-review fix (2026-12-30, commit `9958e3a`):** the earlier
+     uniform-start power iteration (whose start vector was orthogonal to every
+     centered covariance row, forcing all coordinates/variance to zero) was
+     replaced by the deterministic Jacobi solver above; the earlier
+     "preserve zero-variance" ruling is superseded. AnalysisResult schema and
+     scientific analysis/R pipelines are unchanged.
 4. **PCA patch allowlist and intent patterns** (`models.py`, `validators.py`,
    `operations.py`, `intent.py`):
    - Patch paths: `filters.display_only.groups` (non-empty deduped list,
@@ -472,6 +490,34 @@ source artifacts, `AnalysisResult`, DB schema/migrations or invoking R.
      and PCA service/export flows are complete. **WP2-C3 (enrichment dot plot)
      and WP2-D have not started.** Existing Volcano behavior remains
      compatible.
+6. **Final-review fix wave (2026-12-30, commit `9958e3a`):**
+   - **Critical — deterministic PCA eigen computation:** `PCARenderer` no
+     longer uses the uniform-start power iteration (the uniform vector is
+     orthogonal to every mean-centered covariance row, so `Cov @ 1 = 0` gave
+     `lam1 = lam2 = 0`, all-zero coordinates and 0.0% variance on every PCA
+     map). `_symmetric_eigen` now runs a deterministic symmetric Jacobi
+     eigendecomposition with descending eigenvalue order, deterministic
+     tie-breaking and canonical eigenvector signs; variable input yields
+     non-zero PC1/PC2 variance and coordinates, repeated renders are
+     byte-identical, and constant input remains the explicit zero-variance
+     path. Renderer parameters/metadata/backcompat contracts are unchanged.
+   - **Important — shared xlsx-capable table reader:** `service.py` removed its
+     duplicate CSV-only `_read_local_table` and imports the shared reader from
+     `data.py`, so service group-provenance resolution (group table read and
+     matrix header coverage check) handles XLSX/XLSM matrices and group tables
+     the same way as the adapters and `bioa/agent/dataset_flow.py`. XLSX/XLSM
+     matrices with confirmed CSV groups and CSV matrices with confirmed XLSX
+     group tables now resolve to `group.status == "confirmed"` with colors and
+     filters enabled. No `bioa.agent`/`bioa.ui`/`bioa.data` import boundary
+     changes.
+   - Tests updated/added in `tests/test_wp2_pca.py` (28 → 31):
+     non-zero variance/coordinates and deterministic repeated rendering
+     (`test_pca_renderer_preserves_variance_coordinates_and_backcompat`),
+     two-sample 100% PC1 plus constant-matrix zero-variance edge case
+     (`test_pca_renderer_eigen_computation_variance_and_zero_variance_edge`),
+     and service-level confirmed-group resolution for xlsx matrix + CSV group
+     and CSV matrix + xlsx group. Existing renderer/adapter/publication
+     contracts and Volcano xlsx support remain green.
 
 ## Consequences
 
@@ -495,7 +541,9 @@ source artifacts, `AnalysisResult`, DB schema/migrations or invoking R.
 - WP2-C2 extends the same pipelines to PCA: group coloring/filters are
   available only for DatasetSpec-confirmed group metadata and fail closed for
   `unconfirmed`/`absent`/`invalid` states; publication and regeneration are
-  chart-aware while Volcano behavior and PCA math stay unchanged. WP2-C3
+  chart-aware while Volcano behavior remains compatible. The PCA renderer uses
+  deterministic eigen computation (fixing the prior zero-variance quirk)
+  without changing AnalysisResult schema or scientific pipelines. WP2-C3
   (enrichment) and WP2-D (agent/TUI/history/export routing) remain future
   work.
 
@@ -557,13 +605,20 @@ source artifacts, `AnalysisResult`, DB schema/migrations or invoking R.
   DatasetSpec root containment and chart-aware create/apply/restore/
   regenerate source validation); `bioa/presentation/renderers/pca.py` (group
   colors/legend, highlight samples, show_labels, extra metadata).
-- Tests: `tests/test_wp2_pca.py` (28 tests: registry, adapter structure/
+- WP2-C2 final-review fix wave (`9958e3a`):
+  `bioa/presentation/renderers/pca.py` (deterministic Jacobi eigen computation
+  replacing `_power_iteration`), `bioa/visualization/service.py` (shared
+  `data._read_local_table`; duplicate CSV-only reader removed),
+  `tests/test_wp2_pca.py` (28 → 31 tests), and this ADR/memo documentation.
+- Tests: `tests/test_wp2_pca.py` (31 tests: registry, adapter structure/
   counts/groups filter, matrix artifact and `input:<key>` source resolution,
   confirmed group gate across confirmed/unconfirmed/absent/invalid and
-  DatasetSpec root containment, xlsx table reader preservation, renderer
-  backward compatibility/group coloring/highlights/labels/extra metadata,
-  service create/apply/restore/regenerate/export flows, immutability, stale
-  source rejection and no-R flow), `tests/test_wp2_operations.py` (90 tests,
+  DatasetSpec root containment, xlsx table reader preservation plus
+  service-level xlsx matrix/group resolution, non-zero PCA
+  variance/coordinates/deterministic rendering, renderer backward
+  compatibility/group coloring/highlights/labels/extra metadata, service
+  create/apply/restore/regenerate/export flows, immutability, stale source
+  rejection and no-R flow), `tests/test_wp2_operations.py` (90 tests,
   including PCA annotation/filter schema, patch allowlist/validation and
   intent parser coverage); `tests/test_wp2_volcano_mvp.py` updated for the
   second registered chart type.
