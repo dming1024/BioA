@@ -35,6 +35,17 @@ from bioa.visualization.models import (
     new_version_id,
     new_visualization_id,
 )
+from bioa.visualization.operations import (
+    ANALYSIS_OPERATIONS,
+    COMPATIBLE_CHART_CONVERSIONS,
+    EXECUTABLE_OPERATIONS,
+    VisualizationControl,
+    VisualizationOperation,
+    allowed_patch_paths,
+    apply_patch,
+    is_executable_operation,
+    validate_patch,
+)
 from bioa.visualization.validators import (
     VisualizationSpecError,
     ensure_valid_spec,
@@ -43,6 +54,9 @@ from bioa.visualization.validators import (
 )
 
 __all__ = [
+    "ANALYSIS_OPERATIONS",
+    "COMPATIBLE_CHART_CONVERSIONS",
+    "EXECUTABLE_OPERATIONS",
     "LEGACY_VISUAL_METADATA_FORMAT",
     "LegacyVisualMetadata",
     "SUPPORTED_CHART_TYPES",
@@ -51,11 +65,13 @@ __all__ = [
     "RendererConfig",
     "VisualizationAnnotations",
     "VisualizationChartTypeMismatchError",
+    "VisualizationControl",
     "VisualizationDataIntegrityError",
     "VisualizationDataRef",
     "VisualizationError",
     "VisualizationFilters",
     "VisualizationNotFoundError",
+    "VisualizationOperation",
     "VisualizationOwnershipError",
     "VisualizationPatchError",
     "VisualizationSpec",
@@ -63,11 +79,15 @@ __all__ = [
     "VisualizationStaleError",
     "VisualizationValidationError",
     "VisualizationVersionConflictError",
+    "allowed_patch_paths",
+    "apply_patch",
     "ensure_valid_spec",
+    "is_executable_operation",
     "legacy_metadata_to_spec",
     "load_legacy_visual_metadata",
     "new_version_id",
     "new_visualization_id",
     "spec_issues",
+    "validate_patch",
     "validate_visualization_spec",
 ]
