@@ -3,16 +3,32 @@
 ``visualization_versions`` rows are insert-only: this module exposes create and
 read helpers only, never update or delete APIs.  The only mutable state is the
 ``visualizations`` current-version pointer and ``updated_at`` timestamp.
+
+Write helpers serialize per-visualization writers with a process-local thread
+lock and, when ``lock_root`` is supplied, an exclusive ``flock`` lock file for
+cross-process coordination.  Each write owns a short SQLite ``BEGIN IMMEDIATE``
+transaction (pending caller session transactions are rolled back first) so
+version numbering and the current-version pointer stay consistent.  Rendering
+must happen outside these functions before persistence.
 """
 
 from __future__ import annotations
 
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
+
+try:  # pragma: no cover - exercised indirectly on POSIX systems
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from bioa.db.models import (
     Project,
@@ -37,8 +53,84 @@ from bioa.visualization.validators import (
 )
 
 
+_ROOT_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+_SQLITE_BUSY_RETRIES = 20
+_SQLITE_BUSY_DELAY_SECONDS = 0.05
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+@contextmanager
+def visualization_write_lock(
+    visualization_id: str, lock_root: str | Path | None = None
+) -> Iterator[None]:
+    """Serialize writes for one visualization.
+
+    A process-local thread lock always serializes writers in this process.  If
+    ``lock_root`` is provided and ``fcntl`` is available, an exclusive
+    ``flock`` on ``<lock_root>/.viz_<visualization_id>.lock`` extends the
+    guarantee across processes.  With ``lock_root=None``, or on platforms
+    without ``fcntl``, only the in-process guarantee is provided.
+    """
+    with _ROOT_LOCKS_GUARD:
+        thread_lock = _THREAD_LOCKS.get(visualization_id)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _THREAD_LOCKS[visualization_id] = thread_lock
+    with thread_lock:
+        if lock_root is None or fcntl is None:
+            yield
+            return
+        root = Path(lock_root)
+        root.mkdir(parents=True, exist_ok=True)
+        lock_path = root / f".viz_{visualization_id}.lock"
+        with open(lock_path, "a+b") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _is_sqlite_busy_error(exc: OperationalError) -> bool:
+    message = str(getattr(exc, "orig", exc)).lower()
+    return "locked" in message or "busy" in message
+
+
+@contextmanager
+def _short_write_transaction(db: Session) -> Iterator[None]:
+    """Run the block inside a short SQLite ``BEGIN IMMEDIATE`` transaction.
+
+    Write helpers own their transaction: any pre-existing session transaction
+    is rolled back first, the SQLite write lock is acquired with ``BEGIN
+    IMMEDIATE``, and the transaction is committed or rolled back before
+    returning.  Callers must not rely on pending uncommitted session state
+    being preserved across a repository write.
+    """
+    if db.in_transaction():
+        db.rollback()
+    for attempt in range(_SQLITE_BUSY_RETRIES):
+        try:
+            db.execute(text("BEGIN IMMEDIATE"))
+            break
+        except OperationalError as exc:
+            db.rollback()
+            if (
+                not _is_sqlite_busy_error(exc)
+                or attempt == _SQLITE_BUSY_RETRIES - 1
+            ):
+                raise
+            time.sleep(_SQLITE_BUSY_DELAY_SECONDS)
+    try:
+        yield
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
 
 
 def _validate_spec(spec: VisualizationSpec | dict[str, Any]) -> VisualizationSpec:
@@ -66,60 +158,65 @@ def create_visualization(
     version_id: str | None = None,
     lock_root: str | Path | None = None,
 ) -> tuple[Visualization, VisualizationVersion]:
-    """Create a visualization with its immutable version 1 and commit atomically."""
-    del lock_root  # concurrency control is added by the follow-up task
+    """Create a visualization with its immutable version 1 and commit atomically.
+
+    Owns a short ``BEGIN IMMEDIATE`` transaction; pending session work is
+    rolled back first.
+    """
     parsed_spec = _validate_spec(spec)
     normalized_operation = _require_operation(operation)
 
-    if db.get(Project, project_id) is None:
-        raise VisualizationOwnershipError(f"project not found: {project_id}")
-
     visualization_id = parsed_spec.visualization_id
-    if db.get(Visualization, visualization_id) is not None:
-        raise VisualizationValidationError(
-            f"visualization already exists: {visualization_id}"
-        )
-
     resolved_version_id = version_id or new_version_id()
-    if db.get(VisualizationVersion, resolved_version_id) is not None:
-        raise VisualizationValidationError(
-            f"visualization version already exists: {resolved_version_id}"
-        )
-
     spec_json = parsed_spec.model_dump(mode="json")
-    visualization = Visualization(
-        id=visualization_id,
-        project_id=project_id,
-        analysis_result_id=parsed_spec.analysis_result_id,
-        chart_type=parsed_spec.chart_type,
-        current_version_id=resolved_version_id,
-        current_version_number=1,
-    )
-    version = VisualizationVersion(
-        id=resolved_version_id,
-        visualization_id=visualization_id,
-        version_number=1,
-        parent_version_id=None,
-        operation=normalized_operation,
-        user_request=user_request,
-        spec_json=spec_json,
-        renderer_metadata_json=renderer_metadata,
-        output_artifact_refs_json=output_artifact_refs,
-    )
+    visualization: Visualization | None = None
+    version: VisualizationVersion | None = None
     try:
-        db.add(visualization)
-        db.add(version)
-        db.flush()
-        db.commit()
+        with visualization_write_lock(visualization_id, lock_root):
+            with _short_write_transaction(db):
+                db.expire_all()
+                if db.get(Project, project_id) is None:
+                    raise VisualizationOwnershipError(
+                        f"project not found: {project_id}"
+                    )
+                if db.get(Visualization, visualization_id) is not None:
+                    raise VisualizationValidationError(
+                        f"visualization already exists: {visualization_id}"
+                    )
+                if db.get(VisualizationVersion, resolved_version_id) is not None:
+                    raise VisualizationValidationError(
+                        f"visualization version already exists: {resolved_version_id}"
+                    )
+                visualization = Visualization(
+                    id=visualization_id,
+                    project_id=project_id,
+                    analysis_result_id=parsed_spec.analysis_result_id,
+                    chart_type=parsed_spec.chart_type,
+                    current_version_id=resolved_version_id,
+                    current_version_number=1,
+                )
+                version = VisualizationVersion(
+                    id=resolved_version_id,
+                    visualization_id=visualization_id,
+                    version_number=1,
+                    parent_version_id=None,
+                    operation=normalized_operation,
+                    user_request=user_request,
+                    spec_json=spec_json,
+                    renderer_metadata_json=renderer_metadata,
+                    output_artifact_refs_json=output_artifact_refs,
+                )
+                db.add(visualization)
+                db.add(version)
+                db.flush()
+                db.refresh(visualization)
+                db.refresh(version)
     except IntegrityError as exc:
         detail = str(exc.orig)
-        db.rollback()
         raise VisualizationValidationError(
             f"visualization {visualization_id} conflicts with existing records: {detail}"
         ) from exc
-    except Exception:
-        db.rollback()
-        raise
+    assert visualization is not None and version is not None
     return visualization, version
 
 
@@ -137,98 +234,109 @@ def create_version(
     output_artifact_refs: list[dict[str, Any]] | None = None,
     lock_root: str | Path | None = None,
 ) -> VisualizationVersion:
-    """Append an immutable version and move the visualization's current pointer."""
-    del lock_root  # concurrency control is added by the follow-up task
+    """Append an immutable version and move the visualization's current pointer.
+
+    Serialized with :func:`visualization_write_lock` and executes in a short
+    ``BEGIN IMMEDIATE`` transaction; pending session work is rolled back first.
+    """
     parsed_spec = _validate_spec(spec)
-    visualization = get_visualization(db, visualization_id)
-
-    if parsed_spec.chart_type != visualization.chart_type:
-        raise VisualizationChartTypeMismatchError(
-            f"chart_type mismatch for visualization {visualization_id}: "
-            f"visualization has {visualization.chart_type!r}, "
-            f"spec has {parsed_spec.chart_type!r}"
-        )
-    if parsed_spec.visualization_id != visualization.id:
-        raise VisualizationValidationError(
-            f"spec visualization_id {parsed_spec.visualization_id!r} does not match "
-            f"visualization {visualization.id!r}"
-        )
-    if parsed_spec.analysis_result_id != visualization.analysis_result_id:
-        raise VisualizationValidationError(
-            f"spec analysis_result_id {parsed_spec.analysis_result_id!r} does not match "
-            f"visualization analysis_result_id {visualization.analysis_result_id!r}"
-        )
-
     normalized_operation = _require_operation(operation)
+    spec_json = parsed_spec.model_dump(mode="json")
 
-    current_version_id = visualization.current_version_id
-    current_version_number = visualization.current_version_number
-    if parent_version_id is not None:
-        parent = db.get(VisualizationVersion, parent_version_id)
-        if parent is None or parent.visualization_id != visualization_id:
-            raise VisualizationValidationError(
-                f"parent version {parent_version_id!r} does not belong to "
-                f"visualization {visualization_id!r}"
-            )
-        resolved_parent_id = parent_version_id
-    else:
-        resolved_parent_id = current_version_id
-
-    if (
-        expected_parent_version_id is not None
-        and expected_parent_version_id != current_version_id
-    ):
-        raise VisualizationVersionConflictError(
-            visualization_id,
-            "expected parent version does not match current version",
-            expected_version_number=expected_version_number,
-            actual_version_number=current_version_number,
-            expected_parent_version_id=expected_parent_version_id,
-            actual_parent_version_id=current_version_id,
-        )
-
-    max_number = (
-        db.query(VisualizationVersion.version_number)
-        .filter(VisualizationVersion.visualization_id == visualization_id)
-        .order_by(VisualizationVersion.version_number.desc())
-        .limit(1)
-        .scalar()
-    )
-    next_version_number = int(max_number or 0) + 1
-    if (
-        expected_version_number is not None
-        and expected_version_number != next_version_number
-    ):
-        raise VisualizationVersionConflictError(
-            visualization_id,
-            "expected version number does not match next version number",
-            expected_version_number=expected_version_number,
-            actual_version_number=next_version_number,
-            expected_parent_version_id=expected_parent_version_id,
-            actual_parent_version_id=current_version_id,
-        )
-
-    version = VisualizationVersion(
-        id=new_version_id(),
-        visualization_id=visualization_id,
-        version_number=next_version_number,
-        parent_version_id=resolved_parent_id,
-        operation=normalized_operation,
-        user_request=user_request,
-        spec_json=parsed_spec.model_dump(mode="json"),
-        renderer_metadata_json=renderer_metadata,
-        output_artifact_refs_json=output_artifact_refs,
-    )
+    current_version_id: str | None = None
+    next_version_number: int | None = None
+    version: VisualizationVersion | None = None
     try:
-        db.add(version)
-        db.flush()
-        visualization.current_version_id = version.id
-        visualization.current_version_number = next_version_number
-        visualization.updated_at = _utcnow()
-        db.commit()
+        with visualization_write_lock(visualization_id, lock_root):
+            with _short_write_transaction(db):
+                db.expire_all()
+                visualization = get_visualization(db, visualization_id)
+
+                if parsed_spec.chart_type != visualization.chart_type:
+                    raise VisualizationChartTypeMismatchError(
+                        f"chart_type mismatch for visualization {visualization_id}: "
+                        f"visualization has {visualization.chart_type!r}, "
+                        f"spec has {parsed_spec.chart_type!r}"
+                    )
+                if parsed_spec.visualization_id != visualization.id:
+                    raise VisualizationValidationError(
+                        f"spec visualization_id {parsed_spec.visualization_id!r} does not match "
+                        f"visualization {visualization.id!r}"
+                    )
+                if parsed_spec.analysis_result_id != visualization.analysis_result_id:
+                    raise VisualizationValidationError(
+                        f"spec analysis_result_id {parsed_spec.analysis_result_id!r} does not match "
+                        f"visualization analysis_result_id {visualization.analysis_result_id!r}"
+                    )
+
+                current_version_id = visualization.current_version_id
+                current_version_number = visualization.current_version_number
+                if parent_version_id is not None:
+                    parent = db.get(VisualizationVersion, parent_version_id)
+                    if parent is None or parent.visualization_id != visualization_id:
+                        raise VisualizationValidationError(
+                            f"parent version {parent_version_id!r} does not belong to "
+                            f"visualization {visualization_id!r}"
+                        )
+                    resolved_parent_id = parent_version_id
+                else:
+                    resolved_parent_id = current_version_id
+
+                if (
+                    expected_parent_version_id is not None
+                    and expected_parent_version_id != current_version_id
+                ):
+                    raise VisualizationVersionConflictError(
+                        visualization_id,
+                        "expected parent version does not match current version",
+                        expected_version_number=expected_version_number,
+                        actual_version_number=current_version_number,
+                        expected_parent_version_id=expected_parent_version_id,
+                        actual_parent_version_id=current_version_id,
+                    )
+
+                max_number = (
+                    db.query(VisualizationVersion.version_number)
+                    .filter(VisualizationVersion.visualization_id == visualization_id)
+                    .order_by(VisualizationVersion.version_number.desc())
+                    .limit(1)
+                    .scalar()
+                )
+                next_version_number = int(max_number or 0) + 1
+                if (
+                    expected_version_number is not None
+                    and expected_version_number != next_version_number
+                ):
+                    raise VisualizationVersionConflictError(
+                        visualization_id,
+                        "expected version number does not match next version number",
+                        expected_version_number=expected_version_number,
+                        actual_version_number=next_version_number,
+                        expected_parent_version_id=expected_parent_version_id,
+                        actual_parent_version_id=current_version_id,
+                    )
+
+                version = VisualizationVersion(
+                    id=new_version_id(),
+                    visualization_id=visualization_id,
+                    version_number=next_version_number,
+                    parent_version_id=resolved_parent_id,
+                    operation=normalized_operation,
+                    user_request=user_request,
+                    spec_json=spec_json,
+                    renderer_metadata_json=renderer_metadata,
+                    output_artifact_refs_json=output_artifact_refs,
+                )
+                db.add(version)
+                db.flush()
+                visualization.current_version_id = version.id
+                visualization.current_version_number = next_version_number
+                visualization.updated_at = _utcnow()
+                db.flush()
+                db.refresh(version)
+                db.refresh(visualization)
     except IntegrityError as exc:
         detail = str(exc.orig)
-        db.rollback()
         raise VisualizationVersionConflictError(
             visualization_id,
             f"version constraint conflict while creating version "
@@ -238,9 +346,7 @@ def create_version(
             expected_parent_version_id=expected_parent_version_id,
             actual_parent_version_id=current_version_id,
         ) from exc
-    except Exception:
-        db.rollback()
-        raise
+    assert version is not None
     return version
 
 
@@ -322,48 +428,54 @@ def restore_version(
     version_id_or_number: str | int,
     lock_root: str | Path | None = None,
 ) -> VisualizationVersion:
-    """Point the visualization at an existing version without touching history."""
-    del lock_root  # concurrency control is added by the follow-up task
-    visualization = get_visualization(db, visualization_id)
+    """Point the visualization at an existing version without touching history.
 
-    if isinstance(version_id_or_number, bool):
-        raise VisualizationValidationError(
-            "version_id_or_number must be a version id or version number"
-        )
-    if isinstance(version_id_or_number, int):
-        target = (
-            db.query(VisualizationVersion)
-            .filter(
-                VisualizationVersion.visualization_id == visualization_id,
-                VisualizationVersion.version_number == version_id_or_number,
-            )
-            .one_or_none()
-        )
-        if target is None:
-            raise VisualizationValidationError(
-                f"version number {version_id_or_number} does not belong to "
-                f"visualization {visualization_id!r}"
-            )
-    elif isinstance(version_id_or_number, str):
-        target = db.get(VisualizationVersion, version_id_or_number)
-        if target is None or target.visualization_id != visualization_id:
-            raise VisualizationValidationError(
-                f"version {version_id_or_number!r} does not belong to "
-                f"visualization {visualization_id!r}"
-            )
-    else:
-        raise VisualizationValidationError(
-            "version_id_or_number must be a version id or version number"
-        )
+    Serialized with :func:`visualization_write_lock` and executes in a short
+    ``BEGIN IMMEDIATE`` transaction; pending session work is rolled back first.
+    """
+    target: VisualizationVersion | None = None
+    with visualization_write_lock(visualization_id, lock_root):
+        with _short_write_transaction(db):
+            db.expire_all()
+            visualization = get_visualization(db, visualization_id)
 
-    try:
-        visualization.current_version_id = target.id
-        visualization.current_version_number = target.version_number
-        visualization.updated_at = _utcnow()
-        db.commit()
-    except Exception:
-        db.rollback()
-        raise
+            if isinstance(version_id_or_number, bool):
+                raise VisualizationValidationError(
+                    "version_id_or_number must be a version id or version number"
+                )
+            if isinstance(version_id_or_number, int):
+                target = (
+                    db.query(VisualizationVersion)
+                    .filter(
+                        VisualizationVersion.visualization_id == visualization_id,
+                        VisualizationVersion.version_number == version_id_or_number,
+                    )
+                    .one_or_none()
+                )
+                if target is None:
+                    raise VisualizationValidationError(
+                        f"version number {version_id_or_number} does not belong to "
+                        f"visualization {visualization_id!r}"
+                    )
+            elif isinstance(version_id_or_number, str):
+                target = db.get(VisualizationVersion, version_id_or_number)
+                if target is None or target.visualization_id != visualization_id:
+                    raise VisualizationValidationError(
+                        f"version {version_id_or_number!r} does not belong to "
+                        f"visualization {visualization_id!r}"
+                    )
+            else:
+                raise VisualizationValidationError(
+                    "version_id_or_number must be a version id or version number"
+                )
+
+            visualization.current_version_id = target.id
+            visualization.current_version_number = target.version_number
+            visualization.updated_at = _utcnow()
+            db.flush()
+            db.refresh(target)
+            db.refresh(visualization)
+    assert target is not None
     return target
 
 
