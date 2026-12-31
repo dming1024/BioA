@@ -38,31 +38,45 @@ from bioa.data.preprocessing import (
 from bioa.data.profiles import DataProfile, get_profile, list_profiles, profile_names
 from bioa.data.profiler import DataProfiler, ProfileResult
 from bioa.data.remediation import remediation_advice
+from bioa.data.understanding import (
+    SCHEMA_VERSION as UNDERSTANDING_SCHEMA_VERSION,
+    Confidence,
+    DataUnderstandingResult,
+    FileUnderstanding,
+    build_data_understanding,
+    inspect_file_understanding,
+)
 from bioa.data.validator import ValidationReport, validate_dataset_spec
 
 __all__ = [
     "COLUMN_CLARIFICATION_SCHEMA",
     "COLUMN_MAPPING_SCHEMA",
     "ClarificationQuestion",
+    "Confidence",
     "DataAdapter",
     "DataInterviewer",
     "DataProfile",
     "DataProfiler",
     "DataSemanticError",
+    "DataUnderstandingResult",
     "DatasetSpec",
     "FieldStatus",
+    "FileUnderstanding",
     "InputRole",
+    "UNDERSTANDING_SCHEMA_VERSION",
     "ProfileResult",
     "ValidationReport",
     "analyze_input_columns",
     "apply_column_mapping",
     "apply_sample_selection",
+    "build_data_understanding",
     "build_selection_scope",
     "clarification_state",
     "collect_input_columns",
     "format_column_clarification_question",
     "format_subset_requirement_message",
     "get_profile",
+    "inspect_file_understanding",
     "inspect_input_roles",
     "list_profiles",
     "normalize_column_mapping",

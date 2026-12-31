@@ -1,0 +1,232 @@
+schema_version: bioa.skill_validation/v1
+skill_name: enrichment_analysis
+skill_version: 0.1.0
+validation_level: L1
+validation_status: validated
+validated_at: '2026-12-30T09:42:48Z'
+contract_hash: sha256:c9fde4b77d72fb0e127e534b87f06b62c03e0b825d70cc5d0ccc2229bf2f6b0e
+entrypoint_hash: sha256:3743842abc196e579ab8ad6dce276ca6fa6259f22573fe22f937e9b1f6982bb7
+package_hash: sha256:54d67f19160d58ff27a335636426212b0a83e5f74ca3eae4c2517632d0d1812e
+test_suite:
+- id: contract
+  status: pass
+  level: L0
+  description: Skill contract parses and exposes entrypoint/inputs/outputs
+  checks:
+  - name: contract_valid
+    passed: true
+    detail: ok
+  - name: entrypoint_exists
+    passed: true
+    detail: lib/analysis.R (exists=True)
+  - name: declared_outputs
+    passed: true
+    detail: n=3
+  - name: declared_inputs
+    passed: true
+    detail: keys=['de_result', 'gene_list', 'gene_sets']
+  details: {}
+- id: l1_functional_execution
+  status: pass
+  level: L1
+  description: Required inputs accepted; Skill executes successfully; declared outputs exist with basic integrity; required
+    output schema and fixture-derived functional invariants hold
+  checks:
+  - name: execution_success
+    passed: true
+    detail: status=SUCCESS exit_code=0
+  - name: artifact_present:enrichment_result
+    passed: true
+    detail: declared path=outputs/enrichment_result.csv
+  - name: artifact_nonempty:enrichment_result
+    passed: true
+    detail: path=outputs/enrichment_result.csv size=243
+  - name: table_columns:enrichment_result
+    passed: true
+    detail: header=['pathway', 'n_genes', 'n_background', 'n_overlap', 'expected', 'fold_enrichment', 'pvalue', 'padj'] missing=[]
+  - name: table_types:enrichment_result
+    passed: true
+    detail: rows=3
+  - name: artifact_present:enrichment_summary
+    passed: true
+    detail: declared path=outputs/enrichment_summary.json
+  - name: artifact_nonempty:enrichment_summary
+    passed: true
+    detail: path=outputs/enrichment_summary.json size=1095
+  - name: json_required_keys:enrichment_summary
+    passed: true
+    detail: missing=[]
+  - name: artifact_present:enrichment_plot
+    passed: true
+    detail: declared path=outputs/enrichment.png
+  - name: artifact_nonempty:enrichment_plot
+    passed: true
+    detail: path=outputs/enrichment.png size=66424
+  - name: figure_integrity:enrichment_plot
+    passed: true
+    detail: path=outputs/enrichment.png size=66424
+  - name: expected_columns:outputs/enrichment_result.csv
+    passed: true
+    detail: missing=[]
+  - name: expected_row_count:outputs/enrichment_result.csv
+    passed: true
+    detail: observed=3 expected=3
+  - name: expected_figure:outputs/enrichment.png
+    passed: true
+    detail: size=66424
+  - name: summary_invariant:direction
+    passed: true
+    detail: observed='up' expected='up'
+  - name: summary_invariant:n_selected_genes
+    passed: true
+    detail: observed=3 expected=3
+  - name: summary_invariant:n_background_genes
+    passed: true
+    detail: observed=30 expected=30
+  - name: summary_invariant:n_pathways_tested
+    passed: true
+    detail: observed=3 expected=3
+  - name: summary_invariant:gene_set_source
+    passed: true
+    detail: observed='gene_sets.gmt' expected='gene_sets.gmt'
+  details: {}
+  duration_s: 6.019
+- id: l1_provenance
+  status: pass
+  level: L1
+  description: Execution emits complete, hash-bound provenance
+  checks:
+  - name: provenance_present
+    passed: true
+    detail: keys=['constraint_verdict', 'contract_path', 'contract_sha256', 'dataset_id', 'duration_s', 'entrypoint', 'environment',
+      'finished_at', 'input_hashes', 'inputs', 'lifecycle', 'llm_model']
+  - name: provenance_version
+    passed: true
+    detail: bioa.skill_provenance/v1
+  - name: provenance_skill_identity
+    passed: true
+    detail: skill='enrichment_analysis' version='0.1.0'
+  - name: provenance_contract_hash
+    passed: true
+    detail: recorded=c9fde4b77d72fb0e127e534b87f06b62c03e0b825d70cc5d0ccc2229bf2f6b0e
+  - name: provenance_params
+    passed: true
+    detail: resolved=['direction', 'gene_set_collection', 'lfc_cutoff', 'max_gene_set_size', 'min_gene_set_size', 'padj_cutoff',
+      'style']
+  - name: provenance_input_hashes
+    passed: true
+    detail: input_hashes=['de_result', 'gene_sets']
+  - name: provenance_output_hashes
+    passed: true
+    detail: output_hashes=['enrichment_plot', 'enrichment_result', 'enrichment_summary']
+  - name: provenance_runtime
+    passed: true
+    detail: 'runtime={''python'': ''3.13.2'', ''platform'': ''Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39'',
+      ''r'': ''Rscript (R) version 4.5.0 (2025-04-11)''}'
+  - name: provenance_timestamps
+    passed: true
+    detail: started_at=2026-12-30T09:42:42.328823+00:00 finished_at=2026-12-30T09:42:48.344409+00:00
+  - name: provenance_lifecycle_completed
+    passed: true
+    detail: stages=['DISCOVERED', 'REGISTERED', 'CONTRACT_VALIDATED', 'INPUT_VALIDATED', 'READY', 'RUNNING', 'OUTPUT_VALIDATION',
+      'COMPLETED']
+  details: {}
+- id: l1_error_handling
+  status: pass
+  level: L1
+  description: Missing/blocked inputs and invalid parameters fail cleanly before analysis
+  checks:
+  - name: precondition_blocks_missing_input
+    passed: true
+    detail: 'status=FAILED errors=precondition require_any_input: 至少需要以下输入之一 [''de_result'', ''gene_list'']'
+  - name: invalid_parameter_rejected
+    passed: true
+    detail: 'status=FAILED errors=unknown param(s): [''__bioa_unknown_param__'']'
+  details: {}
+datasets:
+- id: de_result
+  description: 'checked-in deterministic validation fixture input: DE_result.csv'
+  path: validation/fixtures/input/DE_result.csv
+  sha256: sha256:b93c829cf054773a05db28518e2abf9e8cb1d275e690abb934bed0d6db4a3189
+  provenance: checked-in deterministic synthetic L1 fixture (not an independent real-world dataset; expected invariants derived
+    from fixture design)
+  role: input
+- id: gene_sets
+  description: 'checked-in deterministic validation fixture input: gene_sets.gmt'
+  path: validation/fixtures/input/gene_sets.gmt
+  sha256: sha256:7b28cd1c77c16924e68debb3fd0953e07780ae4b647e3d95941e5724c2290582
+  provenance: checked-in deterministic synthetic L1 fixture (not an independent real-world dataset; expected invariants derived
+    from fixture design)
+  role: input
+- id: expected_results
+  description: independently derived expected results and tolerances
+  path: validation/expected/expected_results.yaml
+  sha256: sha256:8d935955adb30f4ffeb789b4141f9c9f060a25e1c916b09be018d16e87999306
+  provenance: expected invariants derived from the synthetic fixture design, not from Skill output
+  role: expected_results
+expected_results:
+  fixture_id: enrichment_analysis_l1_v1
+  description: Deterministic 30-gene DE result (3 up, 2 down) and 3-pathway GMT; L1 functional fixture only.
+  artifacts:
+  - enrichment_result
+  - enrichment_summary
+  - enrichment_plot
+  summary_file: outputs/enrichment_summary.json
+  summary_invariants:
+    direction: up
+    n_selected_genes: 3
+    n_background_genes: 30
+    n_pathways_tested: 3
+    gene_set_source: gene_sets.gmt
+  table_columns:
+    outputs/enrichment_result.csv:
+    - pathway
+    - n_genes
+    - n_background
+    - n_overlap
+    - expected
+    - fold_enrichment
+    - pvalue
+    - padj
+  table_row_counts:
+    outputs/enrichment_result.csv: 3
+  figure_files:
+  - outputs/enrichment.png
+observed_results:
+  status: SUCCESS
+  artifacts:
+  - enrichment_plot
+  - enrichment_result
+  - enrichment_summary
+  summary_file: outputs/enrichment_summary.json
+  summary_values:
+    direction: up
+    n_selected_genes: 3
+    n_background_genes: 30
+    n_pathways_tested: 3
+    gene_set_source: gene_sets.gmt
+  outputs:
+    enrichment_result:
+      path: outputs/enrichment_result.csv
+      size_bytes: 243
+    enrichment_summary:
+      path: outputs/enrichment_summary.json
+      size_bytes: 1095
+    enrichment_plot:
+      path: outputs/enrichment.png
+      size_bytes: 66424
+  validation_level_label: Functional (L1)
+tolerances:
+  count_invariants: exact
+  figure_integrity: png magic header and size > 1000 bytes
+environment:
+  python_version: 3.13.2
+  platform: Linux-6.6.87.2-microsoft-standard-WSL2-x86_64-with-glibc2.39
+  r_version: Rscript (R) version 4.5.0 (2025-04-11)
+  profile: bioa-transcriptomics
+reviewer:
+  type: automated
+  name: BioA validation suite
+  notes: Automated validation; not a human domain-expert review (L4).
+notes: 'L1 functional validation only: verifies execution, outputs, error handling and provenance; it does not prove statistical
+  correctness.'

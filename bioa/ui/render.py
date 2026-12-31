@@ -214,6 +214,7 @@ def help_renderable() -> Group:
         ("/attach <key>=<path>", "为下一条消息附加输入文件（如 counts=/x.csv）"),
         ("/clear-attach", "清空待发送附件"),
         ("/view [路径|文件名|halfblock|ascii]", "全屏查看分析图片（Kitty/iTerm2/Sixel 原图优先，支持半块/ASCII 回退）"),
+        ("/viz [history|list|restore [版本|previous]|export [svg|png|pdf|tiff]]", "查看/恢复/导出当前可视化图表"),
         ("/terminal", "显示终端能力诊断（图片协议/来源、色彩模式、剪贴板 helper、tmux/SSH）"),
         ("/confirm", "确认并执行待确认的方案"),
         ("/cancel", "取消待确认的方案"),

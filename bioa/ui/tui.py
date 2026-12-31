@@ -59,6 +59,7 @@ from bioa.services import (
     set_output_dir,
     start_background_turn,
     start_session,
+    translate_visualization_slash_command,
 )
 from bioa.ui import render as R
 from bioa.ui.clipboard import (
@@ -105,6 +106,7 @@ COMMAND_SPECS: list[tuple[str, str, str]] = [
     ("/tasks", "", "列出任务记录"),
     ("/jobs", "[cancel <id>|all]", "查看或取消后台分析任务"),
     ("/view", "[路径|文件名|halfblock|ascii]", "全屏查看分析图片（原图协议优先，支持半块/ASCII 回退）"),
+    ("/viz", "[history|list|restore [版本|previous]|export [svg|png|pdf|tiff]]", "查看/恢复/导出当前可视化图表"),
     ("/terminal", "", "显示终端能力诊断（图片协议、色彩模式、剪贴板与 tmux/SSH 状态）"),
     ("/attach", "<key>=<path>", "为下一条消息附加输入文件"),
     ("/clear-attach", "", "清空待发送附件"),
@@ -2031,6 +2033,25 @@ class BioAApp(App):
                     "action": "message",
                     "attachments": {},
                     "label": "正在生成专业分析报告",
+                }
+            )
+        elif cmd == "/viz":
+            translated = translate_visualization_slash_command(line)
+            if translated["action"] == "usage":
+                self._show_system(Text(translated["text"], style=R.MUTED))
+                return
+            if self.busy:
+                self._flash_status("当前步骤运行中，完成后可执行 /viz")
+                return
+            self.conversation.add_widget(
+                UserMessage(line.strip(), classes="msg-user")
+            )
+            self._schedule_input(
+                {
+                    "content": translated["content"],
+                    "action": "message",
+                    "attachments": {},
+                    "label": "正在处理图表请求",
                 }
             )
         elif cmd == "/clear":

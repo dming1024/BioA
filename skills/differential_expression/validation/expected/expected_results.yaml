@@ -1,0 +1,67 @@
+schema_version: bioa.validation_expected/v1
+fixture_id: synthetic_de_known_answer_v1
+description: >-
+  Deterministic known-answer bulk RNA-seq counts matrix with 4 biological
+  replicates per group. The expected statistical behavior follows directly from
+  the analytic construction (not from running the Skill under test): 5 genes are
+  multiplied by 4 in treated (true log2FC = +2), 5 genes are divided by 4 in
+  treated (true log2FC = -2), 10 genes have identical distributions in both
+  groups (true log2FC = 0), and 1 very-low-count gene is filtered out. Up and
+  down genes are balanced so total library size and TMM normalization factors
+  are equal between groups.
+dataset_provenance: >-
+  Synthetic known-answer dataset generated analytically from fixed integer
+  counts (replicate pattern 0.9/1.0/1.1/1.0 applied to gene-specific bases);
+  no randomness, no expected values copied from Skill execution output.
+params:
+  contrast: treated_vs_control
+  method: limma
+  expression_type: counts
+  min_count: 10
+  padj_cutoff: 0.05
+  lfc_cutoff: 1.0
+expected_results:
+  contrast: treated_vs_control
+  contrast_direction: "logFC > 0 means treated up relative to control"
+  method: limma
+  expression_type: counts
+  inference_type: confirmatory
+  n_tested: 20
+  n_filtered: 1
+  n_significant: 10
+  n_up: 5
+  n_down: 5
+  up_genes: [GUP1, GUP2, GUP3, GUP4, GUP5]
+  down_genes: [GDOWN1, GDOWN2, GDOWN3, GDOWN4, GDOWN5]
+  null_genes:
+    - GNUL01
+    - GNUL02
+    - GNUL03
+    - GNUL04
+    - GNUL05
+    - GNUL06
+    - GNUL07
+    - GNUL08
+    - GNUL09
+    - GNUL10
+  filtered_genes: [GLOW1]
+  log2_fold_change_targets:
+    up: 2.0
+    down: -2.0
+    "null": 0.0
+  pvalue_bounds:
+    de_max: 1.0e-6
+    null_min: 0.5
+  padj_bounds:
+    de_max: 1.0e-5
+    null_min: 0.5
+  padj_method: "Benjamini-Hochberg over all tested genes"
+tolerances:
+  logFC_abs: 0.10
+  null_logFC_abs: 0.05
+  de_pvalue_max: 1.0e-6
+  de_padj_max: 1.0e-5
+  null_pvalue_min: 0.5
+  null_padj_min: 0.5
+  bh_relative_tol: 1.0e-6
+  bh_absolute_tol: 0.0

@@ -1,0 +1,29 @@
+schema_version: bioa.validation_expected/v1
+fixture_id: gsea_prerank_l1_v1
+description: Deterministic 30-gene DE result and 3-pathway GMT; L1 functional fixture only (not a known-answer ranking test).
+expected_results:
+  artifacts:
+  - gsea_result
+  - gsea_summary
+  - gsea_plot
+  summary_file: outputs/gsea_summary.json
+  summary_invariants:
+    ranking_metric: signed_logp
+    input_kind: de_result_table
+    n_genes: 30
+    n_pathways_tested: 3
+    gene_set_source: gene_sets.gmt
+  table_columns:
+    outputs/gsea_result.csv:
+    - pathway
+    - size
+    - ES
+    - NES
+    - pvalue
+    - padj
+    - leading_edge
+  figure_files:
+  - outputs/gsea_plot.png
+tolerances:
+  count_invariants: exact
+  figure_integrity: png magic header and size > 1000 bytes

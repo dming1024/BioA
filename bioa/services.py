@@ -33,7 +33,8 @@ from bioa.agent.project_chat import ProjectChatResult, handle_project_chat
 from bioa.core.config import Settings, get_settings
 from bioa.core.logging import setup_logging
 from bioa.db import base as db_base
-from bioa.db.base import Base, configure_database
+from bioa.db.base import configure_database
+from bioa.db.migrations import migrate_database
 from bioa.db.models import (
     AnalysisPlan,
     ApprovalRecord,
@@ -66,6 +67,66 @@ from bioa.jobs import (
 )
 
 DEFAULT_PROJECT_NAME = "default"
+
+VIZ_SLASH_USAGE = (
+    "用法：/viz [history|list|restore [版本|previous]|export [svg|png|pdf|tiff]]\n"
+    "  /viz history | /viz list          查看当前图表的历史版本\n"
+    "  /viz restore [previous|<N>]       恢复到上一版或第 N 版（/viz undo 同上一版）\n"
+    "  /viz export [svg|png|pdf|tiff]    导出当前图表（默认 SVG）"
+)
+
+_VIZ_EXPORT_FORMATS = frozenset({"svg", "png", "pdf", "tiff"})
+_VIZ_PREVIOUS_ALIASES = frozenset({"previous", "prev", "last", "上一版", "上一版本", "上一个"})
+
+
+def translate_visualization_slash_command(command_text: str) -> dict[str, str]:
+    """Translate a ``/viz`` slash command into usage or a turn message.
+
+    Pure and UI-agnostic: returns ``{"action": "usage", "text": ...}`` for
+    ``/viz``, ``/viz help`` or invalid arguments, otherwise
+    ``{"action": "message", "content": ...}`` where ``content`` is the
+    natural-language request handled by the existing conversational
+    visualization flow.  Never touches the database, runs R or mutates state.
+    """
+    text = (command_text or "").strip()
+    tokens = text.split()
+    if tokens and tokens[0].lower() == "/viz":
+        tokens = tokens[1:]
+    elif tokens and tokens[0].startswith("/"):
+        return {"action": "usage", "text": VIZ_SLASH_USAGE}
+    lowered = [token.lower() for token in tokens]
+    if not lowered or lowered == ["help"]:
+        return {"action": "usage", "text": VIZ_SLASH_USAGE}
+    head, rest = lowered[0], lowered[1:]
+    if head in ("history", "list") and not rest:
+        return {"action": "message", "content": "查看图表历史"}
+    if head == "undo":
+        if not rest:
+            return {"action": "message", "content": "恢复到上一版"}
+        return {"action": "usage", "text": VIZ_SLASH_USAGE}
+    if head == "restore":
+        if not rest:
+            return {"action": "message", "content": "恢复到上一版"}
+        if len(rest) == 1:
+            selector = rest[0]
+            if selector in _VIZ_PREVIOUS_ALIASES:
+                return {"action": "message", "content": "恢复到上一版"}
+            if selector.isdigit() and int(selector) >= 1:
+                return {
+                    "action": "message",
+                    "content": f"恢复到第 {int(selector)} 版",
+                }
+        return {"action": "usage", "text": VIZ_SLASH_USAGE}
+    if head == "export":
+        if not rest:
+            return {"action": "message", "content": "导出当前图表为 SVG"}
+        if len(rest) == 1 and rest[0] in _VIZ_EXPORT_FORMATS:
+            return {
+                "action": "message",
+                "content": f"导出当前图表为 {rest[0].upper()}",
+            }
+        return {"action": "usage", "text": VIZ_SLASH_USAGE}
+    return {"action": "usage", "text": VIZ_SLASH_USAGE}
 
 
 @dataclass
@@ -129,7 +190,7 @@ def init_runtime(settings: Settings | None = None) -> Settings:
     if cfg.env != "test":
         setup_logging(cfg.log_level, os.path.join(cfg.data_dir, "logs"))
     configure_database(cfg)
-    Base.metadata.create_all(db_base.engine)
+    migrate_database(db_base.engine)
     return cfg
 
 

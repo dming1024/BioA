@@ -1,0 +1,3 @@
+UP_SET	desc	g01	g02	g03	g07	g08
+DOWN_SET	desc	g04	g05	g09	g10
+MIXED	desc	g01	g04	g11	g12	g13

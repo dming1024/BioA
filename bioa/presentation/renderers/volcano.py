@@ -18,6 +18,26 @@ def _col(header: list[str], names: tuple[str, ...]) -> int | None:
     return None
 
 
+def _threshold(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _nonnegative_int(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
 class VolcanoRenderer(Renderer):
     name = "volcano"
 
@@ -48,21 +68,46 @@ class VolcanoRenderer(Renderer):
         gi = _col(header, ("gene", "gene_id", "symbol"))
         li = _col(header, ("logfc", "log2foldchange", "lfc"))
         pi = _col(header, ("padj", "fdr", "qvalue"))
-        padj_cut = float(params.get("padj_cutoff", base_params.get("padj_cutoff", 0.05)))
-        lfc_cut = float(params.get("lfc_cutoff", base_params.get("lfc_cutoff", 1.0)))
+        legacy_padj = _threshold(params.get("padj_cutoff"))
+        if legacy_padj is None:
+            legacy_padj = _threshold(base_params.get("padj_cutoff"))
+        if legacy_padj is None:
+            legacy_padj = 0.05
+        legacy_lfc = _threshold(params.get("lfc_cutoff"))
+        if legacy_lfc is None:
+            legacy_lfc = _threshold(base_params.get("lfc_cutoff"))
+        if legacy_lfc is None:
+            legacy_lfc = 1.0
+        ref_lines = params.get("reference_lines")
+        if isinstance(ref_lines, dict):
+            padj_cut = _threshold(ref_lines.get("padj_threshold"))
+            if padj_cut is None:
+                padj_cut = legacy_padj
+            lfc_cut = _threshold(ref_lines.get("logfc_threshold"))
+            if lfc_cut is None:
+                lfc_cut = legacy_lfc
+            raw_source = ref_lines.get("source")
+            source = str(raw_source) if raw_source not in (None, "") else "params"
+        else:
+            padj_cut = legacy_padj
+            lfc_cut = legacy_lfc
+            source = "params"
         highlight = list(st.get("highlight_genes") or [])
         for g in params.get("highlight_genes") or []:
             if g not in highlight:
                 highlight.append(g)
-        points: list[tuple[str, float, float]] = []
+        top_n_up = _nonnegative_int(params.get("top_n_up"))
+        top_n_down = _nonnegative_int(params.get("top_n_down"))
+        points: list[tuple[str, float, float, float]] = []
         for r in rows:
             try:
-                gene = r[gi] if gi is not None and gi < len(r) else ""
+                raw_gene = r[gi] if gi is not None and gi < len(r) else ""
+                gene = "" if raw_gene is None else str(raw_gene)
                 lfc = float(r[li])
                 padj = float(r[pi])
                 if not math.isfinite(lfc) or not math.isfinite(padj):
                     continue
-                points.append((gene, lfc, -math.log10(max(padj, 1e-300))))
+                points.append((gene, lfc, padj, -math.log10(max(padj, 1e-300))))
             except (ValueError, TypeError, IndexError):
                 continue
         if not points:
@@ -72,7 +117,7 @@ class VolcanoRenderer(Renderer):
         x0, y0, x1, y1 = plot_area(svg, st)
         xmin = min(min(p[1] for p in points), -lfc_cut) * 1.15
         xmax = max(max(p[1] for p in points), lfc_cut) * 1.15
-        ymax = max(max(p[2] for p in points), 1.0) * 1.1
+        ymax = max(max(p[3] for p in points), 1.0) * 1.1
         if xmin == xmax:
             xmin, xmax = xmin - 1, xmax + 1
 
@@ -91,10 +136,9 @@ class VolcanoRenderer(Renderer):
             svg.line(x0, sy(y_cut), x1, sy(y_cut), stroke=fg, stroke_width=0.8, dash="4,3", opacity=0.6)
         # points
         n_up = n_down = n_ns = 0
-        hl_set = set(highlight)
         radius = max(1.6, 2.2 * (st.get("font_size", 15) / 15))
-        for gene, lfc, yval in points:
-            sig = yval >= y_cut and abs(lfc) >= lfc_cut
+        for gene, lfc, padj, yval in points:
+            sig = padj <= padj_cut and abs(lfc) >= lfc_cut
             if sig and lfc > 0:
                 color = st.get("up", "#C0392B"); n_up += 1
             elif sig and lfc < 0:
@@ -102,10 +146,27 @@ class VolcanoRenderer(Renderer):
             else:
                 color = st.get("neutral", "#999999"); n_ns += 1
             svg.circle(sx(lfc), sy(yval), radius, fill=color, opacity=0.75)
-        # highlighted genes
+        # top-N labels within the reference-line classification
+        up_ranked = sorted(
+            ((gene, yval) for gene, lfc, padj, yval in points
+             if padj <= padj_cut and abs(lfc) >= lfc_cut and lfc > 0),
+            key=lambda item: (-item[1], item[0]),
+        )
+        down_ranked = sorted(
+            ((gene, yval) for gene, lfc, padj, yval in points
+             if padj <= padj_cut and abs(lfc) >= lfc_cut and lfc < 0),
+            key=lambda item: (-item[1], item[0]),
+        )
+        labeled_set = set(highlight)
+        if top_n_up:
+            labeled_set.update(gene for gene, _ in up_ranked[:top_n_up])
+        if top_n_down:
+            labeled_set.update(gene for gene, _ in down_ranked[:top_n_down])
+        labeled_genes = sorted(labeled_set)
+        # highlighted / top-N genes
         label_size = max(8.0, float(st.get("label_size", 3)) * 3.0)
-        for gene, lfc, yval in points:
-            if gene in hl_set:
+        for gene, lfc, padj, yval in points:
+            if gene in labeled_set:
                 cx, cy = sx(lfc), sy(yval)
                 svg.circle(cx, cy, radius + 2.5, fill="none", stroke=fg, stroke_width=1.3)
                 svg.text(cx + 5, cy - 5, gene, size=label_size, fill=fg, anchor="start")
@@ -135,6 +196,17 @@ class VolcanoRenderer(Renderer):
         metadata = {
             "renderer": "volcano", "n_points": len(points), "n_up": n_up, "n_down": n_down,
             "n_not_significant": n_ns, "padj_cutoff": padj_cut, "lfc_cutoff": lfc_cut,
-            "highlight_genes": highlight, "style": st, **meta,
+            "highlight_genes": highlight, "labeled_genes": labeled_genes,
+            "top_n_up": top_n_up, "top_n_down": top_n_down,
+            "reference_lines": {
+                "padj_threshold": padj_cut,
+                "logfc_threshold": lfc_cut,
+                "source": source,
+            },
+            "style": st, **meta,
         }
+        extra = params.get("extra_metadata")
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                metadata.setdefault(key, value)
         return FigureArtifact(renderer="volcano", svg=svg.to_svg(metadata=metadata), metadata=metadata, style=st)

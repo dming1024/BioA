@@ -97,6 +97,7 @@ class ProfileResult(BaseModel):
     sample_columns: list[str] = Field(default_factory=list)
     metadata_columns: list[str] = Field(default_factory=list)
     numeric_columns: list[str] = Field(default_factory=list)
+    column_profiles: list[dict[str, Any]] = Field(default_factory=list)
 
     candidate_profiles: list[dict[str, Any]] = Field(default_factory=list)
     data_type: str | None = None
@@ -176,6 +177,7 @@ class DataProfiler:
             result.warnings.append("文件为空或无法解析出表头")
             result.issues.append({"code": "empty_table", "severity": "block", "message": "空表格"})
             return result
+        result.column_profiles = profile_columns(header, rows)
         if len(set(header)) != len(header):
             dupes = [h for h, n in Counter(header).items() if n > 1]
             result.warnings.append(f"表头存在重复列名：{dupes[:5]}")
@@ -197,6 +199,7 @@ class DataProfiler:
         )
         if not header:
             return result
+        result.column_profiles = profile_columns(header, rows)
         self._profile_structure(result, header, rows)
         self._profile_numeric(result, header, rows)
         self._profile_features(result, header, rows)
@@ -440,6 +443,67 @@ class DataProfiler:
                 "code": "missing_values", "severity": "warn",
                 "message": f"存在缺失值（约 {result.missing_ratio:.1%}）",
             })
+
+
+def profile_columns(header: list[str], rows: list[list[str]]) -> list[dict[str, Any]]:
+    """Deterministic per-column profiles for already-loaded rows.
+
+    Shared by ``DataProfiler`` (matrix files) and metadata/group table
+    understanding so both report the same column statistics.  Only the
+    provided (possibly sampled) rows are observed: ``missing_ratio`` is
+    relative to those observed rows.
+    """
+    profiles: list[dict[str, Any]] = []
+    n_rows = len(rows)
+    for idx, name in enumerate(header):
+        non_null: list[str] = []
+        for row in rows:
+            cell = row[idx] if idx < len(row) else ""
+            if _is_blank(cell):
+                continue
+            non_null.append(cell.strip())
+        n_non_null = len(non_null)
+        n_missing = n_rows - n_non_null
+        numeric_values: list[float] = []
+        for cell in non_null:
+            value = _parse_float(cell)
+            if value is not None:
+                numeric_values.append(value)
+        numeric_ratio = round(len(numeric_values) / n_non_null, 4) if n_non_null else 0.0
+        n_unique = len(set(non_null))
+        vmin: float | None = None
+        vmax: float | None = None
+        all_integer: bool | None = None
+        if numeric_values:
+            vmin = min(numeric_values)
+            vmax = max(numeric_values)
+            int_ratio = sum(
+                1 for v in numeric_values if abs(v - round(v)) < 1e-9
+            ) / len(numeric_values)
+            all_integer = int_ratio >= 0.999
+        if n_non_null == 0:
+            dtype = "unknown"
+        elif numeric_ratio >= 0.6:
+            dtype = "integer" if all_integer else "numeric"
+        elif n_unique <= 20 and n_unique <= max(2, int(0.5 * n_non_null)):
+            dtype = "categorical"
+        else:
+            dtype = "text"
+        profiles.append({
+            "name": name,
+            "index": idx,
+            "dtype": dtype,
+            "n_non_null": n_non_null,
+            "n_missing": n_missing,
+            "missing_ratio": round(n_missing / n_rows, 4) if n_rows else 0.0,
+            "n_unique": n_unique,
+            "numeric_ratio": numeric_ratio,
+            "min": vmin,
+            "max": vmax,
+            "all_integer": all_integer,
+            "sample_values": list(dict.fromkeys(non_null))[:5],
+        })
+    return profiles
 
 
 def _looks_like_gene_id(text: str) -> bool:

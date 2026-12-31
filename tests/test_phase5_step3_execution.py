@@ -841,6 +841,8 @@ def test_rerender_preserves_result_run_and_artifact_lineage(tmp_path):
     result_id = turn.execution["result_id"]
     run_id = turn.execution["run_id"]
     store = ArtifactStore(tmp_path / "data" / "workspaces" / project.id)
+    result_path = store.results_dir / f"{result_id}.json"
+    before_bytes = result_path.read_bytes()
     before = store.load_result(result_id)
     old_volcano = next(a for a in before.artifacts if a.name == "volcano")
 
@@ -852,6 +854,7 @@ def test_rerender_preserves_result_run_and_artifact_lineage(tmp_path):
         task = Task(project_id=project.id, title="style", analysis_type="differential_expression")
         db.add(task)
         db.commit()
+        task_id = task.id
         update = apply_presentation_update(
             db,
             project=db_project,
@@ -866,19 +869,43 @@ def test_rerender_preserves_result_run_and_artifact_lineage(tmp_path):
         assert update.run_id == run_id
         assert update.analysis_rerun is False
 
+    # AnalysisResult is immutable: stored bytes and scientific fields unchanged.
+    assert result_path.read_bytes() == before_bytes
     after = store.load_result(result_id)
     assert after.result_id == result_id and after.run_id == run_id
-    new_volcano = next(a for a in after.artifacts if a.name == "volcano")
-    assert new_volcano.artifact_id != old_volcano.artifact_id
-    assert new_volcano.metadata["source_result_id"] == result_id
-    assert new_volcano.metadata["source_run_id"] == run_id
-    assert new_volcano.metadata["previous_artifact_id"] == old_volcano.artifact_id
-    assert new_volcano.metadata["analysis_rerun"] is False
-    assert new_volcano.metadata["rerender_version"] == 1
-    updates = after.provenance.get("presentation_updates") or []
-    assert updates
-    last = updates[-1]
-    assert last["source_result_id"] == result_id
-    assert last["source_run_id"] == run_id
-    assert last["analysis_rerun"] is False
-    assert last["lineage"] and last["lineage"][0]["previous_artifact_id"] == old_volcano.artifact_id
+    assert after.model_dump() == before.model_dump()
+    stored_volcano = next(a for a in after.artifacts if a.name == "volcano")
+    assert stored_volcano.artifact_id == old_volcano.artifact_id
+    assert stored_volcano.checksum == old_volcano.checksum
+    assert "presentation_updates" not in (after.provenance or {})
+
+    # The rerendered figure is returned and recorded separately with lineage.
+    new_volcano = next(
+        item for item in update.artifacts
+        if item.get("artifact") == "volcano" and item.get("artifact_id") != old_volcano.artifact_id
+    )
+    assert new_volcano["artifact_id"] != old_volcano.artifact_id
+    assert new_volcano["source_result_id"] == result_id
+    assert new_volcano["source_run_id"] == run_id
+    assert new_volcano["previous_artifact_id"] == old_volcano.artifact_id
+    assert new_volcano["analysis_rerun"] is False
+    assert new_volcano["rerender_version"] == 1
+    assert new_volcano["lineage"]["previous_artifact_id"] == old_volcano.artifact_id
+
+    with db_base.SessionLocal() as db:
+        art_row = db.get(ArtifactRow, new_volcano["artifact_id"])
+        assert art_row is not None
+        assert art_row.meta_json["source_result_id"] == result_id
+        assert art_row.meta_json["source_run_id"] == run_id
+        assert art_row.meta_json["previous_artifact_id"] == old_volcano.artifact_id
+        assert art_row.meta_json["analysis_rerun"] is False
+        assert art_row.meta_json["rerender_version"] == 1
+        updates = db.query(ProvenanceRecord).filter_by(
+            task_id=task_id, record_type="presentation_update"
+        ).all()
+        assert updates
+        last = updates[-1].payload_json
+        assert last["source_result_id"] == result_id
+        assert last["source_run_id"] == run_id
+        assert last["analysis_rerun"] is False
+        assert last["lineage"] and last["lineage"][0]["previous_artifact_id"] == old_volcano.artifact_id

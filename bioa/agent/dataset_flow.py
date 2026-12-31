@@ -11,18 +11,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from bioa.data.dataset_spec import DatasetFile, DatasetSpec, FieldStatus
-from bioa.data.group_table import detect_sample_group_columns
+from bioa.data.group_table import detect_sample_group_columns, rank_group_columns
 from bioa.data.interview import ClarificationQuestion, DataInterviewer
-from bioa.data.profiler import DataProfiler
+from bioa.data.profiler import DataProfiler, profile_columns
 from bioa.data.table_io import TableIOError, read_any_table
+from bioa.data.understanding import DataUnderstandingResult, build_data_understanding
 from bioa.execution.adapters import sha256_file
 from bioa.execution.preflight import resolve_profile
+
+logger = logging.getLogger(__name__)
 
 _MATRIX_PROFILES = {"counts_matrix", "expression_matrix"}
 _GROUP_PROFILES = {"sample_group_table", "sample_metadata"}
@@ -174,6 +178,20 @@ def parse_group_table(path: str | Path) -> dict[str, Any] | None:
                     break
     if sample_col is None or group_col is None:
         return None
+    raw_rankings = rank_group_columns(header, rows, sample_col=sample_col)
+    group_rankings: list[dict[str, Any]] = []
+    for idx, (score, col) in enumerate(raw_rankings):
+        margin = (
+            round(score - raw_rankings[idx + 1][0], 3)
+            if idx + 1 < len(raw_rankings)
+            else None
+        )
+        group_rankings.append({
+            "column": col,
+            "score": round(score, 3),
+            "margin": margin,
+            "evidence": [f"rank_group_columns score {score:.1f}"],
+        })
     si, gi = header.index(sample_col), header.index(group_col)
     samples: list[str] = []
     groups: dict[str, list[str]] = {}
@@ -222,6 +240,13 @@ def parse_group_table(path: str | Path) -> dict[str, Any] | None:
         "replicate_type_column": replicate_type_col,
         "timepoint_column": timepoint_col,
         "source_file": str(Path(path).resolve()),
+        "n_rows": len(rows),
+        "n_cols": len(header),
+        # read_any_table(max_rows=5000) does not report truncation; treat the
+        # boundary count conservatively rather than claiming an exact total.
+        "truncated": len(rows) >= 5000,
+        "column_profiles": profile_columns(header, rows),
+        "group_rankings": group_rankings,
     }
 
 
@@ -235,6 +260,8 @@ class DatasetFlowResult:
     group_input: str | None
     saved_path: str | None = None
     notes: list[str] = field(default_factory=list)
+    understanding: DataUnderstandingResult | None = None
+    understanding_path: str | None = None
 
 
 def build_dataset_flow(
@@ -444,13 +471,52 @@ def build_dataset_flow(
 
     question = interviewer.next_question() if allow_questions else None
 
+    understanding: DataUnderstandingResult | None = None
+    understanding_diagnostics: list[str] = []
+    try:
+        understanding = build_data_understanding(
+            dataset_id=spec.dataset_id,
+            files=spec.files,
+            profile_result=profile_result,
+            spec=spec,
+            parsed_group=parsed_group,
+        )
+    except Exception as exc:  # understanding must never block the main flow
+        understanding = None
+        diagnostic = (
+            f"data_understanding build failed for {spec.dataset_id}: "
+            f"{type(exc).__name__}: {exc}"
+        )
+        understanding_diagnostics.append(diagnostic)
+        logger.warning(diagnostic)
+        if diagnostic not in spec.warnings:
+            spec.warnings.append(diagnostic)
+
     saved_path: str | None = None
+    understanding_path: str | None = None
     if save_dir is not None:
         try:
             target = Path(save_dir) / "datasets" / f"{spec.dataset_id}.json"
             spec.save(target)
             saved_path = str(target.resolve())
             spec.source_information["saved_path"] = saved_path
+            if understanding is not None:
+                try:
+                    under_target = target.parent / f"{spec.dataset_id}.understanding.json"
+                    understanding.save(under_target)
+                    understanding_path = str(under_target.resolve())
+                    spec.source_information["understanding_path"] = understanding_path
+                except Exception as exc:
+                    understanding_path = None
+                    spec.source_information.pop("understanding_path", None)
+                    diagnostic = (
+                        f"data_understanding save failed for {spec.dataset_id}: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    understanding_diagnostics.append(diagnostic)
+                    logger.warning(diagnostic)
+                    if diagnostic not in spec.warnings:
+                        spec.warnings.append(diagnostic)
             spec.save(target)
         except OSError:
             saved_path = None
@@ -459,6 +525,17 @@ def build_dataset_flow(
         f"dataset_spec {spec.dataset_id}: data_type={spec.data_type} "
         f"scale={spec.expression_scale} ({spec.field_status('expression_scale').value})"
     ]
+    if understanding is not None:
+        notes.append(
+            f"data_understanding {spec.dataset_id}: "
+            f"data_type={understanding.inferred_data_type} "
+            f"({understanding.data_type_confidence.level}), "
+            f"expression_type={understanding.inferred_expression_type} "
+            f"({understanding.expression_type_confidence.level})"
+        )
+    if understanding_path:
+        notes.append(f"data_understanding saved: {understanding_path}")
+    notes.extend(understanding_diagnostics)
     return DatasetFlowResult(
         spec=spec,
         interviewer=interviewer,
@@ -468,6 +545,8 @@ def build_dataset_flow(
         group_input=group_key,
         saved_path=saved_path,
         notes=notes,
+        understanding=understanding,
+        understanding_path=understanding_path,
     )
 
 
